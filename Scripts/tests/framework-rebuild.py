@@ -79,6 +79,10 @@ PLIST
         for command in ["codesign", "install_name_tool"]:
             write(fake_tools / command, "#!/bin/sh\nexit 0\n", executable=True)
         environment = dict(os.environ, PATH=f"{fake_tools}:/usr/bin:/bin:/usr/sbin:/sbin")
+        # CI 等の親環境にある実チェックアウト指定を引き継ぐとテスト用モックではなく
+        # 実リポジトリを参照してしまうため、ソース位置の上書き変数を必ず取り除く。
+        for key in ("WASHI_SOURCE_DIR", "KAITOKIT_SOURCE_DIR", "SRCROOT"):
+            environment.pop(key, None)
 
         def build():
             run = subprocess.run(["/bin/zsh", str(destination)], env=environment,
