@@ -1050,7 +1050,9 @@ actor ArchiveSource: BookSource {
 
     private func touchDecodedState() {
         // スプール済みの子も生データを持つ間は解放対象にし、最大 64 MiB を寿命まで保持しない(cooViewer-wlwp)。
-        guard primaryHasDecodedState || !extractors.isEmpty || !recentRawData.isEmpty else { return }
+        // 予算停止で保持した位置付きのスプール復号器も同じ冊数上限に数え、本の寿命まで残さない(cooViewer-puk8、設計書 §5)。
+        guard primaryHasDecodedState || !extractors.isEmpty || !recentRawData.isEmpty
+                || spoolWorker != nil else { return }
         // 解放候補の別の子が同期展開中でも表示完了を並べず、強参照で deinit も遅らせない。
         ArchiveDecodedStateCache.shared.scheduleRecordUse(self)
     }
@@ -1969,6 +1971,8 @@ actor ArchiveSource: BookSource {
             if keepWorkerForResume, case .serial = parallelMode, spoolWorker != nil,
                spoolOrder.indices.contains(spoolOrderPosition) {
                 spoolWorkerCursor = spoolOrder[spoolOrderPosition]
+                // 表示されない合本の隣巻も、保持した復号器をアイドル冊数の追い出し対象に載せる。
+                touchDecodedState()
             } else {
                 spoolWorker = nil
                 spoolWorkerCursor = nil

@@ -476,6 +476,9 @@ cooViewer-9vha で解決): 主書庫 = clamp(物理メモリ / 64, 64 MiB, 256 M
 復号器を持つ。追加の復号器はゲートで最大 4 書庫に制限され、待機中の子は持たない。
 完了・取消し・構築放棄・ソース解放で専用エンジンを破棄し、完了時の主書庫の
 `discardDecodedState()` と、実行中のスプールを idle 解放から守る条件は維持する。
+予算停止では、上限が上がったときに solid を巻き戻さず続きから再開できるよう専用エンジンと
+次エントリの位置を保持する(cooViewer-puk8)。保持中の専用エンジンは `ArchiveDecodedStateCache`
+のアイドル冊数に数え(表示されない合本の隣巻も停止時に登録する)、追い出し・明示停止・破棄で解放する。
 
 **メモリ圧迫(2026-10 改訂)**: 圧迫源はアプリに一つ(`MemoryPressureMonitor`:
 `DispatchSource.makeMemoryPressureSource` を `.normal / .warning / .critical` で一本だけ張り、
