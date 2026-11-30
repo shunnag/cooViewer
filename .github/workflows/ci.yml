@@ -197,7 +197,7 @@ jobs:
     timeout-minutes: 20
     env:
       # 通常は次に出荷する版のタグに固定する。未リリースの兄弟変更が要る PR だけ完全なコミット SHA を指定する。
-      KAITOKIT_REF: v0.22.1
+      KAITOKIT_REF: v0.23.0
       WASHI_REF: 1.27.2
     strategy:
       fail-fast: false
@@ -250,12 +250,17 @@ jobs:
           xcodebuild -version
           swift --version
 
-      - name: Build
+      - name: Verify framework rebuild scripts
+        if: needs.plan.outputs.full == 'true'
+        run: python3 Scripts/tests/framework-rebuild.py
+
+      - name: Build for testing
         if: needs.plan.outputs.full == 'true'
         run: |
           xcodebuild -project CooViewer.xcodeproj -scheme cooViewer -configuration Debug \
             -derivedDataPath "$CI_SCRATCH/DerivedData" \
-            SYMROOT="$CI_SCRATCH/Products" OBJROOT="$CI_SCRATCH/Intermediates.noindex" build
+            SYMROOT="$CI_SCRATCH/Products" OBJROOT="$CI_SCRATCH/Intermediates.noindex" \
+            build-for-testing -destination 'platform=macOS'
 
       - name: Test
         if: needs.plan.outputs.full == 'true'
@@ -263,7 +268,7 @@ jobs:
           xcodebuild -project CooViewer.xcodeproj -scheme cooViewer -configuration Debug \
             -derivedDataPath "$CI_SCRATCH/DerivedData" \
             SYMROOT="$CI_SCRATCH/Products" OBJROOT="$CI_SCRATCH/Intermediates.noindex" \
-            test -destination 'platform=macOS'
+            test-without-building -destination 'platform=macOS'
 
       - name: Clean build workspace
         if: always() && needs.plan.outputs.full == 'true'

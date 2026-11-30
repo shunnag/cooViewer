@@ -9,9 +9,16 @@ print -u2 "probe artifacts: $probe_dir"
 baseline_ref="${PDF_BASELINE_REF:-HEAD}"
 git --no-optional-locks -C "$repository_dir" show \
     "${baseline_ref}:CooViewer/Core/Source/PDFSource.swift" > "$probe_dir/PDFSource-before.swift"
+baseline_sources=("$probe_dir/PDFSource-before.swift")
+if git --no-optional-locks -C "$repository_dir" cat-file -e \
+    "${baseline_ref}:CooViewer/Core/Source/PDFPageRenderer.swift" 2>/dev/null; then
+    git --no-optional-locks -C "$repository_dir" show \
+        "${baseline_ref}:CooViewer/Core/Source/PDFPageRenderer.swift" > "$probe_dir/PDFPageRenderer-before.swift"
+    baseline_sources+=("$probe_dir/PDFPageRenderer-before.swift")
+fi
 xcrun swiftc -swift-version 6 -strict-concurrency=complete -O \
     -module-cache-path "$probe_dir/modules" \
-    "$probe_dir/PDFSource-before.swift" \
+    "${baseline_sources[@]}" \
     "$repository_dir/CooViewer/Core/FileDescriptorHeadroom.swift" \
     "$diagnostic_dir/PDFSourceProbeSupport.swift" \
     "$diagnostic_dir/PDFRendererMemoryProbe.swift" -o "$probe_dir/before"

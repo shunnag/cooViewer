@@ -39,8 +39,18 @@ set -euo pipefail
 ROOT="${0:A:h:h}"
 echo build >> "$ROOT/build.log"
 FW="$ROOT/Frameworks/KaitoKit.framework/Versions/A"
-mkdir -p "$FW/Modules/KaitoKit.swiftmodule" "$FW/Modules/KaitoKitCompat.swiftmodule"
+mkdir -p "$FW/Modules/KaitoKit.swiftmodule" "$FW/Modules/KaitoKitCompat.swiftmodule" "$FW/Resources"
 echo fixture > "$FW/KaitoKit"
+cat > "$FW/Resources/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleShortVersionString</key>
+    <string>0.1.0</string>
+</dict>
+</plist>
+PLIST
 ''', executable=True)
         else:
             # SwiftPM の出力だけを小さな fixture に置換し、バンドル組立も実行する。
