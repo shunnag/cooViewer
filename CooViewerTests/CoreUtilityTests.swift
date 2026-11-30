@@ -569,6 +569,20 @@ final class PreresamplePolicyTests: XCTestCase {
             pageCacheByteLimit: 2 << 30, mediaFloor: 20, conserveEnergy: true, printAppearance: true), 10)
     }
 
+    /// 高速ローカル(SSD)では予算の項で上限 64 まで膨らませず、媒体下限とリサンプル先読み+4 に収める(cooViewer-dku0)
+    func testDecodeAheadOnFastLocalDropsBudgetTerm() {
+        XCTAssertEqual(PreresamplePolicy.decodeAhead(resamplePages: 8, decodedPageBytes: 3 << 20,
+            pageCacheByteLimit: 16 << 30, mediaFloor: 12, isFastLocal: true), 12)
+        XCTAssertEqual(PreresamplePolicy.decodeAhead(resamplePages: 12, decodedPageBytes: 3 << 20,
+            pageCacheByteLimit: 16 << 30, mediaFloor: 12, isFastLocal: true), 16)
+        XCTAssertEqual(PreresamplePolicy.decodeAhead(resamplePages: 8, decodedPageBytes: 3 << 20,
+            pageCacheByteLimit: 16 << 30, mediaFloor: 12, conserveEnergy: true, isFastLocal: true), 6)
+        // 低速媒体・ネットワークは従来どおり予算の項を活かす
+        XCTAssertEqual(PreresamplePolicy.decodeAhead(resamplePages: 8, decodedPageBytes: 3 << 20,
+            pageCacheByteLimit: 16 << 30, mediaFloor: 20, isFastLocal: false),
+            PreresamplePolicy.maxDecodePages)
+    }
+
     /// 設計書 §5: 網点処理の要求があるときのデコード先読みの並列幅は 4 まで。ないときは従来どおり
     func testDecodeWidthWithPrintAppearanceIsAtMostFour() {
         XCTAssertEqual(PreresamplePolicy.decodeWidth(mediaConcurrency: 6, printAppearance: false), 6)
@@ -633,6 +647,23 @@ final class MetalFXUpscalerTests: XCTestCase {
         }
         let source = try ImageDecoding.decode(TestFixtures.pngData(width: 64, height: 64))
         XCTAssertNil(upscaler.upscale(source, to: CGSize(width: 32, height: 32)))
+    }
+
+    func testMultiPassUpscalePreservesDimensionsAndColor() throws {
+        guard let upscaler = MetalFXUpscaler() else {
+            throw XCTSkip("MetalFX が使えない環境")
+        }
+        let source = try ImageDecoding.decode(
+            TestFixtures.pngData(width: 32, height: 32, red: 0.9, green: 0.2, blue: 0.2))
+        // 3 倍以上(>2x)の段階適用が 1 コマンドバッファで正しく完了し色を保つこと
+        let result = try XCTUnwrap(upscaler.upscale(source, to: CGSize(width: 112, height: 112)))
+        XCTAssertEqual(result.width, 112)
+        XCTAssertEqual(result.height, 112)
+        let data = try XCTUnwrap(result.dataProvider?.data as Data?)
+        let offset = 56 * result.bytesPerRow + 56 * (result.bitsPerPixel / 8)
+        XCTAssertGreaterThan(Int(data[offset]), 180)
+        XCTAssertLessThan(Int(data[offset + 1]), 120)
+        XCTAssertLessThan(Int(data[offset + 2]), 120)
     }
 }
 

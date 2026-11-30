@@ -114,6 +114,22 @@ final class StrongIntermediateRetentionTests: XCTestCase {
         XCTAssertTrue(accepted)
     }
 
+    func testRemovingBookRetentionEvictsCachedStrongIntermediatesForClosedBook() async throws {
+        let source = try ImageDecoding.decode(TestFixtures.pngData(width: 20, height: 20))
+        let resampler = ImageResampler(pressure: FixedMemoryPressure(), noiseReductionOverride: { image, _ in image })
+        _ = await resampler.resample(source, to: CGSize(width: 10, height: 10), cacheKey: "closed#1",
+            upscaleWithMetalFX: false, noiseReduction: .strong)
+        _ = await resampler.resample(source, to: CGSize(width: 10, height: 10), cacheKey: "open#1",
+            upscaleWithMetalFX: false, noiseReduction: .strong)
+        let before = await resampler.stats()
+        XCTAssertEqual(before.count, 4)
+        await resampler.removeStrongIntermediateRetention(bookKey: "closed")
+        let after = await resampler.stats()
+        // 閉じた本の原寸中間画像は解放され、別窓の本の中間画像は残る
+        XCTAssertEqual(after.count, 3)
+        XCTAssertLessThan(after.usedBytes, before.usedBytes)
+    }
+
     @MainActor
     func testBookCloseDrainsPendingRetentionAndRemovesBookEntry() async {
         let key = "retention-close-\(UUID())"

@@ -346,8 +346,16 @@ extension ReaderWindowController {
         thumbnailOverlayModel.onClose = { [weak self] in
             self?.hideThumbnailOverlay()
         }
+        let bookIdentity: (id: ObjectIdentifier, generation: Int)? = {
+            if case .imageBook(let book) = jumpContext, baseEntries == book.entries {
+                return (ObjectIdentifier(book), book.entriesGeneration)
+            }
+            return nil
+        }()
         activeCollectionOverlay = ActiveCollectionOverlay(
-            plan: plan, baseEntries: baseEntries)
+            plan: plan, baseEntries: baseEntries,
+            baseBookID: bookIdentity?.id,
+            baseEntriesGeneration: bookIdentity?.generation)
         var snapshot = ThumbnailOverlayModel.Snapshot()
         snapshot.entries = plan.entries
         snapshot.source = CollectionThumbnailSource(

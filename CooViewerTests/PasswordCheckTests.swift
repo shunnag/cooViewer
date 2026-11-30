@@ -155,6 +155,53 @@ final class PasswordCheckTests: XCTestCase {
         XCTAssertEqual(PasswordCheck.classifyProbeFailure(BookSourceError.pageLoadFailed("x")), .rejected)
     }
 
+    /// ヘッダ暗号化書庫(RAR5 -hp / 7z -mhe 相当)は passwordRequired で待機状態になり、
+    /// 誤パスワードは拒否、正しいパスワードで一覧・ページ取得まで完了する(cooViewer-p2r1)
+    func testHeaderEncryptedArchiveOpensAndUnlocksWithPassword() async throws {
+        let dir = try TestFixtures.makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let archiveURL = dir.appendingPathComponent("header-locked.7z")
+        try Data("stub".utf8).write(to: archiveURL)
+        let receivedPasswords = OSAllocatedUnfairLock(initialState: [String?]())
+        let factory = ArchiveEngineFactory(
+            openFileWithPassword: { _, _, _, password in
+                receivedPasswords.withLock { $0.append(password) }
+                guard let password else { throw KaitoError.passwordRequired }
+                guard password == "sesame" else { throw KaitoError.wrongPassword }
+                return ProbeEngine(failure: nil, passwords: OSAllocatedUnfairLock(initialState: []))
+            },
+            openDataWithPassword: { _, _, _, password in
+                receivedPasswords.withLock { $0.append(password) }
+                guard let password else { throw KaitoError.passwordRequired }
+                guard password == "sesame" else { throw KaitoError.wrongPassword }
+                return ProbeEngine(failure: nil, passwords: OSAllocatedUnfairLock(initialState: []))
+            }
+        )
+        let unlocker = NestedUnlocker()
+        let source = try ArchiveSource(
+            url: archiveURL, unlocker: unlocker,
+            persistenceKey: .file(path: archiveURL.path),
+            engineFactory: factory)
+        let encryptedBefore = await source.isEncrypted()
+        XCTAssertTrue(encryptedBefore)
+        let wrong = await source.checkAndSetPassword("wrong")
+        XCTAssertEqual(wrong, .rejected)
+        let entriesBeforeUnlock = try await source.entries()
+        XCTAssertTrue(entriesBeforeUnlock.isEmpty)
+
+        let accepted = await source.checkAndSetPassword("sesame")
+        XCTAssertEqual(accepted, .accepted)
+        let entries = try await source.entries()
+        XCTAssertEqual(entries.count, 1)
+        let image = try await source.image(for: XCTUnwrap(entries.first), maxPixelSize: nil)
+        XCTAssertEqual(image.width, 2)
+        XCTAssertEqual(image.height, 3)
+        let protected = await source.containsProtectedContent()
+        XCTAssertTrue(protected)
+        // 初回 open(nil) は passwordRequired なので mmap 再試行を走らせない
+        XCTAssertEqual(receivedPasswords.withLock { $0 }, [nil, "wrong", "sesame", "sesame"])
+    }
+
     // MARK: - 保存パスワードの自動試行方針
 
     /// 読み取り失敗だけを一度やり直し、二度目の結果をそのまま返す

@@ -2,6 +2,45 @@ import CoreGraphics
 import CoreImage
 import Darwin
 import Foundation
+import Metal
+import os
+
+/// CoreImage / MetalFX 間で共有する Metal デバイス・コマンドキュー・CIContext。
+/// フィルタごとに個別のコマンドキューとシェーダキャッシュを持たず、初回コストと VRAM 常駐を抑える。
+enum SharedMetalCI {
+    private final class Box: @unchecked Sendable {
+        var device: (any MTLDevice)?
+        var queue: (any MTLCommandQueue)?
+        var context: CIContext?
+    }
+
+    private static let lock = OSAllocatedUnfairLock(initialState: Box())
+
+    static func ciContext() -> CIContext? {
+        guard FileDescriptorHeadroom.isAvailable() else { return nil }
+        return lock.withLock { box in
+            if let existing = box.context { return existing }
+            guard let device = box.device ?? MTLCreateSystemDefaultDevice() else { return nil }
+            box.device = device
+            let context = CIContext(mtlDevice: device, options: [.cacheIntermediates: false])
+            box.context = context
+            return context
+        }
+    }
+
+    static func metalResources() -> (device: any MTLDevice, queue: any MTLCommandQueue, context: CIContext)? {
+        guard FileDescriptorHeadroom.isAvailable() else { return nil }
+        return lock.withLock { box in
+            guard let device = box.device ?? MTLCreateSystemDefaultDevice() else { return nil }
+            box.device = device
+            guard let queue = box.queue ?? device.makeCommandQueue() else { return nil }
+            box.queue = queue
+            let context = box.context ?? CIContext(mtlDevice: device, options: [.cacheIntermediates: false])
+            box.context = context
+            return (device, queue, context)
+        }
+    }
+}
 
 /// Int 変換と RGBA 確保を同じ入口で検証し、非有限値・桁溢れ・巨大確保を避ける。
 struct BitmapDimensions {

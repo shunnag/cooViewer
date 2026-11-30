@@ -79,13 +79,12 @@ enum NoiseReductionScope: Int, CaseIterable {
 /// CINoiseReduction(Metal)による圧縮ノイズ低減。
 /// JPEG の 8×8 ブロック境界を含む圧縮ノイズをエッジを保ちつつ均す。
 /// Metal が使えない環境では nil を返し、呼び出し側は原画のまま表示する
-final class NoiseReducer {
+final class NoiseReducer: @unchecked Sendable {
     private let context: CIContext
 
     init?() {
-        guard FileDescriptorHeadroom.isAvailable(),
-              let device = MTLCreateSystemDefaultDevice() else { return nil }
-        context = CIContext(mtlDevice: device, options: [.cacheIntermediates: false])
+        guard let context = SharedMetalCI.ciContext() else { return nil }
+        self.context = context
     }
 
     /// image にノイズ低減を掛けた複製を返す(同サイズ)。失敗時は nil。

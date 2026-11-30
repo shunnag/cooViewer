@@ -94,13 +94,15 @@ enum PreresamplePolicy {
     /// I/O と ML 計算が直列化しない深さ)と「PageCache 予算の 1/3 に収まる
     /// 深さ」(現スプレッド・戻り分・ルーペの余裕を残す)の大きい方を採り、
     /// 媒体別下限(SSD 12/HDD 16/ネットワーク 20)〜maxDecodePages に丸める。
-    /// 網点処理の要求があるときは予算の項を使わない: 小さなグレーのページでは予算の項が上限の 64 まで
-    /// 押し上げ、ジャンプのたびに 80 枚前後を処理することになるため。「リサンプル先読み+4」と
-    /// 媒体別下限だけで 12〜20 ページになる(設計書 §5)
+    /// 網点処理の要求があるとき、または高速ローカル(SSD)では予算の項を使わない:
+    /// 高速ローカルはランダムアクセスが十分速く、小さなページで上限 64 まで押し上げても
+    /// ジャンプ時の不要な先読みデコードとメモリ消費を増やすだけのため(cooViewer-dku0、設計書 §5)。
+    /// 低速ディスク・ネットワーク媒体は I/O 待ち吸収のため従来どおり予算の項を活かす。
     static func decodeAhead(resamplePages: Int, decodedPageBytes: Int,
                             pageCacheByteLimit: Int, mediaFloor: Int,
-                            conserveEnergy: Bool = false, printAppearance: Bool = false) -> Int {
-        let byBudget = decodedPageBytes > 0 && !printAppearance
+                            conserveEnergy: Bool = false, printAppearance: Bool = false,
+                            isFastLocal: Bool = false) -> Int {
+        let byBudget = decodedPageBytes > 0 && !printAppearance && !isFastLocal
             ? pageCacheByteLimit / 3 / decodedPageBytes : 0
         let wanted = max(resamplePages + 4, byBudget)
         let normal = min(maxDecodePages, max(mediaFloor, wanted))

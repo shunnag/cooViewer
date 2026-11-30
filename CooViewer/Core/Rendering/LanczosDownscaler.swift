@@ -10,13 +10,12 @@ import Metal
 ///
 /// CIImage(cgImage:) は CG と同じ向きで取り込まれるため、MetalFXUpscaler の
 /// テクスチャ経路のような上下反転補正は不要(向きの回帰テストあり)。
-final class LanczosDownscaler {
+final class LanczosDownscaler: @unchecked Sendable {
     private let context: CIContext
 
     init?() {
-        guard FileDescriptorHeadroom.isAvailable(),
-              let device = MTLCreateSystemDefaultDevice() else { return nil }
-        context = CIContext(mtlDevice: device, options: [.cacheIntermediates: false])
+        guard let context = SharedMetalCI.ciContext() else { return nil }
+        self.context = context
     }
 
     /// image を target(ピクセル)へ縮小する。縮小でない場合や失敗時は nil。

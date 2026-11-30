@@ -218,6 +218,41 @@ final class EPUBAtlasStoreTests: XCTestCase {
         XCTAssertEqual(atlases.count, 2, "file identity が同じなら再検査後も再利用する")
     }
 
+    func testMemoryPressureEvictsIdleAtlases() async throws {
+        let directory = try TestFixtures.makeTempDir()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let center = NotificationCenter()
+        let pressure = MutableMemoryPressure(.normal)
+        var stubs: [AtlasStub] = []
+        let store = EPUBAtlasStore(
+            makeAtlas: {
+                let stub = AtlasStub(publication: $0)
+                stubs.append(stub)
+                return stub
+            },
+            pressure: pressure,
+            center: center)
+        for index in 0..<6 {
+            let url = directory.appendingPathComponent("book-\(index).epub")
+            try Self.epubData(identifier: "p-\(index)", body: "本文").write(to: url)
+            _ = await store.screenPlan(for: url, metrics: metrics)
+        }
+        XCTAssertEqual(stubs.count, 6)
+        XCTAssertTrue(stubs.allSatisfy { $0.invalidateCount == 0 })
+
+        // warning で上限 4 へ縮小し、古い未使用 2 件を退避
+        store.applyMemoryPressure(.warning)
+        XCTAssertEqual(stubs.filter { $0.invalidateCount == 1 }.count, 2)
+
+        // critical 通知で残り全件を退避
+        pressure.memoryPressureLevel = .critical
+        center.post(name: MemoryPressureMonitor.didChangeNotification, object: pressure)
+        for _ in 0..<100 where stubs.filter({ $0.invalidateCount == 1 }).count < 6 {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(stubs.filter { $0.invalidateCount == 1 }.count, 6)
+    }
+
     /// 他の EPUB テスト(EPUBOffscreenSettingsTests)も同じ最小 EPUB を使う
     nonisolated static func epubData(
         identifier: String, body: String

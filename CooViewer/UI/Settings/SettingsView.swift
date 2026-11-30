@@ -85,6 +85,10 @@ struct SettingsView: View {
     /// XCTest では未起動のため nil を渡し、UserDefaults 直読みで UI だけ成立させる)
     var updater: SPUUpdater?
 
+    /// システムのフォントファミリ一覧(body 再評価のたびに AppKit へ問い合わせない)
+    private static let availableFontFamilies: [String] =
+        NSFontManager.shared.availableFontFamilies
+
     /// @AppStorage は private のため合成 memberwise init も private になり別ファイルから
     /// 呼べない。updater を注入できるよう明示的 init を用意する(他は宣言時の既定値)
     init(updater: SPUUpdater? = nil) {
@@ -659,7 +663,7 @@ struct SettingsView: View {
                     Text(String(localized: "Main view and loupe")).tag(1)
                     Text(String(localized: "Everywhere (incl. View Original)")).tag(2)
                 }
-                .disabled(noiseReductionLevel == 0)
+                .disabled(renderQualityValue < RenderQuality.mlDenoise.rawValue)
                 Toggle(String(localized: "Play animated images (GIF, WebP, etc.)"),
                        isOn: $playAnimatedImages)
                 ColorPicker(String(localized: "Background color:"),
@@ -781,7 +785,7 @@ struct SettingsView: View {
                             supportsOpacity: true)
                 Picker(String(localized: "Font:"), selection: $pageNumFontFamily) {
                     Text(String(localized: "System font")).tag("")
-                    ForEach(NSFontManager.shared.availableFontFamilies, id: \.self) {
+                    ForEach(Self.availableFontFamilies, id: \.self) {
                         Text(verbatim: $0).tag($0)
                     }
                 }
@@ -1045,9 +1049,11 @@ struct SettingsView: View {
             }
             Section(String(localized: "Memory & Cache")) {
                 VStack(alignment: .leading, spacing: 4) {
+                    let displayedMemoryPercent = advancedEnabled
+                        ? advMemoryPercent : ReadingResourceDefaults.memoryPercent
                     Stepper(value: $advMemoryPercent, in: 5...50, step: 5) {
                         Text(String(localized: "Page cache memory:")
-                             + " \(advMemoryPercent)% (\(advancedMemoryDisplay))")
+                             + " \(displayedMemoryPercent)% (\(advancedMemoryDisplay))")
                     }
                     Text(String(localized:
                         "While advanced settings are off: 15% of physical memory (up to 16 GB)."))
@@ -1116,8 +1122,9 @@ struct SettingsView: View {
     /// 「上限 16 GB」および pageCacheByteLimit のオフ分岐と一致させる
     /// (高度設定オンでは上限を掛けないので生の値。SettingsStore.pageCacheByteLimit)
     private var advancedMemoryDisplay: String {
+        let percent = advancedEnabled ? advMemoryPercent : ReadingResourceDefaults.memoryPercent
         var bytes = Int64(clamping: ProcessInfo.processInfo.physicalMemory)
-            / 100 * Int64(advMemoryPercent)
+            / 100 * Int64(percent)
         if !advancedEnabled {
             bytes = min(16 * 1024 * 1024 * 1024, bytes)
         }

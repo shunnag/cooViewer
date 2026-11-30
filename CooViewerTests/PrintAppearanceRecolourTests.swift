@@ -129,7 +129,7 @@ final class PrintAppearanceRecolourTests: XCTestCase {
 
     /// 紫の 1 色刷り(色ありの画素が 0.5% 未満)とクリーム色の紙のページは、細かい網点がまとまっても
     /// 各画素のチャンネルの差(R - G、G - B)を保つ。0〜255 に収めた画素だけは除く
-    /// RGB のソースの描き直しと色を戻した出力・その縮小は malloc ではなく仮想記憶に置く(設計書 §2.3)
+    /// RGB のソースの描き直しと色を戻した出力・その縮小は malloc ではなく仮想記憶に置く(設計書 §5)
     func testRedrawAndRecolouredOutputLiveOutsideMalloc() throws {
         func assertVirtualMemory(_ pointer: UnsafeRawPointer, _ name: String) {
             XCTAssertEqual(Int(bitPattern: pointer) % Int(getpagesize()), 0, "\(name) は頁の境目から")

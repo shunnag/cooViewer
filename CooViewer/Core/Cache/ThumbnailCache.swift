@@ -1,4 +1,5 @@
 import CoreGraphics
+import CryptoKit
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
@@ -163,9 +164,10 @@ actor ThumbnailCache {
         // (未生成・保護コンテンツ)は setAttributes が失敗して無害(生成時に
         // フォルダ mtime が付く)
         if diskFreshenedBooks.insert(bookKey).inserted {
+            let bookDirectory = Self.diskDirectory(for: bookKey, under: diskRoot)
             try? FileManager.default.setAttributes(
                 [.modificationDate: Date()],
-                ofItemAtPath: diskRoot.appendingPathComponent(bookKey).path)
+                ofItemAtPath: bookDirectory.path)
         }
         // 目標解像度をバケットへ。キャッシュ(メモリ/ディスク/inFlight)は解像度別、
         // 失敗台帳は解像度非依存(failKey)にする — でないとズームで px が変わると
@@ -194,7 +196,7 @@ actor ThumbnailCache {
             task = running.task
             inFlight[key]?.waiters += 1
         } else {
-            let fileURL = diskRoot.appendingPathComponent(bookKey)
+            let fileURL = Self.diskDirectory(for: bookKey, under: diskRoot)
                 .appendingPathComponent("\(entry.id)@\(px).heic")
             // detached: セル側(SwiftUI .task)のキャンセルにもこの actor の
             // 文脈にも縛られない独立タスクとして生成する。先読み(非 urgent)は
@@ -286,18 +288,48 @@ actor ThumbnailCache {
         try? FileManager.default.removeItem(at: legacy)
     }
 
-    /// 古い本のディスクキャッシュを回収する(起動時に呼ぶ)。
-    func trimDiskCache(olderThanDays days: Int) {
-        let cutoff = Date().addingTimeInterval(-Double(days) * 86400)
-        guard let children = try? FileManager.default.contentsOfDirectory(
-            at: diskRoot, includingPropertiesForKeys: [.contentModificationDateKey]
-        ) else { return }
-        for child in children {
-            let values = try? child.resourceValues(forKeys: [.contentModificationDateKey])
-            if let date = values?.contentModificationDate, date < cutoff {
-                try? FileManager.default.removeItem(at: child)
-            }
+    /// bookKey を diskRoot 直下の単一ディレクトリ URL へ写像する。
+    /// 既に安全な単一パス要素(Book.cacheKey の SHA-256 や短いキー)は互換のまま使い、
+    /// '/' を含む EPUB/合本パスや 200 バイト超の長いキーは SHA-256 の平坦名に畳む
+    /// (ENAMETOOLONG 回避・trimDiskCache のネスト漏れ修正・Caches 配下の生パス露出防止)。
+    nonisolated static func diskDirectory(for bookKey: String, under root: URL) -> URL {
+        if !bookKey.isEmpty, bookKey != ".", bookKey != "..",
+           !bookKey.contains("/"), !bookKey.contains("\0"),
+           bookKey.utf8.count <= 200 {
+            return root.appendingPathComponent(bookKey, isDirectory: true)
         }
+        return root.appendingPathComponent("k-" + sha256Hex(bookKey), isDirectory: true)
+    }
+
+    private nonisolated static func sha256Hex(_ text: String) -> String {
+        let digest = SHA256.hash(data: Data(text.utf8))
+        let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
+        var bytes = [UInt8](repeating: 0, count: 64)
+        var index = 0
+        for byte in digest {
+            bytes[index] = hexDigits[Int(byte >> 4)]
+            bytes[index + 1] = hexDigits[Int(byte & 0x0F)]
+            index += 2
+        }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    /// 古い本のディスクキャッシュを回収する(起動時に呼ぶ)。
+    /// actor の直列実行を塞がないよう detached の utility タスクで走査する。
+    nonisolated func trimDiskCache(olderThanDays days: Int) async {
+        let root = diskRoot
+        await Task.detached(priority: .utility) {
+            let cutoff = Date().addingTimeInterval(-Double(days) * 86400)
+            guard let children = try? FileManager.default.contentsOfDirectory(
+                at: root, includingPropertiesForKeys: [.contentModificationDateKey]
+            ) else { return }
+            for child in children {
+                let values = try? child.resourceValues(forKeys: [.contentModificationDateKey])
+                if let date = values?.contentModificationDate, date < cutoff {
+                    try? FileManager.default.removeItem(at: child)
+                }
+            }
+        }.value
     }
 
     /// 検証用: メモリキャッシュの枚数(バイト予算 LRU の追い出し確認。vbv)

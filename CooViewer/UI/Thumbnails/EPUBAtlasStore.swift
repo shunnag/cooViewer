@@ -38,16 +38,24 @@ final class EPUBAtlasStore {
         var lastIdentityCheck: TimeInterval
     }
 
+    private struct LoadingTask {
+        let id: UUID
+        let task: Task<CachedAtlas?, Never>
+    }
+
     private let makeAtlas: @MainActor (EPUBPublication) -> any EPUBScreenAtlasing
     private let identityRecheckInterval: TimeInterval
     private let now: @MainActor () -> TimeInterval
     private var atlases: [String: CachedAtlas] = [:]
     private var order: [String] = []
-    private var loading: [String: Task<CachedAtlas?, Never>] = [:]
+    private var loading: [String: LoadingTask] = [:]
     /// 使用中のアトラス参照カウント(await 中に LRU 追い出しで invalidate されて
     /// 空セル+オフスクリーン蘇りを招かないよう、使っている間は退避しない)
     private var inUse: [String: Int] = [:]
-    private let limit = 8
+    private let configuredLimit = 8
+    /// メモリ圧迫段階に応じた実効保持上限(normal=8, warning=4, critical=0)
+    private var limit: Int
+    private let pressureObservation: MemoryPressureObservation
 
     /// cooViewer-oxr.66: 同名ファイル差替えと再検査間隔を WebKit 抜きで
     /// 検証できるよう、アトラス生成器と単調時計を差し替え可能にする。
@@ -58,11 +66,37 @@ final class EPUBAtlasStore {
         identityRecheckInterval: TimeInterval = 5,
         now: @escaping @MainActor () -> TimeInterval = {
             ProcessInfo.processInfo.systemUptime
-        }
+        },
+        pressure: any MemoryPressureProviding = MemoryPressureMonitor.shared,
+        center: NotificationCenter = .default
     ) {
         self.makeAtlas = makeAtlas
         self.identityRecheckInterval = max(0, identityRecheckInterval)
         self.now = now
+        limit = Self.effectiveLimit(configured: configuredLimit,
+                                    level: pressure.memoryPressureLevel)
+        let observation = MemoryPressureObservation(center: center)
+        pressureObservation = observation
+        observation.setHandler({ [weak self] provider in
+            Task { @MainActor in
+                self?.applyMemoryPressure(provider.memoryPressureLevel)
+            }
+        }, provider: pressure)
+    }
+
+    /// 圧迫段階の変化: 保持上限を下げて未使用のアトラス(不可視ウインドウ/WebContent)を即退避する。
+    /// normal 復帰時は上限だけ戻す(設計書 §5)
+    func applyMemoryPressure(_ level: MemoryPressureLevel) {
+        limit = Self.effectiveLimit(configured: configuredLimit, level: level)
+        if level != .normal { evictIfNeeded() }
+    }
+
+    private static func effectiveLimit(configured: Int, level: MemoryPressureLevel) -> Int {
+        switch level {
+        case .normal: configured
+        case .warning: max(1, configured / 2)
+        case .critical: 0
+        }
     }
 
     /// 電力方針の変更を保持中の全アトラスへ適用する。次のジョブから反映され、
@@ -127,20 +161,24 @@ final class EPUBAtlasStore {
             }
         }
         if let running = loading[key] {
-            // タスクの戻り値を直接使う(atlases[key] を再読すると、生成側が
-            // 公開する前にこちらの継続が先に走ったとき偽 nil になる)
-            guard let loaded = await running.value else { return nil }
-            atlases[key] = loaded
+            // 生成タスク自体が MainActor で atlases[key] へ公開してから返るため、
+            // 継続順による偽 nil を防ぎつつ、待機中に失効・退避された旧アトラスを
+            // 再挿入(蘇り)させない。
+            guard let loaded = await running.task.value,
+                  let current = atlases[key],
+                  current.atlas === loaded.atlas else { return nil }
             touch(key)
             inUse[key, default: 0] += 1
-            return (key, loaded.atlas)
+            evictIfNeeded()
+            return (key, current.atlas)
         }
         // cooViewer-oxr.42 / 設計書 §2.4: 代理ソースが保持する解析済み
         // publication は同じ正規化パスに限って使い、EPUB の再解析を避ける。
         let supplied = canUsePreparsed ? preparsed.flatMap {
             CanonicalPath.normalize($0.url.path) == key ? $0 : nil
         } : nil
-        let task = Task { () -> CachedAtlas? in
+        let taskID = UUID()
+        let task = Task { [weak self] () -> CachedAtlas? in
             let publication: EPUBPublication?
             if let supplied {
                 publication = supplied
@@ -149,23 +187,31 @@ final class EPUBAtlasStore {
                     try? await EPUBStagingArea.shared.openPublication(at: url)
                 }.value
             }
-            guard let publication, !publication.isFixedLayout,
+            guard let self, let publication, !publication.isFixedLayout,
                   !publication.isDRMProtected else { return nil }
-            return CachedAtlas(
-                atlas: makeAtlas(publication),
-                fileIdentity: fileIdentity(for: url),
-                lastIdentityCheck: now())
+            let created = CachedAtlas(
+                atlas: self.makeAtlas(publication),
+                fileIdentity: self.fileIdentity(for: url),
+                lastIdentityCheck: self.now())
+            guard self.loading[key]?.id == taskID else {
+                created.atlas.invalidate()
+                return nil
+            }
+            self.loading[key] = nil
+            self.atlases[key] = created
+            self.touch(key)
+            return created
         }
-        loading[key] = task
+        loading[key] = LoadingTask(id: taskID, task: task)
         let loaded = await task.value
-        loading[key] = nil
-        guard let loaded else { return nil }
-        atlases[key] = loaded
+        if loading[key]?.id == taskID { loading[key] = nil }
+        guard let loaded, let current = atlases[key],
+              current.atlas === loaded.atlas else { return nil }
         touch(key)
         // 生成直後の自分を退避しないよう、増分を evict の前に置く
         inUse[key, default: 0] += 1
         evictIfNeeded()
-        return (key, loaded.atlas)
+        return (key, current.atlas)
     }
 
     private func fileIdentity(for url: URL) -> FileIdentity? {
@@ -183,7 +229,12 @@ final class EPUBAtlasStore {
     }
 
     private func release(_ key: String) {
-        if let n = inUse[key] { inUse[key] = n > 1 ? n - 1 : nil }
+        if let n = inUse[key] {
+            inUse[key] = n > 1 ? n - 1 : nil
+            if inUse[key] == nil, order.count > limit {
+                evictIfNeeded()
+            }
+        }
     }
 
     private func touch(_ key: String) {

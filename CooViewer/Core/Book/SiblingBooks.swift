@@ -10,11 +10,32 @@ enum SiblingBooks {
         return items
             .filter { !$0.name.hasPrefix(".") }
             .filter { item in
-                item.isDirectory
-                    || SupportedTypes.isBookFile(parent.appendingPathComponent(item.name))
+                item.isDirectory || SupportedTypes.isBookFileName(item.name)
             }
             .map(\.name)
             .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
             .map { parent.appendingPathComponent($0).path }
+    }
+
+    /// 現在の本の URL と兄弟一覧から次/前の本のパスを解決する。
+    /// 現在の本が削除・改名等で一覧に見つからない場合(失敗画面を含む)も、
+    /// 名前順(localizedStandardCompare)の挿入位置から前後の本へ抜けられる(cooViewer-jl8a)。
+    static func adjacentTarget(from currentURL: URL, in siblings: [String],
+                               forward: Bool) -> String? {
+        guard !siblings.isEmpty else { return nil }
+        let target: Int
+        if let current = siblings.firstIndex(of: currentURL.path) {
+            target = (current + (forward ? 1 : -1) + siblings.count) % siblings.count
+        } else {
+            let currentName = currentURL.lastPathComponent
+            let insertion = siblings.firstIndex {
+                URL(fileURLWithPath: $0).lastPathComponent
+                    .localizedStandardCompare(currentName) == .orderedDescending
+            } ?? siblings.count
+            target = forward
+                ? (insertion % siblings.count)
+                : ((insertion - 1 + siblings.count) % siblings.count)
+        }
+        return siblings[target]
     }
 }

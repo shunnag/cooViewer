@@ -440,7 +440,8 @@ final class Book {
         guard !isClosed, !Task.isCancelled, entries.indices.contains(index) else { return nil }
         let entry = entries[index]
         let key = entry.id
-        if cache.image(for: key, colorSpaceIdentity: decodeColorIdentity) != nil { return nil }
+        // 先読み確認は LRU を温めない(最大 80 件の走査で表示中見開きを追い出し側へ押し下げない)。
+        if cache.contains(key, colorSpaceIdentity: decodeColorIdentity) { return nil }
         let prefetch = PageRequestIntent.isPrefetch
         let display = PageRequestIntent.isDisplay && !prefetch
         if let running = inFlightLoads[key], !replacingPrefetch || !running.prefetch {
@@ -459,6 +460,11 @@ final class Book {
         let cap = displayPixelCap
         let colorTarget = decodeColorTarget
         let promotion = prefetch ? DecodePromotion() : nil
+        // 先読み時に静止 PNG/WebP を確定させておけば表示後の再読込(solid 巻き戻し)を避けられる。
+        // 非先読み(直接表示)は従来のアニメーション読込経路を保つ。
+        let animationProbe: AnimationFrameProbe? = (prefetch && !probedStaticAnimationIDs.contains(key)
+            && AnimatedImage.candidateExtensions.contains((entry.name as NSString).pathExtension.lowercased()))
+            ? AnimationFrameProbe() : nil
         // 網点処理の要求は読み込みごとに券を付けて渡す(切っているときは要求なしで従来の経路。設計書 §5)
         let ticket = printAppearanceLevel.map { _ in
             PrintAppearanceTicket(book: ObjectIdentifier(self), isPrefetch: prefetch)
@@ -474,10 +480,12 @@ final class Book {
                             try await PageRequestIntent.$decodePromotion.withValue(promotion) {
                                 // detached は TaskLocal を受け継がないので、ここで立て直す
                                 try await PageRequestIntent.$printAppearance.withValue(request) {
-                                    try Task.checkCancellation()
-                                    let image = try await source.image(for: entry, maxPixelSize: cap)
-                                    try Task.checkCancellation()
-                                    return image
+                                    try await PageRequestIntent.$animationFrameProbe.withValue(animationProbe) {
+                                        try Task.checkCancellation()
+                                        let image = try await source.image(for: entry, maxPixelSize: cap)
+                                        try Task.checkCancellation()
+                                        return image
+                                    }
                                 }
                             }
                         }
@@ -493,9 +501,11 @@ final class Book {
                     }
                 }
             }
+            let isStaticAnimation = animationProbe?.isStatic ?? false
             // 合流側も同じ完了を待つため、画像と寸法を公開してから結果を返す(設計書 §7.3)。
             return await MainActor.run { [weak self] in
-                self?.completeImageLoad(result, for: key, token: token) ?? result
+                if isStaticAnimation { self?.probedStaticAnimationIDs.insert(key) }
+                return self?.completeImageLoad(result, for: key, token: token) ?? result
             }
         }
         inFlightLoads[key] = (token, prefetch, promotion, ticket, task)
@@ -728,6 +738,37 @@ final class Book {
         }
     }
 
+    /// 設計書 §5: 常駐索引だけで完成画像の有無を同期確認し、ImageResampler の LRU を温めずに入力を解放する。
+    func evictDecodedOriginalsUsingResidency(candidate: DisplayCandidate, sizes: [CGSize],
+                                             processing: ImageProcessingSettings,
+                                             colorTarget: DisplayColorTarget,
+                                             protectedPageKeys: Set<String>) {
+        guard !isClosed, candidate.revision == stateRevision,
+              sizes.count == candidate.indices.count,
+              candidate.sources.count == candidate.indices.count else { return }
+        let adjacent = strongIntermediateRetentionIndices()
+        let targets = Set(Self.prefetchTargets(currentIndex: currentIndex, displayCount: lastDisplayCount,
+            ahead: prefetchAhead, behind: prefetchBehind, forward: lastMoveForward, count: entries.count,
+            volumeKey: { source.prefetchVolumeKey(for: entries[$0]) }))
+        for position in candidate.indices.indices {
+            let index = candidate.indices[position]
+            guard entries.indices.contains(index) else { continue }
+            let id = entries[index].id
+            let protected = targets.contains(index) || inFlightLoads[id] != nil
+                || protectedPageKeys.contains(pageKey(forEntryID: id))
+            if DecodedOriginalRetentionPolicy.canEvict(index: index, currentIndex: currentIndex,
+                decodeBehind: prefetchBehind, adjacentIndices: adjacent,
+                protected: protected, displayReady: true),
+               cache.contains(id, colorSpaceIdentity: decodeColorIdentity),
+               let key = ImageResampler.cacheIdentity(source: candidate.sources[position], to: sizes[position],
+                   cacheKey: pageKey(forEntryID: id), processing: processing,
+                   displayTarget: colorTarget), resampler.cacheResidency.contains(key) {
+                cache.remove(id, colorSpaceIdentity: decodeColorIdentity)
+                evictedResampleKeys[id] = key
+            }
+        }
+    }
+
     /// 設計書 §5: 完成画像の失効後も先読みを止め続けず、その場で通常の復号へ戻す。
     func hasCachedResampleForEvictedOriginal(at index: Int) -> Bool {
         guard entries.indices.contains(index) else { return false }
@@ -932,6 +973,7 @@ final class Book {
             explicitNavigationRevision &+= 1
             currentIndex = start
             lastMoveForward = false
+            declinePrefetchOutsideWindow()
             return .moved
         }
         return .superseded
@@ -1215,7 +1257,7 @@ final class Book {
     /// 仕事を残すと、移動先のページのデコードの間にエンジンがそれを始め、パス 1 を過ぎると止められずに
     /// 移動先の表示を待たせるため(13.4 MP の見開きで実測。設計書 §5)
     private func declinePrefetchOutsideWindow() {
-        guard !entries.isEmpty else { return }
+        guard printAppearanceLevel != nil, !entries.isEmpty else { return }
         let low = max(0, currentIndex - max(0, prefetchBehind))
         let high = min(entries.count - 1, currentIndex + 1 + max(0, prefetchAhead))
         let window = low <= high ? Set(entries[low...high].map(\.id)) : []

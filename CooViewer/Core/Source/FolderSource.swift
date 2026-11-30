@@ -12,6 +12,8 @@ final class FolderSource: BookSource {
     /// 統合は NestedFolderSource が担い、本クラスは列挙のみ行う)
     let nestedBookCandidates: [(fileURL: URL, relativePath: String)]
     let splitContinuationCandidateIndices: Set<Int>
+    /// 列挙時に見つけたフォルダ直下の ComicInfo.xml(無い場合に metadata() で余計な stat を出さない)。
+    private let comicInfoURL: URL?
 
     /// 撮影用の不変スナップショットは実フォルダや利用者の履歴に触れない(設計書 §7.4)。
     init(snapshotURL: URL, images: [PageEntry], nestedPaths: [String]) {
@@ -19,6 +21,7 @@ final class FolderSource: BookSource {
         pageEntries = images
         nestedBookCandidates = nestedPaths.map { (snapshotURL.appendingPathComponent($0), $0) }
         splitContinuationCandidateIndices = []
+        comicInfoURL = nil
     }
 
     var supportsDateSort: Bool { true }
@@ -34,9 +37,9 @@ final class FolderSource: BookSource {
 
     /// フォルダ直下の ComicInfo.xml を read-only で読む(cooViewer-4fi.2)。
     /// 巨大ファイル対策で 16MiB を上限にする(標準のメタデータは数 KB)。
-    /// macOS 既定 FS は大小無視なので綴りは標準の "ComicInfo.xml" を使う
+    /// 列挙済みの URL を使い、存在しないフォルダでの余計な stat(NAS 往復)を避ける。
     func metadata() async -> ComicInfo? {
-        let candidate = url.appendingPathComponent("ComicInfo.xml")
+        guard let candidate = comicInfoURL else { return nil }
         let size = (try? candidate.resourceValues(
             forKeys: [.fileSizeKey]).fileSize) ?? 0
         guard size > 0, size <= 16 << 20,
@@ -92,27 +95,48 @@ final class FolderSource: BookSource {
             )
         }
 
-        fileURLs = Self.sortedByPath(fileURLs)
-
         let basePath = url.standardizedFileURL.path
         let fastPrefixes = Self.fastPrefixes(for: url, standardizedBasePath: basePath)
-        var entries: [PageEntry] = []
-        var candidates: [(fileURL: URL, relativePath: String)] = []
+
+        // 対象外のファイルやディレクトリをソート前に弾き、大量項目時の URL.path 変換とソート負荷を抑える。
+        // 相対順は部分列に対する同一比較器なので従来と変わらない。
+        var filteredURLs: [URL] = []
+        var foundComicInfo: URL?
         for fileURL in fileURLs {
-            let isImage = SupportedTypes.isImageFile(fileURL.lastPathComponent)
+            let name = fileURL.lastPathComponent
+            if name.caseInsensitiveCompare("ComicInfo.xml") == .orderedSame {
+                let isDir = (try? fileURL.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
+                if !isDir {
+                    let isTopLevel = !readSubFolders
+                        || !Self.relativePath(of: fileURL, fastPrefixes: fastPrefixes,
+                                              standardizedBasePath: basePath).path.contains("/")
+                    if isTopLevel, foundComicInfo == nil || name == "ComicInfo.xml" {
+                        foundComicInfo = fileURL
+                    }
+                }
+                continue
+            }
+            let isImage = SupportedTypes.isImageFile(name)
             // 分割書庫の続き巻(.002/.r00 等)は候補にしない(先頭巻から
             // KaitoKit が .z01…zip、.r00/.partN、.001 系の分割巻を処理する。設計書 §2.4)
-            let isBook = SupportedTypes.isBookFile(fileURL)
+            let isBook = !isImage && SupportedTypes.isBookFileName(name)
                 && !SupportedTypes.isSplitVolumeContinuation(
-                    fileURL.pathExtension.lowercased())
+                    (name as NSString).pathExtension.lowercased())
             guard isImage || isBook else { continue }
+            filteredURLs.append(fileURL)
+        }
+        filteredURLs = Self.sortedByPath(filteredURLs)
+
+        var entries: [PageEntry] = []
+        var candidates: [(fileURL: URL, relativePath: String)] = []
+        for fileURL in filteredURLs {
             let values = try? fileURL.resourceValues(forKeys: Set(keys))
             if values?.isDirectory == true { continue }
 
             let relativePath = Self.relativePath(of: fileURL, fastPrefixes: fastPrefixes,
                                                  standardizedBasePath: basePath).path
 
-            if isImage {
+            if SupportedTypes.isImageFile(fileURL.lastPathComponent) {
                 entries.append(PageEntry(
                     id: entries.count,
                     name: fileURL.lastPathComponent,
@@ -125,6 +149,7 @@ final class FolderSource: BookSource {
                 candidates.append((fileURL: fileURL, relativePath: relativePath))
             }
         }
+        self.comicInfoURL = foundComicInfo
         self.pageEntries = entries
         self.nestedBookCandidates = candidates
         // KaitoKit は先頭巻の綴りと桁幅で続きを開くため、ボリュームの名前比較規則に従って照合する。

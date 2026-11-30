@@ -16,17 +16,32 @@ enum MediaSpeedProbe {
     private static let benchmarkBudget: TimeInterval = 0.25
     private static let benchmarkChunkBytes = 1 << 20
 
-    /// ボリューム(マウントポイント)単位の判定結果キャッシュ。
+    /// ボリューム(マウントポイント)単位の判定結果キャッシュと進行中プローブの合流表。
     /// ベンチを同じボリュームで何度も走らせない(セッション内有効)
     private static let cache = OSAllocatedUnfairLock(initialState: [String: MediaProfile]())
+    private static let inFlight = OSAllocatedUnfairLock(initialState: [String: Task<MediaProfile, Never>]())
 
     /// url(本のファイル/フォルダ)が載るボリュームのプロファイルを返す。
-    /// ブロッキング I/O を含むためワーカースレッドで実行する
+    /// 死んだ SMB マウントで Swift 協調スレッドプールを枯渇させないようボリューム別プローブキューで
+    /// 実行し、同一マウントへの並行要求も合流する(設計書 §7.3)。
     static func profile(for url: URL) async -> MediaProfile {
         let path = url.path
-        return await Task.detached(priority: .userInitiated) {
-            profileSync(path: path)
-        }.value
+        let mountKey = MountTableCache.live.current().mountPoint(forPath: path)
+        let task = inFlight.withLock { table -> Task<MediaProfile, Never> in
+            if let existing = table[mountKey] { return existing }
+            let created = Task<MediaProfile, Never>(priority: .userInitiated) {
+                await FileManagerProbe.queue(for: url).run {
+                    profileSync(path: path)
+                }
+            }
+            table[mountKey] = created
+            return created
+        }
+        let result = await task.value
+        inFlight.withLock { table in
+            if table[mountKey] == task { table[mountKey] = nil }
+        }
+        return result
     }
 
     private static func profileSync(path: String) -> MediaProfile {

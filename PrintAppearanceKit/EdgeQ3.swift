@@ -68,7 +68,7 @@ func q3BoxTL(src: UnsafePointer<UInt8>, W: Int, H: Int, lo: UnsafeMutablePointer
 func q3ClampCPU(lin: UnsafePointer<Float>, delta: UnsafeMutablePointer<Float>, src: UnsafePointer<UInt8>, W: Int, H: Int,
                 threads: Int) -> Int {
     let n = W * H
-    // ページの 4 倍の一時領域は仮想記憶に置き、手放したらすぐ OS へ返す(設計書 §2.3)。
+    // ページの 4 倍の一時領域は仮想記憶に置き、手放したらすぐ OS へ返す(設計書 §5)。
     // 確保できなければ従来の確保に戻る(どちらも確保できなければ止まるのは従来と同じ)
     let vm = try? PageBuffer(byteCount: 4 * n)
     let heap = vm == nil ? UnsafeMutablePointer<UInt8>.allocate(capacity: 4 * n) : nil

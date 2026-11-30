@@ -7,24 +7,24 @@ import AppKit
 final class PageBarView: NSView {
     /// 0.0-1.0 の進捗(既読率)
     var progress: Double = 0 {
-        didSet { needsDisplay = true }
+        didSet { if progress != oldValue { needsDisplay = true } }
     }
 
     // 色(仕様書 §6.1 PageBarBGColor/PageBarBorderColor/PageBarReadedColor)
     var backgroundColor: NSColor = .black.withAlphaComponent(0.8) {
-        didSet { needsDisplay = true }
+        didSet { if backgroundColor != oldValue { needsDisplay = true } }
     }
 
     var borderColor: NSColor = .white {
-        didSet { needsDisplay = true }
+        didSet { if borderColor != oldValue { needsDisplay = true } }
     }
 
     var readColor: NSColor = .white.withAlphaComponent(0.5) {
-        didSet { needsDisplay = true }
+        didSet { if readColor != oldValue { needsDisplay = true } }
     }
 
     var readsFromLeft = false {
-        didSet { needsDisplay = true }
+        didSet { if readsFromLeft != oldValue { needsDisplay = true } }
     }
 
     /// クリック位置(読み方向基準の 0.0-1.0)でのジャンプ要求

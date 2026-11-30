@@ -45,6 +45,13 @@ enum ImageDecoding {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
             return try decodeWithAppKit(data, maxPixelSize: maxPixelSize)
         }
+        // デコード完了後にフレーム数を記録する(先読みの静止 PNG/WebP の再読込を避ける)。
+        // defer に置くことで、上限なし JPEG 復号の前にソースへ問い合わせない規則を保つ。
+        defer {
+            if let probe = PageRequestIntent.animationFrameProbe {
+                probe.record(frameCount: CGImageSourceGetCount(source))
+            }
+        }
         // ゲインマップ付き HDR は EDR 表示用にフル HDR デコードする
         // (長辺 8192px まで。CALayer 側は preferredDynamicRange = .high)
         // サムネイル等の小さな要求(< 2048px)はフル HDR デコードしない
@@ -135,6 +142,24 @@ enum ImageDecoding {
         ]
         guard let image = CGImageSourceCreateImageAtIndex(source, 0, options as CFDictionary) else {
             return try decodeWithAppKit(data, maxPixelSize: maxPixelSize)
+        }
+        // 上限なし経路でも EXIF 回転(2〜8)を正しく反映する。復号後にプロパティを読むため
+        // orientation == 1 の JPEG では従来と 1 バイトも変わらない(PrintAppearanceKit と整合)。
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        let orientation = (properties?[kCGImagePropertyOrientation] as? NSNumber)?.uint32Value ?? 1
+        if orientation != 1, !DisplayColorTarget.preservesHDR(image) {
+            let swapped = (5...8).contains(orientation)
+            let w = swapped ? image.height : image.width
+            let h = swapped ? image.width : image.height
+            let sourceSpace = image.colorSpace
+            let fallbackSpace = (sourceSpace?.model == .rgb || DisplayColorTarget.isOpaqueGray(image))
+                ? sourceSpace : nil
+            let space = displayTarget?.space(for: image) ?? fallbackSpace
+                ?? CGColorSpace(name: CGColorSpace.sRGB)!
+            if let rotated = DisplayColorTarget.draw(image, width: w, height: h, space: space,
+                                                     orientation: orientation) {
+                return rotated
+            }
         }
         return displayTarget?.converted(image) ?? image
     }

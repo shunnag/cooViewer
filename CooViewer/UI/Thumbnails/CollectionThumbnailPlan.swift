@@ -106,6 +106,25 @@ struct CollectionThumbnailPlan: Sendable {
 struct ActiveCollectionOverlay {
     let plan: CollectionThumbnailPlan
     let baseEntries: [PageEntry]
+    let baseBookID: ObjectIdentifier?
+    let baseEntriesGeneration: Int?
+
+    init(plan: CollectionThumbnailPlan, baseEntries: [PageEntry],
+         baseBookID: ObjectIdentifier? = nil, baseEntriesGeneration: Int? = nil) {
+        self.plan = plan
+        self.baseEntries = baseEntries
+        self.baseBookID = baseBookID
+        self.baseEntriesGeneration = baseEntriesGeneration
+    }
+
+    @MainActor
+    func matches(book: Book) -> Bool {
+        if let baseBookID, let baseEntriesGeneration {
+            return baseBookID == ObjectIdentifier(book)
+                && baseEntriesGeneration == book.entriesGeneration
+        }
+        return baseEntries == book.entries
+    }
 }
 
 /// 展開計画のサムネイル供給: 実ページは合本ソースへ、EPUB 画面は

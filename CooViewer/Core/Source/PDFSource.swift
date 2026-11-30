@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import os
 import PDFKit
 
 /// PDF を本として読む(仕様書 §4.14)。
@@ -78,7 +79,10 @@ actor PDFSource: BookSource {
     private var renderers: [PDFPageRenderer] = []
     private var rendererBusyCounts: [Int] = []
     private var rendererPages: [Int] = []
+    private var pendingRendererGrowths = 0
+    private var rendererGrowthWaiters: [CheckedContinuation<Void, Never>] = []
     private var poolGrowthDisabled = false
+    private nonisolated let parallelLoadsSupported = OSAllocatedUnfairLock(initialState: true)
     private var storedPassword: String?
     private static let rendererPoolSize = 3
 
@@ -86,45 +90,95 @@ actor PDFSource: BookSource {
     private var thumbnailRenderer: PDFPageRenderer?
     private var thumbnailBusyCount = 0
     private var thumbnailBatchCount = 0
+    private var pendingThumbnailGrowth = false
+    private var thumbnailGrowthWaiters: [CheckedContinuation<Void, Never>] = []
 
-    private func makeRenderer() -> PDFPageRenderer? {
-        if let sourceData {
-            return PDFPageRenderer(data: sourceData, password: storedPassword,
-                                   expectedPageCount: document.pageCount)
-        }
-        return PDFPageRenderer(url: url, password: storedPassword,
-                               expectedPageCount: document.pageCount)
+    private func updateParallelLoadsFlag() {
+        let supported = !(poolGrowthDisabled && renderers.isEmpty)
+        parallelLoadsSupported.withLock { $0 = supported }
     }
 
-    private func acquireRenderer(pageIndex: Int) -> (index: Int, renderer: PDFPageRenderer)? {
+    private struct RendererBuildSpec: Sendable {
+        let sourceData: Data?
+        let url: URL
+        let password: String?
+        let expectedPageCount: Int
+
+        func build() -> PDFPageRenderer? {
+            if let sourceData {
+                return PDFPageRenderer(data: sourceData, password: password,
+                                       expectedPageCount: expectedPageCount)
+            }
+            return PDFPageRenderer(url: url, password: password,
+                                   expectedPageCount: expectedPageCount)
+        }
+    }
+
+    private enum AcquireRendererStep: Sendable {
+        case ready(Int, PDFPageRenderer)
+        case grow(RendererBuildSpec)
+        case wait
+        case fallbackMain
+    }
+
+    private func beginAcquireRenderer(pageIndex: Int) -> AcquireRendererStep {
         // ロック中はレンダラーを作らない(解錠前の再試行でディスクを叩かない)
-        guard !document.isLocked else { return nil }
+        guard !document.isLocked else { return .fallbackMain }
         // 直前に同じページを受け持った文書を優先し、ルーペの再復号を避ける(設計書 §5)。
         if let warm = rendererPages.firstIndex(of: pageIndex) {
             rendererBusyCounts[warm] += 1
-            return (warm, renderers[warm])
+            return .ready(warm, renderers[warm])
         }
         if let idle = rendererBusyCounts.indices.first(
             where: { rendererBusyCounts[$0] == 0 }) {
             rendererBusyCounts[idle] += 1
             rendererPages[idle] = pageIndex
-            return (idle, renderers[idle])
+            return .ready(idle, renderers[idle])
         }
-        if !poolGrowthDisabled, renderers.count < Self.rendererPoolSize {
-            // ページ数一致を検証してから採用する(開いた後にファイルが
-            // 差し替えられた場合、entries()/見開き判定と食い違う描画を防ぐ)。
-            // メモリ背景(暗号化親のネスト PDF)は共有 Data から再オープンし、
-            // 平文を disk に置かずに並列レンダリングを保つ(cooViewer-6ax)
-            if let renderer = makeRenderer() {
-                renderers.append(renderer)
-                rendererBusyCounts.append(1)
-                rendererPages.append(pageIndex)
-                return (renderers.count - 1, renderer)
-            }
+        if !poolGrowthDisabled, renderers.count + pendingRendererGrowths < Self.rendererPoolSize {
+            // PDFDocument(url:) の I/O と解析を actor 外で行うため、成長枠だけを先に予約する(cooViewer-9pf4)。
+            pendingRendererGrowths += 1
+            return .grow(RendererBuildSpec(sourceData: sourceData, url: url,
+                                           password: storedPassword,
+                                           expectedPageCount: document.pageCount))
+        }
+        if renderers.isEmpty {
+            return pendingRendererGrowths > 0 ? .wait : .fallbackMain
+        }
+        // 上限到達(または成長不能)時はいちばん空いているレンダラーに相乗り
+        var index = 0
+        for i in rendererBusyCounts.indices
+            where rendererBusyCounts[i] < rendererBusyCounts[index] { index = i }
+        rendererBusyCounts[index] += 1
+        rendererPages[index] = pageIndex
+        return .ready(index, renderers[index])
+    }
+
+    private func waitForRendererGrowth() async {
+        guard pendingRendererGrowths > 0, renderers.isEmpty else { return }
+        await withCheckedContinuation { continuation in
+            rendererGrowthWaiters.append(continuation)
+        }
+    }
+
+    private func finishGrowRenderer(_ created: PDFPageRenderer?,
+                                    pageIndex: Int) -> (index: Int, renderer: PDFPageRenderer)? {
+        pendingRendererGrowths = max(0, pendingRendererGrowths - 1)
+        let waiters = rendererGrowthWaiters
+        rendererGrowthWaiters.removeAll()
+        defer { for waiter in waiters { waiter.resume() } }
+        if let renderer = created, !document.isLocked {
+            renderers.append(renderer)
+            rendererBusyCounts.append(1)
+            rendererPages.append(pageIndex)
+            updateParallelLoadsFlag()
+            return (renderers.count - 1, renderer)
+        }
+        if created == nil, !document.isLocked {
             poolGrowthDisabled = true
+            updateParallelLoadsFlag()
         }
         guard !renderers.isEmpty else { return nil }
-        // 上限到達(または成長不能)時はいちばん空いているレンダラーに相乗り
         var index = 0
         for i in rendererBusyCounts.indices
             where rendererBusyCounts[i] < rendererBusyCounts[index] { index = i }
@@ -133,17 +187,35 @@ actor PDFSource: BookSource {
         return (index, renderers[index])
     }
 
+    private nonisolated func acquireRendererOffActor(pageIndex: Int) async -> (index: Int, renderer: PDFPageRenderer)? {
+        while true {
+            switch await beginAcquireRenderer(pageIndex: pageIndex) {
+            case .ready(let index, let renderer):
+                return (index, renderer)
+            case .fallbackMain:
+                return nil
+            case .wait:
+                await waitForRendererGrowth()
+            case .grow(let spec):
+                let built = spec.build()
+                return await finishGrowRenderer(built, pageIndex: pageIndex)
+            }
+        }
+    }
+
     private func releaseRenderer(_ index: Int) {
         if rendererBusyCounts.indices.contains(index) {
             rendererBusyCounts[index] -= 1
         }
+        if !renderers.isEmpty {
+            ArchiveDecodedStateCache.shared.scheduleRecordUse(self)
+        }
     }
 
-    /// プールがある限り並列レンダリング可能。
-    /// 宣言を要件と同じ async にしてある: 同期宣言だと async 文脈の直接呼び出しが
-    /// 「async 優先」規則でプロトコル拡張の既定実装(false)に解決されてしまう
-    func currentlySupportsParallelPageLoads() async -> Bool {
-        !(poolGrowthDisabled && renderers.isEmpty)
+    /// プールがある限り並列レンダリング可能。actor ホップなしで参照しつつ、
+    /// プロトコル要件と同じ async シグネチャで既定実装(false)への解決を防ぐ(cooViewer-9pf4)。
+    nonisolated func currentlySupportsParallelPageLoads() async -> Bool {
+        parallelLoadsSupported.withLock { $0 }
     }
 
     nonisolated func image(for entry: PageEntry, maxPixelSize: Int?) async throws -> CGImage {
@@ -151,7 +223,7 @@ actor PDFSource: BookSource {
         if PageRequestIntent.isThumbnail {
             return try await thumbnailImage(for: entry, maxPixelSize: maxPixelSize)
         }
-        guard let (index, renderer) = await acquireRenderer(pageIndex: entry.id) else {
+        guard let (index, renderer) = await acquireRendererOffActor(pageIndex: entry.id) else {
             return try await renderWithMainDocument(
                 entry: entry, maxPixelSize: maxPixelSize, pixelScale: nil,
                 displayColorTarget: PageRequestIntent.displayColorTarget)
@@ -173,7 +245,7 @@ actor PDFSource: BookSource {
     /// 通常表示の 2 倍キャップとは独立で、非使用時のコストに影響しない。
     nonisolated func loupeImage(for entry: PageEntry, pixelScale: CGFloat) async throws -> CGImage {
         let capped = min(pixelScale, 6.0)
-        guard let (index, renderer) = await acquireRenderer(pageIndex: entry.id) else {
+        guard let (index, renderer) = await acquireRendererOffActor(pageIndex: entry.id) else {
             return try await renderWithMainDocument(
                 entry: entry, maxPixelSize: nil, pixelScale: capped,
                 displayColorTarget: PageRequestIntent.displayColorTarget)
@@ -191,25 +263,75 @@ actor PDFSource: BookSource {
         }
     }
 
-    private func acquireThumbnailRenderer() -> PDFPageRenderer? {
-        guard !document.isLocked else { return nil }
-        if thumbnailRenderer == nil {
-            thumbnailRenderer = makeRenderer()
-            if thumbnailRenderer != nil { thumbnailBatchCount += 1 }
+    private enum ThumbnailRendererStep: Sendable {
+        case ready(PDFPageRenderer)
+        case grow(RendererBuildSpec)
+        case wait
+        case fallbackMain
+    }
+
+    private func beginAcquireThumbnailRenderer() -> ThumbnailRendererStep {
+        guard !document.isLocked else { return .fallbackMain }
+        if let thumbnailRenderer {
+            thumbnailBusyCount += 1
+            return .ready(thumbnailRenderer)
         }
-        guard let thumbnailRenderer else { return nil }
+        if !pendingThumbnailGrowth {
+            pendingThumbnailGrowth = true
+            return .grow(RendererBuildSpec(sourceData: sourceData, url: url,
+                                           password: storedPassword,
+                                           expectedPageCount: document.pageCount))
+        }
+        return .wait
+    }
+
+    private func waitForThumbnailGrowth() async {
+        guard pendingThumbnailGrowth, thumbnailRenderer == nil else { return }
+        await withCheckedContinuation { continuation in
+            thumbnailGrowthWaiters.append(continuation)
+        }
+    }
+
+    private func finishGrowThumbnailRenderer(_ created: PDFPageRenderer?) -> PDFPageRenderer? {
+        pendingThumbnailGrowth = false
+        let waiters = thumbnailGrowthWaiters
+        thumbnailGrowthWaiters.removeAll()
+        defer { for waiter in waiters { waiter.resume() } }
+        if let thumbnailRenderer {
+            thumbnailBusyCount += 1
+            return thumbnailRenderer
+        }
+        guard let created, !document.isLocked else { return nil }
+        thumbnailRenderer = created
+        thumbnailBatchCount += 1
         thumbnailBusyCount += 1
-        return thumbnailRenderer
+        return created
+    }
+
+    private nonisolated func acquireThumbnailRendererOffActor() async -> PDFPageRenderer? {
+        while true {
+            switch await beginAcquireThumbnailRenderer() {
+            case .ready(let renderer):
+                return renderer
+            case .fallbackMain:
+                return nil
+            case .wait:
+                await waitForThumbnailGrowth()
+            case .grow(let spec):
+                let built = spec.build()
+                return await finishGrowThumbnailRenderer(built)
+            }
+        }
     }
 
     private func releaseThumbnailRenderer() {
-        thumbnailBusyCount -= 1
+        thumbnailBusyCount = max(0, thumbnailBusyCount - 1)
         if thumbnailBusyCount == 0 { thumbnailRenderer = nil }
     }
 
     private nonisolated func thumbnailImage(for entry: PageEntry,
                                             maxPixelSize: Int?) async throws -> CGImage {
-        guard let renderer = await acquireThumbnailRenderer() else {
+        guard let renderer = await acquireThumbnailRendererOffActor() else {
             return try await renderWithMainDocument(
                 entry: entry, maxPixelSize: maxPixelSize, pixelScale: nil)
         }
@@ -262,5 +384,21 @@ actor PDFSource: BookSource {
             storedPassword = password  // プールのレンダラー作成時に引き継ぐ
         }
         return unlocked ? .accepted : .rejected
+    }
+}
+
+extension PDFSource: ArchiveDecodedStateOwner {
+    /// 合本で多数の PDF を巡回したときに待機中レンダラー文書を回収する(cooViewer-9pf4)。
+    func releaseIdleDecodedState() -> Bool {
+        guard rendererBusyCounts.allSatisfy({ $0 == 0 }),
+              pendingRendererGrowths == 0,
+              thumbnailBusyCount == 0,
+              !pendingThumbnailGrowth else { return false }
+        renderers.removeAll()
+        rendererBusyCounts.removeAll()
+        rendererPages.removeAll()
+        thumbnailRenderer = nil
+        updateParallelLoadsFlag()
+        return true
     }
 }

@@ -218,12 +218,16 @@ final class KaitoKitEngine: ArchiveEngine {
     }
 
     /// 生成窓口は errno を保持する。protocol の旧 failable init は偽エンジン向けに残す。
-    static func open(file path: String, role: ArchiveReaderRole) throws -> KaitoKitEngine {
-        try KaitoKitEngine(file: path, options: Self.options(role: role))
+    static func open(file path: String, role: ArchiveReaderRole, password: String? = nil) throws -> KaitoKitEngine {
+        var opts = Self.options(role: role)
+        opts.password = password
+        return try KaitoKitEngine(file: path, options: opts)
     }
 
-    static func open(data: Data, role: ArchiveReaderRole) throws -> KaitoKitEngine {
-        try KaitoKitEngine(data: data, options: Self.options(role: role))
+    static func open(data: Data, role: ArchiveReaderRole, password: String? = nil) throws -> KaitoKitEngine {
+        var opts = Self.options(role: role)
+        opts.password = password
+        return try KaitoKitEngine(data: data, options: opts)
     }
 
     convenience init?(file path: String, role: ArchiveReaderRole) {
@@ -361,7 +365,10 @@ final class KaitoKitEngine: ArchiveEngine {
         if let identity = input.identityForLookup, ArchiveQuickOpenPolicy.isDistrusted(identity),
            options.rar5QuickOpenPolicy != .never { return nil }
         guard !quickOpenRecoveryAttempted || options.rar5QuickOpenPolicy == .never else { return nil }
-        let executionOptions = Self.options(role: role)
+        var executionOptions = Self.options(role: role)
+        // KaitoKit の reopen(options:) は開いた時点と異なるパスワード指定を拒否し、
+        // 元のパスワードを自動継承する。ヘッダ暗号化書庫で開いた時点の password だけ引き継ぐ。
+        executionOptions.password = options.password
         // 設計書 §5 の展開係予算と open 時点の電力・入力遅延方針を適用する。
         // lazyLocalHeaders や rar5QuickOpenPolicy も設定変更で異なり得るが、reopen は変更を許さない。
         // その場合は例外を呼出し側で受け、従来の openFile / openData へ戻す(設計書 §7.5)。
@@ -393,19 +400,40 @@ struct ArchiveEngineFactory: Sendable {
         -> (any ArchiveEngine)?
     typealias DataOpener = @Sendable (ArchiveEngineKind, Data, ArchiveReaderRole) throws
         -> (any ArchiveEngine)?
+    typealias PasswordFileOpener = @Sendable (ArchiveEngineKind, String, ArchiveReaderRole, String?) throws
+        -> (any ArchiveEngine)?
+    typealias PasswordDataOpener = @Sendable (ArchiveEngineKind, Data, ArchiveReaderRole, String?) throws
+        -> (any ArchiveEngine)?
 
     let openFile: FileOpener
     let openData: DataOpener
+    let openFileWithPassword: PasswordFileOpener
+    let openDataWithPassword: PasswordDataOpener
+
+    init(openFile: @escaping FileOpener, openData: @escaping DataOpener) {
+        self.openFile = openFile
+        self.openData = openData
+        self.openFileWithPassword = { kind, path, role, _ in try openFile(kind, path, role) }
+        self.openDataWithPassword = { kind, data, role, _ in try openData(kind, data, role) }
+    }
+
+    init(openFileWithPassword: @escaping PasswordFileOpener,
+         openDataWithPassword: @escaping PasswordDataOpener) {
+        self.openFile = { kind, path, role in try openFileWithPassword(kind, path, role, nil) }
+        self.openData = { kind, data, role in try openDataWithPassword(kind, data, role, nil) }
+        self.openFileWithPassword = openFileWithPassword
+        self.openDataWithPassword = openDataWithPassword
+    }
 
     static let live = ArchiveEngineFactory(
-        openFile: { kind, path, role in
+        openFileWithPassword: { kind, path, role, password in
             switch kind {
-            case .kaitokit: try KaitoKitEngine.open(file: path, role: role)
+            case .kaitokit: try KaitoKitEngine.open(file: path, role: role, password: password)
             }
         },
-        openData: { kind, data, role in
+        openDataWithPassword: { kind, data, role, password in
             switch kind {
-            case .kaitokit: try KaitoKitEngine.open(data: data, role: role)
+            case .kaitokit: try KaitoKitEngine.open(data: data, role: role, password: password)
             }
         }
     )

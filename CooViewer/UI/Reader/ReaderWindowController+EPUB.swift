@@ -376,11 +376,8 @@ extension ReaderWindowController: EPUBReaderViewDelegate {
     }
 
     func dismissEPUBMode() {
-        // 退出中の押下を画像本や次の EPUB へ持ち越さない(設計書 §2.4)。
-        if let epubMouseMonitor {
-            NSEvent.removeMonitor(epubMouseMonitor)
-            self.epubMouseMonitor = nil
-        }
+        // 退出中の押下や全イベントモニタを画像本・次の EPUB へ持ち越さない(設計書 §2.4)。
+        removeEPUBEventMonitors()
         epubMouseRecognizer = MouseGestureRecognizer()
         guard isEPUBMode else { return }
         endEPUBSession()
@@ -714,6 +711,28 @@ extension ReaderWindowController: EPUBReaderViewDelegate {
     }
 
     // MARK: - キー入力(WKWebView がキーを食うためローカルモニタで捕捉)
+
+    /// EPUB 表示中だけ張るローカルイベントモニタをすべて外す。
+    /// キー/ジェスチャ/スクロールモニタを残すと、画像本へ戻った後も
+    /// 全アプリ入力で不要なクロージャが走り続けるのを防ぐ。
+    private func removeEPUBEventMonitors() {
+        if let epubKeyMonitor {
+            NSEvent.removeMonitor(epubKeyMonitor)
+            self.epubKeyMonitor = nil
+        }
+        if let epubGestureMonitor {
+            NSEvent.removeMonitor(epubGestureMonitor)
+            self.epubGestureMonitor = nil
+        }
+        if let epubScrollMonitor {
+            NSEvent.removeMonitor(epubScrollMonitor)
+            self.epubScrollMonitor = nil
+        }
+        if let epubMouseMonitor {
+            NSEvent.removeMonitor(epubMouseMonitor)
+            self.epubMouseMonitor = nil
+        }
+    }
 
     func installEPUBKeyMonitorIfNeeded() {
         guard epubKeyMonitor == nil else { return }

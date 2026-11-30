@@ -2,7 +2,7 @@ import XCTest
 @testable import PrintAppearanceKit
 
 /// 1 ページの間だけ使う作業域(EngineScratch.swift)の検査。ピークの列・A2 の表・ノッチの項目を
-/// ページごとに malloc せず、エンジンが持つ仮想記憶の領域に置く(設計書 §2.3)。
+/// ページごとに malloc せず、エンジンが持つ仮想記憶の領域に置く(設計書 §5)。
 /// 伸ばし方・巻き戻し・印の読み方が、列や表の中身を変えないことを確かめる
 final class PrintAppearanceScratchTests: XCTestCase {
 

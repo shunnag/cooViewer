@@ -227,7 +227,7 @@ extension ReaderWindowController {
                 && map.entries == context.entries ? map : nil
         }
         if let book, book.source.url.path == map.folderPath,
-           map.entries == book.entries {
+           map.matches(book: book) {
             return map
         }
         return nil
@@ -241,16 +241,19 @@ extension ReaderWindowController {
         let entries: [PageEntry]
         let placeholders: [(index: Int, url: URL)]
         let collectionSource: any BookSource
+        let bookIdentity: (id: ObjectIdentifier, generation: Int)?
         if let context = epubCollectionContext {
             folderURL = context.folderURL
             entries = context.entries
             placeholders = context.reflowPlaceholders
             collectionSource = context.source
+            bookIdentity = nil
         } else if let book, book.source is NestedFolderSource {
             folderURL = book.source.url
             entries = book.entries
             placeholders = book.reflowPlaceholders
             collectionSource = book.source
+            bookIdentity = (ObjectIdentifier(book), book.entriesGeneration)
         } else {
             collectionPageMaps.reset()
             return
@@ -271,7 +274,9 @@ extension ReaderWindowController {
         let requestKey = CollectionPageMapState.Key(
             folderPath: folderURL.path, metricsKey: key)
         if let map = collectionPageMaps.current, map.folderPath == folderURL.path,
-           map.metricsKey == key, map.entries == entries {
+           map.metricsKey == key,
+           (bookIdentity.flatMap { id in map.bookID == id.id && map.entriesGeneration == id.generation }
+            ?? (map.entries == entries)) {
             // 開いている巻がまさに欠落中で、同一メトリクスのリーダー census が
             // 出ているなら、上限後でもゼロコスト(atlas 呼び出しなし)で差し込む
             let canSelfHeal: Bool = {
@@ -329,7 +334,9 @@ extension ReaderWindowController {
             guard stillSame else { return }
             let map = CollectionPageMap.make(
                 folderPath: folderURL.path, metricsKey: key,
-                entries: entries, counts: counts)
+                entries: entries, counts: counts,
+                bookID: bookIdentity?.id,
+                entriesGeneration: bookIdentity?.generation)
             guard self.collectionPageMaps.publish(map, for: request) else { return }
             // 表示へ即時反映
             if self.isEPUBMode {
