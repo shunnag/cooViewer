@@ -65,9 +65,13 @@ actor ImageResampler {
         return true
     }
 
-    /// close の取消し済み更新を排出してから呼び、閉じた本の保持条件を残さない(設計書 §7.3)。
+    /// close の取消し済み更新を排出してから呼び、閉じた本の保持条件と原寸中間画像を解放する(設計書 §7.3)。
     func removeStrongIntermediateRetention(bookKey: String) {
         strongRetainedPageKeys.removeValue(forKey: bookKey)
+        let doomed = strongIntermediatePageKeys.compactMap { key, pageKey in
+            Self.bookKey(for: pageKey) == bookKey ? key : nil
+        }
+        for key in doomed { removeEntry(key) }
     }
 
     /// 表示・先読み共通の「本キー#エントリ ID」から所有する本だけを取り出す。
@@ -98,6 +102,58 @@ actor ImageResampler {
     private let noiseReductionOverride: (@Sendable (CGImage, NoiseReductionLevel) -> CGImage?)?
     private let upscaleOverride: (@Sendable (CGImage, CGSize) -> CGImage?)?
     private let superResolver: MLSuperResolver
+
+    /// GPU/CPU の重い画像処理は actor の外で実行し、前景の cached / displayImage / stats /
+    /// メモリ圧迫処理が背景の先行リサンプルで詰まらないようにする。
+    private static let workQueue = DispatchQueue(
+        label: "jp.coo.cooViewer.imageResampler.work",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+
+    private nonisolated static func runOffActor<T: Sendable>(
+        _ work: @escaping @Sendable () -> T
+    ) async -> T {
+        await withCheckedContinuation { continuation in
+            workQueue.async {
+                continuation.resume(returning: work())
+            }
+        }
+    }
+
+    private func ensureMetalFX() -> MetalFXUpscaler? {
+        if metalFX == nil { metalFX = MetalFXUpscaler() }
+        return metalFX
+    }
+
+    private func ensureLanczos() -> LanczosDownscaler? {
+        if lanczos == nil { lanczos = LanczosDownscaler() }
+        return lanczos
+    }
+
+    private func ensureNoiseReducer() -> NoiseReducer? {
+        if noiseReducer == nil { noiseReducer = NoiseReducer() }
+        return noiseReducer
+    }
+
+    /// 共有タスク完了時に inFlight を確実に片付ける(待ち手が先に離脱した場合の残留防止)。
+    private func runInFlightResample(
+        id: UUID, image: CGImage, width: Int, height: Int, key: String,
+        cacheKey: String, upscaleWithMetalFX: Bool,
+        noiseReduction: NoiseReductionLevel, superResEncrypted: Bool,
+        displayTarget: DisplayColorTarget?, writeGeneration: UUID,
+        request: SRJobRequest
+    ) async -> CGImage? {
+        defer {
+            if inFlight[key]?.id == id { inFlight[key] = nil }
+        }
+        return await computeResample(
+            image: image, width: width, height: height, key: key,
+            cacheKey: cacheKey, upscaleWithMetalFX: upscaleWithMetalFX,
+            noiseReduction: noiseReduction, superResEncrypted: superResEncrypted,
+            displayTarget: displayTarget, writeGeneration: writeGeneration,
+            request: request)
+    }
 
     /// アクティビティ窓向けの読み取り専用スナップショット(O(1))
     struct Stats: Sendable, Equatable {
@@ -218,8 +274,8 @@ actor ImageResampler {
         let writeGeneration = DeferredImageWriter.shared.generation
         let task = Task { [weak self] () -> CGImage? in
             guard let self else { return nil }
-            return await self.computeResample(
-                image: image, width: width, height: height, key: key,
+            return await self.runInFlightResample(
+                id: id, image: image, width: width, height: height, key: key,
                 cacheKey: cacheKey, upscaleWithMetalFX: upscaleWithMetalFX,
                 noiseReduction: noiseReduction, superResEncrypted: superResEncrypted,
                 displayTarget: displayTarget, writeGeneration: writeGeneration,
@@ -238,7 +294,6 @@ actor ImageResampler {
         } onCancel: {
             Task { await self.removeWaiter(waiter, key: key, id: running.id) }
         }
-        if inFlight[key]?.id == running.id { inFlight[key] = nil }
         return Task.isCancelled ? nil : result
     }
 
@@ -254,13 +309,14 @@ actor ImageResampler {
         }
     }
 
-    /// 初回表示用にも同じ LRU とプロファイル同一性を使う。変換はこの actor 上で行う(設計書 §5)。
+    /// 初回表示用にも同じ LRU とプロファイル同一性を使う。色変換本体は actor の外で実行する(設計書 §5)。
     func displayImage(_ image: CGImage, cacheKey: String,
-                      target: DisplayColorTarget) -> CGImage? {
+                      target: DisplayColorTarget) async -> CGImage? {
         if target.matches(image) { return image }
         let key = "\(cacheKey)|\(image.width)x\(image.height)|display|src-cs:\(image.colorSpace.map(DisplayColorTarget.identity) ?? "none")|cs:\(target.identity)"
         if let hit = touch(key) { return hit }
-        guard let result = target.converted(image) else { return nil }
+        guard let result = await Self.runOffActor({ target.converted(image) }) else { return nil }
+        if let hit = touch(key) { return hit }
         insert(result, for: key)
         return result
     }
@@ -322,33 +378,47 @@ actor ImageResampler {
         // 設計書 §5: 中間処理が RGB を返しても、元が不透明な灰色なら最終出力は一成分に保つ。
         let outputSpace = displayTarget?.space(for: image)
         let isUpscale = width > source.width || height > source.height
-        var result: CGImage?
-        var resizeCacheable = true
-        if width == source.width, height == source.height {
-            result = source  // ノイズ低減のみ(サイズ変更なし)
+        let shouldMetalFX = isUpscale && upscaleWithMetalFX && width >= source.width && height >= source.height
+        let metalFXInstance = shouldMetalFX && upscaleOverride == nil ? ensureMetalFX() : nil
+        let lanczosInstance = !isUpscale && (width != source.width || height != source.height) ? ensureLanczos() : nil
+        let upscaleOverride = self.upscaleOverride
+
+        let (result, resizeCacheable): (CGImage?, Bool) = await Self.runOffActor {
+            var rendered: CGImage?
+            var cacheable = true
+            if width == source.width, height == source.height {
+                rendered = source  // ノイズ低減のみ(サイズ変更なし)
+            }
+            if rendered == nil, shouldMetalFX {
+                if let upscaleOverride {
+                    rendered = upscaleOverride(source, CGSize(width: width, height: height))
+                } else {
+                    rendered = metalFXInstance?.upscale(source, to: CGSize(width: width, height: height))
+                }
+                // 一過性の MetalFX 失敗を CG の完成結果として固定しない。
+                let unsupportedSize = metalFXInstance.map {
+                    !$0.supportsDimensions(source, width: width, height: height)
+                } ?? false
+                cacheable = rendered != nil || (upscaleOverride == nil
+                    && (unsupportedSize || MetalFXUpscaler.deviceIsUnsupported))
+            }
+            // 縮小は GPU の Lanczos を最優先(CPU の CG 高品質補間はフォールバック)
+            if rendered == nil, !isUpscale {
+                rendered = lanczosInstance?.downscale(source, to: CGSize(width: width, height: height),
+                                                      displayTarget: displayTarget,
+                                                      outputColorSpace: outputSpace)
+            }
+            if rendered == nil {
+                rendered = Self.cgResample(source, width: width, height: height,
+                                           displayTarget: displayTarget, outputColorSpace: outputSpace)
+            }
+            // 設計書 §5: ML/MetalFX と同寸法の経路も、表示キャッシュへ入れる前に統一する。
+            if let displayTarget, let current = rendered {
+                rendered = displayTarget.converted(current, colorSpace: outputSpace)
+            }
+            return (rendered, cacheable)
         }
-        if result == nil, isUpscale, upscaleWithMetalFX,
-           width >= source.width, height >= source.height {
-            result = metalFXUpscale(source, width: width, height: height)
-            // 一過性の MetalFX 失敗を CG の完成結果として固定しない。
-            let unsupportedSize = metalFX.map { !$0.supportsDimensions(source, width: width, height: height) } ?? false
-            resizeCacheable = result != nil || (upscaleOverride == nil
-                && (unsupportedSize || MetalFXUpscaler.deviceIsUnsupported))
-        }
-        // 縮小は GPU の Lanczos を最優先(CPU の CG 高品質補間はフォールバック)
-        if result == nil, !isUpscale {
-            if lanczos == nil { lanczos = LanczosDownscaler() }
-            result = lanczos?.downscale(source, to: CGSize(width: width, height: height),
-                                        displayTarget: displayTarget, outputColorSpace: outputSpace)
-        }
-        if result == nil {
-            result = Self.cgResample(source, width: width, height: height,
-                                     displayTarget: displayTarget, outputColorSpace: outputSpace)
-        }
-        // 設計書 §5: ML/MetalFX と同寸法の経路も、表示キャッシュへ入れる前に統一する。
-        if let displayTarget, let rendered = result {
-            result = displayTarget.converted(rendered, colorSpace: outputSpace)
-        }
+        guard !Task.isCancelled else { return nil }
         if sourceCacheable, resizeCacheable, let result,
            await resolvedCacheable(usedMLFallback: usedMLFallback,
                                    image: image, level: noiseReduction) {
@@ -537,11 +607,11 @@ actor ImageResampler {
         }
         guard !Task.isCancelled else { return (image, false, false) }
         let requestedML = level == .strong || level == .maximum
-        let reduced: CGImage?
-        if let noiseReductionOverride { reduced = noiseReductionOverride(image, level) }
-        else {
-            if noiseReducer == nil { noiseReducer = NoiseReducer() }
-            reduced = noiseReducer?.reduce(image, level: level)
+        let noiseOverride = self.noiseReductionOverride
+        let reducerInstance = noiseOverride == nil ? ensureNoiseReducer() : nil
+        let reduced: CGImage? = await Self.runOffActor {
+            if let noiseOverride { return noiseOverride(image, level) }
+            return reducerInstance?.reduce(image, level: level)
         }
         // 一時的な GPU 不足で未処理の原画を返しても、「ノイズ低減済み」へ焼かない。
         if let reduced { return (reduced, requestedML, true) }
@@ -579,14 +649,6 @@ actor ImageResampler {
         }
         mlFallbackKeys.remove(key)  // 追い出したキーは回復対象から外す(emx)
         strongIntermediatePageKeys.removeValue(forKey: key)
-    }
-
-    /// MetalFX による拡大(2 倍超の段階適用は MetalFXUpscaler 内でテクスチャの
-    /// まま行われる)。失敗時は nil を返し、呼び出し元が CG へフォールバック。
-    private func metalFXUpscale(_ image: CGImage, width: Int, height: Int) -> CGImage? {
-        if let upscaleOverride { return upscaleOverride(image, CGSize(width: width, height: height)) }
-        if metalFX == nil { metalFX = MetalFXUpscaler() }
-        return metalFX?.upscale(image, to: CGSize(width: width, height: height))
     }
 
     /// CG の高品質補間(Lanczos 相当)によるリサンプル

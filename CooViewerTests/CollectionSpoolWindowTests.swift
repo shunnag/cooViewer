@@ -739,4 +739,16 @@ final class CollectionSpoolWindowTests: XCTestCase {
         let count = await c.source.waitForSpoolCompletion()
         XCTAssertEqual(count, 4, "0 バイトで稼働中の子を台帳から落とさない")
     }
+
+    /// 並び順(日付・シャッフル等)が子配列順と異なるときも、Book が渡す読書順の次巻をスプールする(cooViewer-fyn2)
+    func testNoteReadingPositionFollowsSortedReadingOrderNeighbor() async throws {
+        let c = try await collection(5)
+        // 巻 1 を読んでいるが、シャッフル等の読書順では次巻が巻 4(子配列順の巻 2 ではない)
+        await c.source.noteReadingPosition(
+            current: c.page(1), next: c.page(4), previous: c.page(0), forward: true, sequence: 1)
+        await c.source.beginBackgroundPreparation(spoolSizeLimit: 4 << 20)
+        _ = await c.source.waitForSpoolCompletion()
+        XCTAssertEqual(c.order.withLock { $0.map(\.0) }, [1, 1, 4, 4])
+        XCTAssertEqual(c.probes[2].state.withLock { $0.reopenCalls }, 0)
+    }
 }

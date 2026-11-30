@@ -709,6 +709,8 @@ final class ReaderWindowController: NSWindowController {
         if let appliedSpoolSettings, appliedSpoolSettings.book == id,
            appliedSpoolSettings.limit == limit, appliedSpoolSettings.policy == policy { return }
         appliedSpoolSettings = (id, limit, policy)
+        // 設定変更前に先読み準備済みの次巻書庫は古いスプール設定を抱えるため破棄する(cooViewer-lskj)。
+        preparedNextBook = nil
         spoolSettingsTask?.cancel()
         spoolSettingsTask = Task { [weak self, weak book] in
             guard let self, let book, self.book === book, !Task.isCancelled else { return }
@@ -964,16 +966,23 @@ final class ReaderWindowController: NSWindowController {
     /// 自動隠し: マウス移動で表示を復活させ、2 秒後に隠す(仕様書 §3.4)
     func noteMouseMovedForIndicators() {
         guard settings.pageNumAutoHide || settings.pageBarAutoHide else { return }
-        indicatorsTemporarilyVisible = true
-        updateIndicatorVisibility()
-        indicatorHideTimer?.invalidate()
-        indicatorHideTimer = Timer.scheduledTimer(
-            withTimeInterval: 2, repeats: false
-        ) { [weak self] _ in
-            Task { @MainActor in
-                guard let self else { return }
-                self.indicatorsTemporarilyVisible = false
-                self.updateIndicatorVisibility()
+        if !indicatorsTemporarilyVisible {
+            indicatorsTemporarilyVisible = true
+            updateIndicatorVisibility()
+        }
+        let nextFireDate = Date(timeIntervalSinceNow: 2)
+        if let timer = indicatorHideTimer, timer.isValid {
+            timer.fireDate = nextFireDate
+        } else {
+            indicatorHideTimer = Timer.scheduledTimer(
+                withTimeInterval: 2, repeats: false
+            ) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.indicatorHideTimer = nil
+                    self.indicatorsTemporarilyVisible = false
+                    self.updateIndicatorVisibility()
+                }
             }
         }
     }
@@ -999,11 +1008,17 @@ final class ReaderWindowController: NSWindowController {
     /// refreshDisplay で updatePrefetchDepth がメモリ予算連動へ引き上げる。
     /// ON なら明示値を尊重する
     private func applyAdvancedSettings(to book: Book) {
-        let depth = book.mediaProfile.prefetchDepth(
-            explicitAhead: settings.advancedSettingsEnabled ? settings.prefetchAheadCount : nil,
-            explicitBehind: settings.advancedSettingsEnabled ? settings.prefetchBehindCount : nil)
-        book.prefetchAhead = depth.ahead
-        book.prefetchBehind = depth.behind
+        if !settings.advancedSettingsEnabled, book === self.book, !readerView.images.isEmpty {
+            // 無関係な UserDefaults 変更で updatePrefetchDepth が引き上げた先読み深さを
+            // 媒体別下限へ戻してしまわないよう、現在表示中の画像から実効値を保ち直す
+            updatePrefetchDepth(book: book, images: readerView.images)
+        } else {
+            let depth = book.mediaProfile.prefetchDepth(
+                explicitAhead: settings.advancedSettingsEnabled ? settings.prefetchAheadCount : nil,
+                explicitBehind: settings.advancedSettingsEnabled ? settings.prefetchBehindCount : nil)
+            book.prefetchAhead = depth.ahead
+            book.prefetchBehind = depth.behind
+        }
         // 準備中の本へ設定を反映しても、現在表示中の別の本は再描画しない。
         // 採用後の refreshDisplay が新しい本のキャップを評価する。
         if book === self.book { refreshDisplayIfCapRaised() }
@@ -1052,7 +1067,8 @@ final class ReaderWindowController: NSWindowController {
             pageCacheByteLimit: book.pageCacheStats().limit,
             mediaFloor: normalProfile.defaultPrefetchAhead,
             conserveEnergy: conserveEnergy,
-            printAppearance: book.printAppearanceLevel != nil)
+            printAppearance: book.printAppearanceLevel != nil,
+            isFastLocal: book.mediaProfile.mediaClass == .fastLocal)
         book.prefetchBehind = PreresamplePolicy.decodeBehind(
             ahead: book.prefetchAhead)
     }
@@ -1609,9 +1625,10 @@ final class ReaderWindowController: NSWindowController {
             dismissEPUBMode()  // EPUB モード中なら位置を保存して画像表示へ戻す
 
             // 初表示が準備を開始できるので、組み立て前に実プロファイルと設定を確定する(設計書 §5)。
+            let preOpenSpoolLimit = settings.archiveSpoolSizeLimit
+            let preOpenSpoolPolicy = settings.archiveSpoolPolicy
             let realProfile = await effectiveMediaProfile(for: bookURL)
-            let mediaProfileTask = Task { realProfile }
-            await source.configureSpooling(sizeLimit: settings.archiveSpoolSizeLimit)
+            await source.configureSpooling(sizeLimit: preOpenSpoolLimit)
             await source.applyMediaProfile(realProfile)
             guard generation == openGeneration, !Task.isCancelled else { return }
             let book: Book
@@ -1731,7 +1748,9 @@ final class ReaderWindowController: NSWindowController {
             endOpeningProgress(generation: generation)
             preparedNextEPUB = nil
             replaceBook(book, persistence: persistence)
-            appliedSpoolSettings = (ObjectIdentifier(book), settings.archiveSpoolSizeLimit, settings.archiveSpoolPolicy)
+            // オープン前に実際に適用したスプール設定を刻印し、オープン中に設定が変わっていれば即座に追従する(cooViewer-lskj)。
+            appliedSpoolSettings = (ObjectIdentifier(book), preOpenSpoolLimit, preOpenSpoolPolicy)
+            applySpoolSettings(to: book)
             if book.isPartial, var retained = returningPartial {
                 retained.placeholder = book
                 retained.partialState = PartialBookState(entries: book.entries, sortMode: book.sortMode,
@@ -1757,7 +1776,7 @@ final class ReaderWindowController: NSWindowController {
             // 判断=SSD の zip を無駄にスプールしない)と、新しい並列幅/深さでの先読み再
             // スケジュールを行う。開き直しに追い越されていたら(世代・本の同一性で判定)何も
             // しない。unknown のまま(適応チューニング OFF)なら再適用は不要でスプールのみ。
-            startBackgroundPreparation(for: book, generation: generation, profile: mediaProfileTask)
+            startBackgroundPreparation(for: book, generation: generation, resolvedProfile: realProfile)
             // サムネイル表示中に本が切り替わったら一覧も新しい本で組み直す。
             // 非表示中はスナップショットを空にして旧本のソース保持を解く
             // (書庫のスプール/ネスト展開の一時ファイル回収のため)
@@ -2602,9 +2621,13 @@ final class ReaderWindowController: NSWindowController {
         let colorTarget = readerView.displayColorTarget
         var preparedDisplayImages: [CGImage?] = []
         for (position, image) in images.enumerated() where spread.resampledPages == nil {
-            let prepared = await ImageResampler.shared.displayImage(
-                image, cacheKey: "\(renderKey)#\(ids[position])", target: colorTarget)
-            preparedDisplayImages.append(prepared)
+            if colorTarget.matches(image) {
+                preparedDisplayImages.append(image)
+            } else {
+                let prepared = await ImageResampler.shared.displayImage(
+                    image, cacheKey: "\(renderKey)#\(ids[position])", target: colorTarget)
+                preparedDisplayImages.append(prepared)
+            }
         }
         if spread.resampledPages == nil, let targets = readerView.predictedResampleSizes(
             for: images.map { CGSize(width: $0.width, height: $0.height) }) {
@@ -2761,7 +2784,7 @@ final class ReaderWindowController: NSWindowController {
         lastSpreadIndices = spread.indices
         if isThumbnailOverlayVisible {
             if let active = activeCollectionOverlay {
-                if active.baseEntries == book.entries {
+                if active.matches(book: book) {
                     // 展開一覧: エントリ列が合本と異なるため follow に渡さない
                     // (渡すと未展開へ巻き戻り、残った plan ベースの onJump が
                     // 誤ジャンプする)。セルへ写像して強調・画面追従だけ更新
@@ -2813,26 +2836,38 @@ final class ReaderWindowController: NSWindowController {
                                               printAppearanceTag: processing.printAppearanceTag) ? pages : nil
     }
 
-    /// 設計書 §5、§7.3: ページ確定を待たせずに照会し、await 後は最新の表示・先読み保護を使う。
+    /// 設計書 §5、§7.3: 常駐索引を同期照会して ImageResampler の LRU を温めずに不要入力を解放する。
     private func scheduleDecodedOriginalRetention() {
         decodedRetentionTask?.cancel()
+        decodedRetentionTask = nil
         guard let book, readerView.allowsResampledDisplay else { return }
         updateResampledDisplayContext(book: book)
-        let generation = displayGeneration
         let candidates = book.decodedRetentionCandidates()
         guard !candidates.isEmpty else { return }
-        decodedRetentionTask = Task(priority: .utility) { [weak self, weak book] in
-            for candidate in candidates {
-                guard let self, let book, !Task.isCancelled, book === self.book,
-                      generation == self.displayGeneration else { return }
-                guard let pages = await self.cachedDisplayPages(
-                    book: book, indices: candidate.indices, sources: candidate.sources) else { continue }
-                guard !Task.isCancelled, book === self.book, generation == self.displayGeneration,
-                      self.readerView.canDisplayResampled(pages, sources: candidate.sources) else { return }
-                let shown = Set(self.displayedEntryIDs.map { book.pageKey(forEntryID: $0) })
-                book.evictDecodedOriginals(Set(candidate.indices), candidate: candidate, pages: pages,
-                    protectedPageKeys: shown.union(self.preresampleJobs.protectedPageKeys))
+        let processing = readerView.imageProcessingSettings(printAppearanceTag: book.printAppearanceTag)
+        let target = readerView.displayColorTarget
+        let shown = Set(displayedEntryIDs.map { book.pageKey(forEntryID: $0) })
+        let protected = shown.union(preresampleJobs.protectedPageKeys)
+        for candidate in candidates {
+            guard candidate.indices.count == candidate.sources.count,
+                  candidate.sources.allSatisfy({ !$0.preservesHDR }),
+                  let sizes = readerView.predictedResampleSizes(for: candidate.sources.map(\.size)),
+                  sizes.count == candidate.indices.count else { continue }
+            let allReady = candidate.indices.indices.allSatisfy { position in
+                let index = candidate.indices[position]
+                guard book.entries.indices.contains(index) else { return false }
+                let id = book.entries[index].id
+                guard let key = ImageResampler.cacheIdentity(
+                    source: candidate.sources[position], to: sizes[position],
+                    cacheKey: book.pageKey(forEntryID: id),
+                    processing: processing, displayTarget: target
+                ) else { return false }
+                return ImageResampler.shared.cacheResidency.contains(key)
             }
+            guard allReady else { continue }
+            book.evictDecodedOriginalsUsingResidency(
+                candidate: candidate, sizes: sizes, processing: processing,
+                colorTarget: target, protectedPageKeys: protected)
         }
     }
 
@@ -3894,10 +3929,15 @@ final class ReaderWindowController: NSWindowController {
     }
 
     private func scheduleCursorHide() {
-        cursorHideTimer?.invalidate()
-        cursorHideTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: false) { _ in
-            Task { @MainActor in
-                NSCursor.setHiddenUntilMouseMoves(true)
+        let nextFireDate = Date(timeIntervalSinceNow: 3)
+        if let timer = cursorHideTimer, timer.isValid {
+            timer.fireDate = nextFireDate
+        } else {
+            cursorHideTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: false) { [weak self] _ in
+                Task { @MainActor in
+                    self?.cursorHideTimer = nil
+                    NSCursor.setHiddenUntilMouseMoves(true)
+                }
             }
         }
     }
@@ -4077,7 +4117,25 @@ extension ReaderWindowController {
     }
 
     func startBackgroundPreparation(for book: Book, generation: Int,
-                                            profile: Task<MediaProfile, Never>) {
+                                    resolvedProfile: MediaProfile) {
+        backgroundPreparationTask?.cancel()
+        let spoolLimit = settings.archiveSpoolSizeLimit
+        backgroundPreparationTask = Task { @MainActor [weak self, weak book] in
+            guard let self, let book, !Task.isCancelled,
+                  self.openGeneration == generation, self.book === book else { return }
+            if resolvedProfile != book.mediaProfile {
+                book.mediaProfile = resolvedProfile
+                await book.source.applyMediaProfile(resolvedProfile)
+                guard !Task.isCancelled, self.openGeneration == generation, self.book === book else { return }
+                self.applyAdvancedSettings(to: book)
+                book.reschedulePrefetch()
+            }
+            await book.source.beginBackgroundPreparation(spoolSizeLimit: spoolLimit)
+        }
+    }
+
+    func startBackgroundPreparation(for book: Book, generation: Int,
+                                    profile: Task<MediaProfile, Never>) {
         backgroundPreparationTask?.cancel()
         let spoolLimit = settings.archiveSpoolSizeLimit
         backgroundPreparationTask = Task { @MainActor [weak self, weak book] in
@@ -4111,9 +4169,10 @@ extension ReaderWindowController {
     private func adoptRecoveredBook(_ next: Book, replacing failed: FailedOpen, generation: Int) async {
         next.isSyntheticPreview = failed.isSynthetic
         next.readMode = settings.readMode
+        let preAdoptSpoolLimit = settings.archiveSpoolSizeLimit
+        let preAdoptSpoolPolicy = settings.archiveSpoolPolicy
         let realProfile = await effectiveMediaProfile(for: next.source.url)
-        let mediaProfileTask = Task { realProfile }
-        await next.source.configureSpooling(sizeLimit: settings.archiveSpoolSizeLimit)
+        await next.source.configureSpooling(sizeLimit: preAdoptSpoolLimit)
         await next.source.applyMediaProfile(realProfile)
         next.mediaProfile = realProfile
         // 読み方向は巻の欠落でずれないため、番号ヒントと分けて従来の優先順位を保つ(設計書 §7.4、§2.4)。
@@ -4167,7 +4226,8 @@ extension ReaderWindowController {
         endOpeningProgress(generation: generation)
         preparedNextEPUB = nil
         replaceBook(next, persistence: persistence)
-        appliedSpoolSettings = (ObjectIdentifier(next), settings.archiveSpoolSizeLimit, settings.archiveSpoolPolicy)
+        appliedSpoolSettings = (ObjectIdentifier(next), preAdoptSpoolLimit, preAdoptSpoolPolicy)
+        applySpoolSettings(to: next)
         loadedAnimationFrameCaps.removeAll()
         currentBookIsEncrypted = encrypted
         readerView.superResDiskCacheEncrypted = encrypted
@@ -4193,7 +4253,7 @@ extension ReaderWindowController {
         window?.makeFirstResponder(readerView)
         await refreshDisplay()
         guard generation == openGeneration, book === next else { return }
-        startBackgroundPreparation(for: next, generation: generation, profile: mediaProfileTask)
+        startBackgroundPreparation(for: next, generation: generation, resolvedProfile: realProfile)
         if isThumbnailOverlayVisible { presentThumbnailOverlay(for: next) }
         else { thumbnailOverlayModel.clear() }
     }

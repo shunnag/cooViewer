@@ -14,7 +14,12 @@ enum SupportedTypes {
     static let folderLikeExtensions: Set<String> = ["cvbdl"]
 
     static func isArchive(_ url: URL) -> Bool {
-        let ext = url.pathExtension.lowercased()
+        isArchiveName(url.lastPathComponent)
+    }
+
+    /// URL 生成を避け、文字列の拡張子だけで書庫か判定する。
+    static func isArchiveName(_ name: String) -> Bool {
+        let ext = (name as NSString).pathExtension.lowercased()
         return archiveExtensions.contains(ext) || isSplitVolumeExtension(ext)
     }
 
@@ -88,14 +93,27 @@ enum SupportedTypes {
     }
 
     static func isPDF(_ url: URL) -> Bool {
-        url.pathExtension.lowercased() == "pdf"
+        isPDFName(url.lastPathComponent)
+    }
+
+    static func isPDFName(_ name: String) -> Bool {
+        (name as NSString).pathExtension.lowercased() == "pdf"
     }
 
     /// EPUB か(拡張子ベース。UTI は org.idpf.epub-container)。
     /// 固定レイアウトは EPUBSource(画像パイプライン)、リフローは同じ
     /// リーダーウインドウの EPUB 表示モード(設計書 §2.4 EPUB 対応)
     static func isEPUB(_ url: URL) -> Bool {
-        url.pathExtension.lowercased() == "epub"
+        isEPUBName(url.lastPathComponent)
+    }
+
+    static func isEPUBName(_ name: String) -> Bool {
+        (name as NSString).pathExtension.lowercased() == "epub"
+    }
+
+    /// URL 生成を避け、文字列名だけで対応する本ファイル(書庫/PDF/EPUB)か判定する。
+    static func isBookFileName(_ name: String) -> Bool {
+        isArchiveName(name) || isPDFName(name) || isEPUBName(name)
     }
 
     /// UTType 上は画像に適合するが表示できない拡張子(.ai は ImageIO でも

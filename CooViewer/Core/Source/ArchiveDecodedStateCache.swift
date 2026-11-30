@@ -30,15 +30,29 @@ actor ArchiveDecodedStateCache {
 
     init(limit: Int) { self.limit = max(1, limit) }
 
+    /// 呼び出し側の所有寿命を延ばさずに利用を記録する。
+    /// utility タスクが actor 待機中に強参照を握って deinit を遅延させるレースを防ぐ。
+    nonisolated func scheduleRecordUse(_ owner: any ArchiveDecodedStateOwner) {
+        let reference = Reference(owner)
+        let key = ObjectIdentifier(owner)
+        Task.detached(priority: .utility) {
+            await self.recordUse(reference: reference, key: key)
+        }
+    }
+
     func recordUse(_ owner: any ArchiveDecodedStateOwner) async {
+        await recordUse(reference: Reference(owner), key: ObjectIdentifier(owner))
+    }
+
+    private func recordUse(reference: Reference, key: ObjectIdentifier) async {
+        guard reference.owner != nil else { return }
         order.removeAll { key in
             guard owners[key]?.owner == nil else { return false }
             owners[key] = nil
             return true
         }
-        let key = ObjectIdentifier(owner)
         order.removeAll { $0 == key }
-        owners[key] = Reference(owner)
+        owners[key] = reference
         order.append(key)
         // 忙しい本しかないときも一巡で戻る。次の利用完了で再び解放を試す。
         var attempts = order.count

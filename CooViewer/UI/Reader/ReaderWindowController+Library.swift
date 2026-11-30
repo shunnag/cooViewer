@@ -369,22 +369,21 @@ extension ReaderWindowController {
 
     private func openAdjacentBook(from currentURL: URL, siblings: [String],
                                   forward: Bool, openLast: Bool, fromSlideshow: Bool) {
-        guard !siblings.isEmpty,
-              let current = siblings.firstIndex(of: currentURL.path) else {
-            // 兄弟が無い/現在の本が一覧に見つからない(読書中の外部改名・移動、
-            // 親フォルダの列挙失敗、現在の本自身がドットファイル)ときは無反応に
-            // せず、失敗ナビの慣習どおり音で「これ以上進めない」を返す
+        guard let targetPath = SiblingBooks.adjacentTarget(
+            from: currentURL, in: siblings, forward: forward
+        ) else {
+            // 親フォルダに本が 1 冊も無い(または列挙失敗)ときは無反応にせず、
+            // 失敗ナビの慣習どおり音で「これ以上進めない」を返す
             // (goToBookmark と同じフィードバック。監査 #6)。復帰フラグも消す
             // (openBookFlow を通らない終端。cooViewer-s7j)
             collectionNavigation.returnPending = false
             NSSound.beep()
             return
         }
-        let target = (current + (forward ? 1 : -1) + siblings.count) % siblings.count
         // ナビゲーションではコレクションフォルダへ潜らない: フォルダ自身に
         // 着地して階層を保つ(潜ると以後の次/前の本が中の階層の兄弟を走査し、
         // 元の階層へ戻れなくなる)。画像ゼロなら「画像がありません」を表示
-        openBook(at: URL(fileURLWithPath: siblings[target]), atLastPage: openLast,
+        openBook(at: URL(fileURLWithPath: targetPath), atLastPage: openLast,
                  allowCollectionDrill: false, fromSlideshow: fromSlideshow)
     }
 
@@ -797,6 +796,7 @@ extension ReaderWindowController {
         // リーク+古いスロットの再導入を防ぐ。監査 #11)
         let readSubFolders = settings.readSubFolder
         let spoolLimit = settings.archiveSpoolSizeLimit
+        let spoolPolicy = settings.archiveSpoolPolicy
         // 次の本の事前準備は best-effort の背面作業。明示的に utility へ落として
         // 現在の本のページ読み込みと同一ボリュームで競合させない(内側の
         // buildTask/spoolTask はこの優先度を継承する)。現在の本の準備
@@ -816,7 +816,9 @@ extension ReaderWindowController {
                 await source.applyMediaProfile(profile)
                 await source.beginBackgroundPreparation(spoolSizeLimit: spoolLimit)
             }
-            guard let self, let book, self.book === book else { return }
+            guard let self, let book, self.book === book,
+                  self.settings.archiveSpoolSizeLimit == spoolLimit,
+                  self.settings.archiveSpoolPolicy == spoolPolicy else { return }
             preparedNextBook = (nextPath, source, archiveEngine)
         }
     }

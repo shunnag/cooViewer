@@ -32,6 +32,9 @@ final class ThumbnailOverlayModel: ObservableObject {
         /// プレースホルダのまま残ったセルが、開き直しで(その後の先読み成功分を
         /// 含めて)回復できるように。キャッシュ命中は即時なのでチラつかない
         var presentationEpoch = 0
+        /// follow(book:) で entries の全件比較を避けるための Book 同一性・世代印
+        var sourceBookID: ObjectIdentifier?
+        var entriesGeneration: Int?
     }
 
     @Published private(set) var snapshot = Snapshot()
@@ -52,17 +55,56 @@ final class ThumbnailOverlayModel: ObservableObject {
     @Published private(set) var pinchBaseCellSize: CGFloat?
     /// サムネイル生成で計測したページの縦横比(幅/高さ)。見開きモードの
     /// ペア判定に使い、レイアウトが漸進的に旧仕様へ収束する。marks は
-    /// ここに混ぜず表示時に適用する(マーク変更に即追従するため)
-    @Published private(set) var measuredAspects: [Int: CGFloat] = [:]
+    /// ここに混ぜず表示時に適用する(マーク変更に即追従するため)。
+    /// 背景先読みで画面外の通常ページが届くたびにグリッド全体を再描画しないよう、
+    /// 変更通知は初回段階表示中または見開きレイアウトが変わる横長検出時だけ送る
+    private(set) var measuredAspects: [Int: CGFloat] = [:]
     /// 設計書 §5・§7.3: 初回の可視セルを SwiftUI の task 起動順に生成させない。
     /// モデルの近い順の生成で完成したセルから表示し、その波が終われば通常要求へ戻す。
     @Published private(set) var initialPrefetchPending = true
     private let thumbnailCacheOverride: ThumbnailCache?
     var thumbnailCache: ThumbnailCache { thumbnailCacheOverride ?? .shared }
 
+    private struct KnownLargeKey: Equatable {
+        let entriesRevision: UInt64
+        let marks: PageMarks
+        let coverSingle: Bool
+        let singleSetting: Int
+        let aspectsRevision: UInt64
+    }
+
+    private struct LayoutCacheKey: Equatable {
+        let entryCount: Int
+        let bookmarkedPages: Set<Int>
+        let onlyBookmarks: Bool
+        let comicMode: Bool
+        let rows: Int
+        let columns: Int
+        let knownLargeKey: KnownLargeKey
+    }
+
+    private var snapshotEntriesRevision: UInt64 = 0
+    private var measuredAspectsRevision: UInt64 = 0
+    private var unreadableVolumeIndices: Set<Int> = []
+    private var cachedKnownLargePages: (key: KnownLargeKey, pages: Set<Int>)?
+    private var cachedLayout: (key: LayoutCacheKey, layout: ThumbnailGridLayout)?
+
+    private var currentKnownLargeKey: KnownLargeKey {
+        KnownLargeKey(
+            entriesRevision: snapshotEntriesRevision,
+            marks: snapshot.marks,
+            coverSingle: snapshot.coverSingle,
+            singleSetting: snapshot.singleSetting,
+            aspectsRevision: measuredAspectsRevision)
+    }
+
     /// 見開きモードでペアにしないページ(計測済みの横長+強制単ページ。
     /// 強制ペア指定は縦横比に優先する。旧 isSmallImage 規則 §4.2.1)
     var knownLargePages: Set<Int> {
+        let key = currentKnownLargeKey
+        if let cached = cachedKnownLargePages, cached.key == key {
+            return cached.pages
+        }
         var large = Set(snapshot.marks.forcedSingleIndices)
         let paired = Set(snapshot.marks.forcedPairMemberIndices)
         // 表紙単ページ設定は先頭ページを単独セルにする(強制ペア指定が優先)
@@ -75,9 +117,8 @@ final class ThumbnailOverlayModel: ObservableObject {
             large.insert(index)
         }
         // 欠落巻のカードも独立した移動先として残し、隣ページのセルへ埋め込まない(仕様書 §4.17、設計書 §7.4、§2.4)。
-        for (index, entry) in snapshot.entries.enumerated() where entry.unreadableVolume != nil {
-            large.insert(index)
-        }
+        large.formUnion(unreadableVolumeIndices)
+        cachedKnownLargePages = (key, large)
         return large
     }
 
@@ -107,6 +148,7 @@ final class ThumbnailOverlayModel: ObservableObject {
 
     private let defaults: UserDefaults
     private var prefetchTask: Task<Void, Never>?
+    private var defaultsSyncPrefetchTask: Task<Void, Never>?
     private var prefetchRun = 0
     /// pausePrefetch〜present の間 true(一覧が閉じている間の先読み再開防止)
     private var prefetchPaused = false
@@ -122,13 +164,25 @@ final class ThumbnailOverlayModel: ObservableObject {
     }
 
     /// 現在の状態から組んだグリッド構成。入力(エントリ数・しおり・トグル・
-    /// ビューポート・セルサイズ)が変わると自動的に変わる
+    /// ビューポート・セルサイズ)が変わらない限りキャッシュを返し、ピンチや
+    /// SwiftUI 再描画のたびに全ページを走査しない
     var layout: ThumbnailGridLayout {
         // ジオメトリ到着前(初回表示の 1 レイアウトパスだけ)は旧既定の 3×4
         let grid = viewportSize == .zero
             ? (rows: 3, columns: 4)
             : ThumbnailGridLayout.dimensions(for: viewportSize, cellSize: cellSize)
-        return ThumbnailGridLayout(
+        let key = LayoutCacheKey(
+            entryCount: snapshot.entries.count,
+            bookmarkedPages: snapshot.bookmarkedPages,
+            onlyBookmarks: onlyBookmarks,
+            comicMode: comicMode,
+            rows: grid.rows,
+            columns: grid.columns,
+            knownLargeKey: currentKnownLargeKey)
+        if let cached = cachedLayout, cached.key == key {
+            return cached.layout
+        }
+        let built = ThumbnailGridLayout(
             entryCount: snapshot.entries.count,
             bookmarkedPages: snapshot.bookmarkedPages,
             onlyBookmarks: onlyBookmarks,
@@ -136,6 +190,8 @@ final class ThumbnailOverlayModel: ObservableObject {
             rows: grid.rows,
             columns: grid.columns,
             knownLargePages: knownLargePages)
+        cachedLayout = (key, built)
+        return built
     }
 
     // MARK: - ズームとビューポート
@@ -198,7 +254,14 @@ final class ThumbnailOverlayModel: ObservableObject {
         let stored = ThumbnailZoomSetting.read(from: defaults)
         guard stored != cellSize else { return }
         setCellSize(stored, commit: false)
-        prefetchAroundScreen()
+        // 設定スライダの連続ドラッグ中は先読みを毎フレーム打ち直さず 150ms 束ねる
+        defaultsSyncPrefetchTask?.cancel()
+        defaultsSyncPrefetchTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(150))
+            guard let self, !Task.isCancelled else { return }
+            self.defaultsSyncPrefetchTask = nil
+            self.prefetchAroundScreen()
+        }
     }
 
     /// ズーム/リサイズ後の画面番号をアンカーから導出する
@@ -214,6 +277,7 @@ final class ThumbnailOverlayModel: ObservableObject {
         pausePrefetch()
         initialPrefetchPending = true
         measuredAspects = [:]
+        measuredAspectsRevision &+= 1
     }
 
     /// book の内容でオーバーレイを組み(直す)。本の切替時にも使う
@@ -230,7 +294,9 @@ final class ThumbnailOverlayModel: ObservableObject {
             marks: book.marks,
             singleSetting: book.singleSetting,
             coverSingle: book.coverSingleFirst,
-            prefetchConcurrency: book.mediaProfile.thumbnailPrefetchConcurrency))
+            prefetchConcurrency: book.mediaProfile.thumbnailPrefetchConcurrency,
+            sourceBookID: ObjectIdentifier(book),
+            entriesGeneration: book.entriesGeneration))
     }
 
     /// スナップショット直渡しの組み直し(EPUB リフローの画面単位一覧など、
@@ -238,9 +304,16 @@ final class ThumbnailOverlayModel: ObservableObject {
     func present(snapshot newSnapshot: Snapshot) {
         initialPrefetchPending = true
         presentationCounter &+= 1
+        snapshotEntriesRevision &+= 1
+        unreadableVolumeIndices = Set(
+            newSnapshot.entries.enumerated().compactMap { $0.element.unreadableVolume != nil ? $0.offset : nil }
+        )
         snapshot = newSnapshot
         snapshot.presentationEpoch = presentationCounter
         measuredAspects = [:]
+        measuredAspectsRevision &+= 1
+        cachedKnownLargePages = nil
+        cachedLayout = nil
         prefetchPaused = false
         pinchBaseCellSize = nil  // 閉じ方によっては onEnded が来ないため
         showScreenContainingCurrentPage()
@@ -253,7 +326,16 @@ final class ThumbnailOverlayModel: ObservableObject {
     /// クリックでのジャンプ先も実際の本とずれる(別の画像に飛ぶ)ため。
     /// 並びが同じなら現在ページの強調と画面追従だけを更新する。
     func follow(book: Book, displayedIndices: [Int]) {
-        if snapshot.entries != book.entries {
+        let entriesUnchanged: Bool
+        if let bookID = snapshot.sourceBookID,
+           let generation = snapshot.entriesGeneration {
+            entriesUnchanged = bookID == ObjectIdentifier(book)
+                && snapshot.bookKey == book.cacheKey
+                && generation == book.entriesGeneration
+        } else {
+            entriesUnchanged = snapshot.entries == book.entries
+        }
+        if !entriesUnchanged {
             present(book: book, displayedIndices: displayedIndices)
         } else {
             // しおり・マーク(見開き強制)・読み方向・見開きしきい値は本側で
@@ -310,6 +392,8 @@ final class ThumbnailOverlayModel: ObservableObject {
     func pausePrefetch() -> Task<Void, Never>? {
         let pending = prefetchTask
         prefetchPaused = true
+        defaultsSyncPrefetchTask?.cancel()
+        defaultsSyncPrefetchTask = nil
         prefetchTask?.cancel()
         prefetchTask = nil
         return pending
@@ -323,12 +407,19 @@ final class ThumbnailOverlayModel: ObservableObject {
     func clear() -> Task<Void, Never>? {
         // 閉じた本の生成処理まで待てるよう、取消し前の親タスクを呼び出し側へ返す(設計書 §5、§7.3)。
         let pending = prefetchTask
+        defaultsSyncPrefetchTask?.cancel()
+        defaultsSyncPrefetchTask = nil
         prefetchTask?.cancel()
         prefetchTask = nil
+        snapshotEntriesRevision &+= 1
+        unreadableVolumeIndices = []
         snapshot = Snapshot()
         onJump = nil
         onClose = nil
         measuredAspects = [:]
+        measuredAspectsRevision &+= 1
+        cachedKnownLargePages = nil
+        cachedLayout = nil
         initialPrefetchPending = true
         screen = 0
         anchorGroup = 0
@@ -360,6 +451,8 @@ final class ThumbnailOverlayModel: ObservableObject {
     /// キャッシュ経由なので生成済み分は即座に飛ばされ、画面が移れば
     /// 前回の先読みは打ち切られる(未着手分はキャッシュ側で脱落する)
     private func prefetchAroundScreen() {
+        defaultsSyncPrefetchTask?.cancel()
+        defaultsSyncPrefetchTask = nil
         prefetchTask?.cancel()
         prefetchRun &+= 1
         let run = prefetchRun
@@ -436,7 +529,14 @@ final class ThumbnailOverlayModel: ObservableObject {
               snapshot.entries[index].id == entryID,
               size.height > 0,
               measuredAspects[index] == nil else { return }
-        measuredAspects[index] = size.width / size.height
+        let ratio = size.width / size.height
+        let threshold = CGFloat(snapshot.singleSetting) / 1000
+        let affectsLayout = comicMode && ratio > threshold
+        if initialPrefetchPending || affectsLayout {
+            objectWillChange.send()
+        }
+        measuredAspects[index] = ratio
+        measuredAspectsRevision &+= 1
     }
 
     /// テスト・診断用: 先読みの完了を待つ

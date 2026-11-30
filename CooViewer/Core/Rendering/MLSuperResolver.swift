@@ -4,6 +4,7 @@ import CoreML
 import CryptoKit
 import Foundation
 import ImageIO
+import os
 import UniformTypeIdentifiers
 
 /// 圧縮ノイズ低減「最高」の実体: Real-ESRGAN x4plus anime 6B(CoreML)。
@@ -133,11 +134,15 @@ actor MLSuperResolver {
         if let diskKey, Self.prepareDiskCache(at: diskRoot) {
             let directory = diskRoot
             let write = diskWrite
-            diskWriter.enqueue(result, at: Self.cacheFileURL(for: diskKey, at: directory),
+            let destinationURL = Self.cacheFileURL(for: diskKey, at: directory)
+            diskWriter.enqueue(result, at: destinationURL,
                                generation: writeGeneration, write: { image, temporary in
                 if let write { try await write(image, temporary, encryptionKey) }
                 else { try Self.writeDiskCache(image, at: temporary, encryptionKey: encryptionKey) }
-            }, didWrite: { Self.trimDiskCache(at: directory) })
+            }, didWrite: {
+                let writtenBytes = Int64((try? destinationURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+                Self.trimDiskCacheAfterWrite(at: directory, addedBytes: writtenBytes)
+            })
         }
         if ProcessInfo.processInfo.environment["COO_TRACE"] != nil {
             NSLog("SR done %@", diskKey ?? "-")
@@ -205,17 +210,23 @@ actor MLSuperResolver {
                         Float(sourceData[pixel + 2]) / 255
                 }
             }
-            guard let provider = try? MLDictionaryFeatureProvider(
-                    dictionary: ["input": MLFeatureValue(multiArray: input)]),
-                  let prediction = try? Self.predict(model: model,
-                                                     provider: provider),
-                  let result = prediction.featureValue(for: "output")?
-                      .multiArrayValue else {
+            let tileSucceeded: Bool = autoreleasepool {
+                guard let provider = try? MLDictionaryFeatureProvider(
+                        dictionary: ["input": MLFeatureValue(multiArray: input)]),
+                      let prediction = try? Self.predict(model: model,
+                                                         provider: provider),
+                      let result = prediction.featureValue(for: "output")?
+                          .multiArrayValue else {
+                    return false
+                }
+                Self.writeTile(result, into: out, bytesPerRow: outBytesPerRow,
+                               origin: origin, width: width, height: height)
+                return true
+            }
+            guard tileSucceeded else {
                 outBuffer.deallocate()
                 return nil
             }
-            Self.writeTile(result, into: out, bytesPerRow: outBytesPerRow,
-                           origin: origin, width: width, height: height)
         }
 
         guard !Task.isCancelled else {
@@ -495,16 +506,27 @@ actor MLSuperResolver {
     /// 設計書 §5: 表示プロファイル別の複製にも共通の容量上限を掛ける。
     nonisolated static let diskCacheByteLimit: Int64 = 2 << 30
     private nonisolated static let maintenanceLock = NSLock()
+    private nonisolated static let preparedDirectories = OSAllocatedUnfairLock(initialState: Set<String>())
+    private nonisolated static let trackedDirectoryBytes = OSAllocatedUnfairLock(initialState: [String: Int64]())
     private nonisolated static let profileVersionMarker = ".color-profile-key-v1"
 
     /// 設計書 §5: ハッシュ名から旧キーは復元できないため、初回だけ既存 HEIC を回収する。
     /// 暗号化済みも同じ拡張子である。移行印は年齢トリムの対象から除外する。
     @discardableResult
     nonisolated static func prepareDiskCache(at directory: URL) -> Bool {
-        maintenanceLock.withLock {
+        let dirPath = directory.path
+        // 既に準備済みのディレクトリは maintenanceLock を取らずに即返す(背景トリムとの競合回避)。
+        if preparedDirectories.withLock({ $0.contains(dirPath) }),
+           FileManager.default.fileExists(atPath: directory.appendingPathComponent(profileVersionMarker).path) {
+            return true
+        }
+        return maintenanceLock.withLock {
             let manager = FileManager.default
             let marker = directory.appendingPathComponent(profileVersionMarker)
-            if manager.fileExists(atPath: marker.path) { return true }
+            if manager.fileExists(atPath: marker.path) {
+                preparedDirectories.withLock { _ = $0.insert(dirPath) }
+                return true
+            }
             do {
                 try manager.createDirectory(at: directory, withIntermediateDirectories: true)
                 let files = try manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
@@ -512,9 +534,26 @@ actor MLSuperResolver {
                     try manager.removeItem(at: file)
                 }
                 try Data().write(to: marker, options: .atomic)
+                preparedDirectories.withLock { _ = $0.insert(dirPath) }
                 return true
             } catch { return false }
         }
+    }
+
+    /// 書き込み直後の容量トリム: 既知の合計サイズが上限内なら全件走査を省く。
+    private nonisolated static func trimDiskCacheAfterWrite(at directory: URL, addedBytes: Int64) {
+        let dirPath = directory.path
+        let needsScan = trackedDirectoryBytes.withLock { map -> Bool in
+            guard let known = map[dirPath] else { return true }
+            let sum = known.addingReportingOverflow(max(0, addedBytes))
+            let next = sum.overflow ? Int64.max : sum.partialValue
+            if next <= diskCacheByteLimit {
+                map[dirPath] = next
+                return false
+            }
+            return true
+        }
+        if needsScan { trimDiskCache(at: directory) }
     }
 
     /// 設計書 §5: 利用時に進めた更新日時を LRU として、期限切れと容量超過を回収する。
@@ -548,6 +587,10 @@ actor MLSuperResolver {
                     try manager.removeItem(at: entry.url)
                     total -= entry.bytes
                 } catch { continue }
+            }
+            if byteLimit == diskCacheByteLimit {
+                let finalTotal = total
+                trackedDirectoryBytes.withLock { $0[directory.path] = finalTotal }
             }
         }
     }

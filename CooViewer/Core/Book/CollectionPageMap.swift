@@ -30,6 +30,9 @@ struct CollectionPageMap: Sendable {
     /// 構築時のエントリ列(ソート・シャッフル・削除で並びが変わったら
     /// マップは無効 — 消費側が同一性を比較する)
     let entries: [PageEntry]
+    /// 画像本と O(1) でエントリ一致を判定するための Book 同一性・世代印
+    let bookID: ObjectIdentifier?
+    let entriesGeneration: Int?
     /// census が全代理 EPUB 分そろっているか。false = 未計測の巻を暫定 1 ページで
     /// 表示中で、ensureCollectionPageMap が欠落巻だけ測り直して差し替える
     /// (部分マップの焼き付き防止)
@@ -37,9 +40,19 @@ struct CollectionPageMap: Sendable {
     /// 計測できず暫定 1 ページ扱いの代理エントリ index(再計測対象)
     let missingEntries: Set<Int>
 
+    @MainActor
+    func matches(book: Book) -> Bool {
+        if let bookID, let entriesGeneration {
+            return bookID == ObjectIdentifier(book) && entriesGeneration == book.entriesGeneration
+        }
+        return entries == book.entries
+    }
+
     static func make(folderPath: String, metricsKey: String,
                      entries: [PageEntry],
-                     counts: [Int: [Int]]) -> CollectionPageMap {
+                     counts: [Int: [Int]],
+                     bookID: ObjectIdentifier? = nil,
+                     entriesGeneration: Int? = nil) -> CollectionPageMap {
         var segments: [Segment] = []
         var missing: Set<Int> = []
         var offset = 0
@@ -70,6 +83,7 @@ struct CollectionPageMap: Sendable {
         return CollectionPageMap(segments: segments, total: max(1, offset),
                                  metricsKey: metricsKey, folderPath: folderPath,
                                  entries: entries,
+                                 bookID: bookID, entriesGeneration: entriesGeneration,
                                  isComplete: missing.isEmpty, missingEntries: missing)
     }
 
@@ -83,14 +97,23 @@ struct CollectionPageMap: Sendable {
         segments.indices.contains(index) ? segments[index].pageCount : 1
     }
 
-    /// 全体ページ(0 始まり)→ ジャンプ先
+    /// 全体ページ(0 始まり)→ ジャンプ先(segments は globalStart 昇順なので二分探索)
     func target(forGlobalPage page: Int) -> Target {
+        guard !segments.isEmpty else { return .bookPage(index: 0) }
         let clamped = min(max(0, page), total - 1)
-        var found = segments.first
-        for segment in segments where segment.globalStart <= clamped {
-            found = segment
+        var low = 0
+        var high = segments.count - 1
+        var best = 0
+        while low <= high {
+            let mid = low + (high - low) / 2
+            if segments[mid].globalStart <= clamped {
+                best = mid
+                low = mid + 1
+            } else {
+                high = mid - 1
+            }
         }
-        guard let segment = found else { return .bookPage(index: 0) }
+        let segment = segments[best]
         guard let url = segment.epubURL, let itemCounts = segment.itemCounts
         else {
             return .bookPage(index: segment.entryIndex)

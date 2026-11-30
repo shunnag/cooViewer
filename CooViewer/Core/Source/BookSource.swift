@@ -1,6 +1,21 @@
 import CoreGraphics
 import Foundation
+import os
 import Washi
+
+/// ページ復号時に確認したフレーム数を Book へ伝える軽量プローブ。
+/// 静止画の PNG/WebP に対して表示後のアニメ再読込(solid 書庫の巻き戻し等)を防ぐ。
+final class AnimationFrameProbe: Sendable {
+    private let frameCount = OSAllocatedUnfairLock<Int?>(initialState: nil)
+
+    func record(frameCount count: Int) {
+        frameCount.withLock { $0 = count }
+    }
+
+    var isStatic: Bool {
+        frameCount.withLock { $0 == 1 }
+    }
+}
 
 /// 表示だけが準備窓を動かす。優先度は先読みや可視サムネイルとも共有されるため使わない。
 enum PageRequestIntent {
@@ -16,6 +31,8 @@ enum PageRequestIntent {
     /// 網点処理の要求。本のページ読み込みとルーペだけが立てる(設計書 §5)。
     /// 原寸のデコードの直後で処理するため、子のソースへの委譲にもついて行く。
     @TaskLocal static var printAppearance: PrintAppearanceRequest?
+    /// アニメ候補拡張子のページ復号で静止画を即確定するためのプローブ。
+    @TaskLocal static var animationFrameProbe: AnimationFrameProbe?
 }
 
 enum BookSourceError: Error {

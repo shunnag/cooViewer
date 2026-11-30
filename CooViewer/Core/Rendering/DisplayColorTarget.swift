@@ -1,8 +1,13 @@
 import AppKit
 import CryptoKit
+import os
 
 /// 表示先のプロファイルと、合成時の変換不要を確認した灰色プロファイル(設計書 §5)。
 struct DisplayColorTarget: Sendable, Equatable {
+    private static let identityCache = OSAllocatedUnfairLock(initialState: [CGColorSpace: String]())
+    private static let maxCachedColorSpaces = 64
+    private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
+
     let rgb: CGColorSpace
     let gray: CGColorSpace?
     let identity: String
@@ -18,10 +23,27 @@ struct DisplayColorTarget: Sendable, Equatable {
     static func == (lhs: Self, rhs: Self) -> Bool { lhs.identity == rhs.identity }
 
     static func identity(_ space: CGColorSpace) -> String {
+        if let cached = identityCache.withLock({ $0[space] }) { return cached }
+        let computed: String
         if let data = space.copyICCData() as Data? {
-            return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            let digest = SHA256.hash(data: data)
+            computed = String(unsafeUninitializedCapacity: 64) { buffer in
+                var i = 0
+                for byte in digest {
+                    buffer[i] = hexDigits[Int(byte >> 4)]
+                    buffer[i + 1] = hexDigits[Int(byte & 0x0F)]
+                    i += 2
+                }
+                return 64
+            }
+        } else {
+            computed = "\(space.name as String? ?? "unnamed"):\(space.model.rawValue):\(space.numberOfComponents)"
         }
-        return "\(space.name as String? ?? "unnamed"):\(space.model.rawValue):\(space.numberOfComponents)"
+        identityCache.withLock { cache in
+            if cache.count >= maxCachedColorSpaces { cache.removeAll(keepingCapacity: true) }
+            cache[space] = computed
+        }
+        return computed
     }
 
     @MainActor

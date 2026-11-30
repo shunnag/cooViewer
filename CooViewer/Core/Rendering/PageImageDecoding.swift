@@ -116,6 +116,7 @@ enum PageImageDecoding {
             case .passThrough(let reason, let raw):
                 result = .unchanged(try unchangedImage(data, maxPixelSize: maxPixelSize, raw: raw), reason)
             case .ready(let page):
+                PageRequestIntent.animationFrameProbe?.record(frameCount: 1)
                 result = .ready(page)
             }
             return (result, ContinuousClock.now - start)

@@ -367,6 +367,42 @@ final class SiblingBooksOffMainTests: XCTestCase {
         XCTAssertTrue(controller.collectionNavigation.returnPending,
                       "自分が立てていないフラグは消さない")
     }
+
+    /// 現在の本が削除・改名等で兄弟一覧に無い場合でも、名前順の挿入位置から
+    /// 次/前の本へ抜けられること(cooViewer-jl8a)
+    func testAdjacentTargetEscapesMissingCurrentBookInSortOrder() {
+        let siblings = [
+            "/books/vol01.zip",
+            "/books/vol03.zip",
+            "/books/vol10.zip",
+        ]
+        // 中間が欠落: 次の本=vol03、前の本=vol01
+        let missingMiddle = URL(fileURLWithPath: "/books/vol02.zip")
+        XCTAssertEqual(
+            SiblingBooks.adjacentTarget(from: missingMiddle, in: siblings, forward: true),
+            "/books/vol03.zip")
+        XCTAssertEqual(
+            SiblingBooks.adjacentTarget(from: missingMiddle, in: siblings, forward: false),
+            "/books/vol01.zip")
+        // 先頭より前: 次の本=vol01、前の本=末尾 vol10 へラップ
+        let missingBefore = URL(fileURLWithPath: "/books/vol00.zip")
+        XCTAssertEqual(
+            SiblingBooks.adjacentTarget(from: missingBefore, in: siblings, forward: true),
+            "/books/vol01.zip")
+        XCTAssertEqual(
+            SiblingBooks.adjacentTarget(from: missingBefore, in: siblings, forward: false),
+            "/books/vol10.zip")
+        // 末尾より後: 次の本=先頭 vol01 へラップ、前の本=vol10
+        let missingAfter = URL(fileURLWithPath: "/books/vol99.zip")
+        XCTAssertEqual(
+            SiblingBooks.adjacentTarget(from: missingAfter, in: siblings, forward: true),
+            "/books/vol01.zip")
+        XCTAssertEqual(
+            SiblingBooks.adjacentTarget(from: missingAfter, in: siblings, forward: false),
+            "/books/vol10.zip")
+        // 空なら nil
+        XCTAssertNil(SiblingBooks.adjacentTarget(from: missingMiddle, in: [], forward: true))
+    }
 }
 
 // MARK: - EPUB 復元ゲートの実在確認待ち

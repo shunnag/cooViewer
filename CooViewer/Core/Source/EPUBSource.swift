@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import os
 import Washi
 
 /// 固定レイアウト EPUB(日本の漫画配信の標準形)と、全 spine が単一画像の
@@ -23,8 +24,8 @@ actor EPUBSource: BookSource {
     /// 同じ publication を別ソースと共有しても、破棄通知は自分の所有分だけを外す。
     nonisolated private let rasterizerOwnerID = UUID()
 
-    /// spine index → 解析済みページ情報のキャッシュ
-    private var pageInfoCache: [Int: FixedLayoutPageInfo] = [:]
+    /// spine index → 解析済みページ情報のキャッシュ(ロックで保護し imageSize / image の actor ホップを省く)
+    private nonisolated let pageInfoCache: OSAllocatedUnfairLock<[Int: FixedLayoutPageInfo]>
     /// page-spread 由来の単ページ位置。初回要求時だけ全 spine を調べる。
     private var layoutSingleIndicesCache: Set<Int>?
 
@@ -68,10 +69,14 @@ actor EPUBSource: BookSource {
         }
         self.url = url
         self.publication = publication
+        let initialCache: [Int: FixedLayoutPageInfo]
         if let precomputedImageOnlyPageInfos {
-            self.pageInfoCache = Dictionary(uniqueKeysWithValues:
+            initialCache = Dictionary(uniqueKeysWithValues:
                 precomputedImageOnlyPageInfos.map { ($0.spineIndex, $0) })
+        } else {
+            initialCache = [:]
         }
+        self.pageInfoCache = OSAllocatedUnfairLock(initialState: initialCache)
     }
 
     func entries() async throws -> [PageEntry] {
@@ -88,18 +93,18 @@ actor EPUBSource: BookSource {
         }
     }
 
-    private func pageInfo(at index: Int) -> FixedLayoutPageInfo? {
-        if let cached = pageInfoCache[index] { return cached }
+    private nonisolated func pageInfo(at index: Int) -> FixedLayoutPageInfo? {
+        if let cached = pageInfoCache.withLock({ $0[index] }) { return cached }
         guard let info = try? publication.fixedLayoutInfo(forSpineIndex: index) else {
             return nil
         }
-        pageInfoCache[index] = info
+        pageInfoCache.withLock { $0[index] = info }
         return info
     }
 
     /// 画像のみ EPUB の判定で先読みされたページ情報数。
     /// 同一 Publication の振り分けと初期化で解析結果を共有できることの検証にも使う。
-    var cachedPageInfoCount: Int { pageInfoCache.count }
+    var cachedPageInfoCount: Int { pageInfoCache.withLock { $0.count } }
 
     func layoutSinglePageIndices() async -> Set<Int> {
         if let layoutSingleIndicesCache { return layoutSingleIndicesCache }
@@ -120,8 +125,8 @@ actor EPUBSource: BookSource {
     }
 
     /// 見開き判定用の寸法。viewport メタが最速(XHTML 解析のみ)。
-    /// 無ければ画像ヘッダから読む
-    func imageSize(for entry: PageEntry) async -> CGSize? {
+    /// 無ければ画像ヘッダから読む。actor を跨がずに並列実行できる。
+    nonisolated func imageSize(for entry: PageEntry) async -> CGSize? {
         guard let info = pageInfo(at: entry.id) else { return nil }
         if let viewport = info.viewportSize { return viewport }
         guard let imagePath = info.simpleImagePath,
@@ -135,7 +140,7 @@ actor EPUBSource: BookSource {
         // ゲート待機中もソースの所有権を保ち、登録前に破棄通知が先行しないようにする。
         defer { withExtendedLifetime(self) {} }
         try Task.checkCancellation()
-        guard let info = await pageInfo(at: entry.id) else {
+        guard let info = pageInfo(at: entry.id) else {
             throw BookSourceError.pageLoadFailed(entry.name)
         }
         if let imagePath = info.simpleImagePath {
@@ -151,7 +156,7 @@ actor EPUBSource: BookSource {
     /// アニメーション画像(GIF/APNG が EPUB 内画像のこともある)を活かすため
     /// 元データを返す
     nonisolated func imageData(for entry: PageEntry) async -> Data? {
-        guard let info = await pageInfo(at: entry.id),
+        guard let info = pageInfo(at: entry.id),
               let imagePath = info.simpleImagePath else { return nil }
         return try? publication.resource(at: imagePath).data
     }

@@ -117,6 +117,7 @@ struct ThumbnailOverlayView: View {
                                     targetPixelSize: model.thumbnailTargetPixelSize,
                                     thumbnailCache: model.thumbnailCache,
                                     requestablePages: requestablePages,
+                                    showRelativePaths: showRelativePaths,
                                     onSelect: { model.onJump?(groups[position][0]) })
                                     .frame(width: cellWidth, height: cellHeight)
                             } else {
@@ -187,6 +188,7 @@ private struct ThumbnailCell: View {
     let targetPixelSize: Int  // セル追従の目標解像度(cooViewer-vbv)
     let thumbnailCache: ThumbnailCache
     let requestablePages: Set<Int>?
+    let showRelativePaths: Bool
     let onSelect: @MainActor () -> Void
 
     private var isCurrent: Bool {
@@ -229,7 +231,8 @@ private struct ThumbnailCell: View {
                             thumbnailCache: thumbnailCache,
                             generationAllowed: requestablePages?.contains(index) ?? true,
                             isBookmarked: snapshot.bookmarkedPages.contains(index),
-                            presentationEpoch: snapshot.presentationEpoch)
+                            presentationEpoch: snapshot.presentationEpoch,
+                            showRelativePaths: showRelativePaths)
                     }
                 }
             }
@@ -266,29 +269,36 @@ private struct ThumbnailPageImage: View {
     let generationAllowed: Bool
     let isBookmarked: Bool
     let presentationEpoch: Int
-
-    @AppStorage("ShowRelativePaths") private var showRelativePaths = false
+    let showRelativePaths: Bool
 
     /// 固定グリッドではセルのビュー実体がページめくり後も再利用され、
     /// オーバーレイ自体も閉じても破棄されない(非表示になるだけ)ため、
-    /// 画像がどの本のどのエントリのものかを併せて保持し、表示時に必ず照合する。
+    /// 画像がどの本のどのエントリ・解像度バケットのものかを併せて保持し、
+    /// 表示時に必ず照合する。
     /// キーは本の識別子込みにする: entry.id はどの本でも 0,1,2,… の連番で、
     /// 本の切替後に同じマス目で衝突し、前の本のサムネイルが残ってしまうため
     /// (素早い往復でのキャンセル・遅延代入による空白/取り違えの防止も兼ねる)。
-    @State private var loaded: (key: String, image: CGImage)?
+    @State private var loaded: (key: String, bucket: Int, image: CGImage)?
 
-    /// 本の識別子込みのページ識別キー(ThumbnailCache のキーと同じ形)
+    /// 本の識別子込みのページ識別キー
     private var pageKey: String { bookKey + "/" + String(entry.id) }
 
-    /// 読み込みタスクの再実行キー: ページ識別+提示世代。開き直し(present)で
-    /// 世代が変わると**未取得セルだけ**が読み直す(loaded 済みセルは世代を
-    /// 含めない = t 連打のたびに全セルが再要求・キャンセルされる嵐を防ぐ。
-    /// 再挑戦を使い切って残ったプレースホルダは開き直しで回復できる)。
-    /// 取得成功の瞬間は id が「#世代付き → 素の pageKey」へ一度だけ変わるため
-    /// .task も一度だけ再実行される(メモリヒットで即返り、以後は不変)
+    /// セル追従の量子化バケット(256 / 512)
+    private var targetBucket: Int {
+        ThumbnailCache.resolutionBucket(forTarget: targetPixelSize)
+    }
+
+    /// 読み込みタスクの再実行キー: ページ識別+解像度バケット+提示世代。
+    /// ピンチ等で 256 ↔ 512 境界を跨いだら新バケットを再取得する(取得中は
+    /// 同一 pageKey の旧画像を出し続けてチラつきを防ぐ)。
+    /// 開き直し(present)で世代が変わると**未取得セルだけ**が読み直す(loaded 済み
+    /// かつ同バケットのセルは世代を含めない = t 連打での再要求嵐を防ぐ)。
     private var loadTaskID: String {
-        if loaded?.key == pageKey { return pageKey }
-        return pageKey + "#\(presentationEpoch)#\(generationAllowed)"
+        let bucketKey = "\(pageKey)@\(targetBucket)"
+        if let loaded, loaded.key == pageKey, loaded.bucket == targetBucket {
+            return bucketKey
+        }
+        return bucketKey + "#\(presentationEpoch)#\(generationAllowed)"
     }
 
     var body: some View {
@@ -320,12 +330,13 @@ private struct ThumbnailPageImage: View {
             // 開いた直後の一時失敗で恒久プレースホルダにしないため(キャッシュの
             // 恒久記録は 2 回完走失敗からなので、再挑戦は新しい生成になる)
             let key = pageKey
+            let bucket = targetBucket
             for attempt in 0..<2 {
                 guard !Task.isCancelled else { return }
                 if let image = await thumbnailCache.thumbnail(
                     for: entry, in: source, bookKey: bookKey,
                     targetPixelSize: targetPixelSize, urgent: true) {
-                    loaded = (key, image)
+                    loaded = (key, bucket, image)
                     return
                 }
                 if attempt == 0 {
