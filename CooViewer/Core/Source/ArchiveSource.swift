@@ -541,6 +541,14 @@ actor ArchiveSource: BookSource {
         }
     }
 
+    /// ヘッダ暗号化書庫の解錠(パスワード付き再オープン)の読取上限は、正否を判定できない失敗として
+    /// 元の型のまま返し、誤パスワードとして試行回数を消費させない(設計書 §2.4、cooViewer-3tfd)。
+    /// パスワードなしの初回オープンは従来どおり unreadable にまとめる。
+    private static func preservesUnlockFailure(_ error: Error, password: String?) -> Bool {
+        guard password != nil, case .limitExceeded? = error as? KaitoError else { return false }
+        return true
+    }
+
     /// ファイル入力を KaitoKit で開き、生成・列挙失敗は unreadable にする(設計書 §2.4)。
     private static func open(url: URL, mappedData: Data?, nestingDepth: Int,
                              preferredEngine: ArchiveEngineKind,
@@ -558,6 +566,7 @@ actor ArchiveSource: BookSource {
             let message = "\(url.path): \(String(describing: error))"
             ArchiveEngineDiagnostics.recordError(message: message)
             logger.error("Archive open failed: \(message)")
+            if Self.preservesUnlockFailure(error, password: password) { throw error }
             throw BookSourceError.unreadable(url)
         }
     }
@@ -579,6 +588,7 @@ actor ArchiveSource: BookSource {
             let message = "\(name): \(String(describing: error))"
             ArchiveEngineDiagnostics.recordError(message: message)
             logger.error("Archive open failed: \(message)")
+            if Self.preservesUnlockFailure(error, password: password) { throw error }
             throw BookSourceError.unreadable(displayURL)
         }
     }
@@ -596,8 +606,8 @@ actor ArchiveSource: BookSource {
                 retainedData = mappedData
             } catch {
                 if error is CancellationError || Task.isCancelled { throw CancellationError() }
-                // ヘッダ暗号化の passwordRequired / wrongPassword は mmap 失敗ではないため再試行しない。
-                if Self.isPasswordError(error) { throw error }
+                // ヘッダ暗号化の passwordRequired / wrongPassword と解錠時の読取上限は mmap 失敗ではないため再試行しない。
+                if Self.isPasswordError(error) || Self.preservesUnlockFailure(error, password: password) { throw error }
                 // エンジンに関係なく mmap の解析失敗だけを file: で一度再試行する。
                 // 列挙はこの catch の外で行い、列挙失敗では再試行しない(設計書 §2.4)。
                 let message = "\(url.path): \(String(describing: error))"
@@ -644,7 +654,8 @@ actor ArchiveSource: BookSource {
         } catch let error as EngineOpenError {
             throw error
         } catch {
-            if SourceReadFailure.mustPropagate(error) || Self.isPasswordError(error) { throw error }
+            if SourceReadFailure.mustPropagate(error) || Self.isPasswordError(error)
+                || Self.preservesUnlockFailure(error, password: password) { throw error }
             throw EngineOpenError.threw(kind, "file", String(describing: error))
         }
     }
@@ -661,7 +672,8 @@ actor ArchiveSource: BookSource {
         } catch let error as EngineOpenError {
             throw error
         } catch {
-            if SourceReadFailure.mustPropagate(error) || Self.isPasswordError(error) { throw error }
+            if SourceReadFailure.mustPropagate(error) || Self.isPasswordError(error)
+                || Self.preservesUnlockFailure(error, password: password) { throw error }
             throw EngineOpenError.threw(kind, "data", String(describing: error))
         }
     }
