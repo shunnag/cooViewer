@@ -5,20 +5,20 @@ import Metal
 // カーネルは Kernels.swift の文字列から makeLibrary(source:options:) で作る(.metal ファイルも metallib も
 // 置かない)。数値の規則は mathMode = .safe、精密な関数、ソース側の fp contract(off) で、Swift 側と同じ丸めになる。
 
-/// エンジンが使うカーネル(既定の経路で使う 11 種)
+/// エンジンが使うカーネル(既定の経路で使う 10 種。タイル平均はパス 1 の CPU 解析で既に求める)
 enum Kernel: String, CaseIterable {
-    case tileMeans, colFwd, prefilterStencil, rowNotch, colInvScatter, fillZero, normalise, blur, highpassSq,
+    case colFwd, prefilterStencil, rowNotch, colInvScatter, fillZero, normalise, blur, highpassSq,
          q3Window, gateEncodeQ3
 
     /// 1 スレッドグループに置くスレッドの最大数(Descreener のディスパッチと一致させる)。
     /// colFwd と colInvScatter は 512、rowNotch は 416、prefilterStencil と grid2D の 3 種は 256。
-    /// grid1D の 4 種はパイプラインの上限に合わせて 256 以下に縮めるので、SIMD グループ 1 つ分あればよい
+    /// grid1D の 3 種はパイプラインの上限に合わせて 256 以下に縮めるので、SIMD グループ 1 つ分あればよい
     var threadgroupSize: Int {
         switch self {
         case .colFwd, .colInvScatter: return 512
         case .rowNotch: return 416
         case .prefilterStencil, .normalise, .blur, .q3Window: return 256
-        case .tileMeans, .fillZero, .highpassSq, .gateEncodeQ3: return 32
+        case .fillZero, .highpassSq, .gateEncodeQ3: return 32
         }
     }
 

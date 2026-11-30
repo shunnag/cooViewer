@@ -11,10 +11,12 @@ final class CPUTileWorker {
     let im: UnsafeMutablePointer<Float>
     let gain: UnsafeMutablePointer<Float>
     let power: UnsafeMutablePointer<Float>
+    /// 差分スペクトル虚部の作業域(タイルごとの malloc を避けて使い回す。設計書 §5)
+    let dim: UnsafeMutablePointer<Float>
     var touched: [Int] = []
     /// この作業者の A2 位相揃いの作業領域(初めて使うときに確保する)
     lazy var fillScratch = FillScratch()
-    /// タイルの検出の列と A2 の辺の列を書く、作業者ごとに使い回す配列(タイルごとに確保しない。設計書 §2.3)
+    /// タイルの検出の列と A2 の辺の列を書く、作業者ごとに使い回す配列(タイルごとに確保しない。設計書 §5)
     var peakList: [Peak] = []
     var edgeList: [UInt64] = []
 
@@ -27,14 +29,15 @@ final class CPUTileWorker {
         guard let setup = vDSP_create_fftsetup(7, FFTRadix(kFFTRadix2)) else {
             throw PrintAppearanceError.allocationFailed("FFT の準備")
         }
-        let planes = [alloc(), alloc(), alloc(), alloc()]
-        guard let re = planes[0], let im = planes[1], let gain = planes[2], let power = planes[3] else {
+        let planes = [alloc(), alloc(), alloc(), alloc(), alloc()]
+        guard let re = planes[0], let im = planes[1], let gain = planes[2],
+              let power = planes[3], let dim = planes[4] else {
             for plane in planes { free(plane) }
             vDSP_destroy_fftsetup(setup)
             throw PrintAppearanceError.allocationFailed("タイルの作業領域")
         }
         self.setup = setup
-        self.re = re; self.im = im; self.gain = gain; self.power = power
+        self.re = re; self.im = im; self.gain = gain; self.power = power; self.dim = dim
         for k in 0..<NN { gain[k] = 1 }
         touched.reserveCapacity(NN)
         peakList.reserveCapacity(128)
@@ -43,7 +46,7 @@ final class CPUTileWorker {
 
     deinit {
         vDSP_destroy_fftsetup(setup)
-        free(re); free(im); free(gain); free(power)
+        free(re); free(im); free(gain); free(power); free(dim)
     }
 
     @inline(__always) func fft(_ direction: Int32) {
@@ -86,18 +89,22 @@ final class CPUTileWorker {
 
     /// タイルの変化量(実部、スケール済み)を re に残す。利得の係数は Double で求めるので厳密
     func notchDelta(_ peaks: [Peak], _ p: Params, _ geo: Geometry) -> Bool {
-        let active = peaks.filter { $0.r < 1 - 1e-6 }
-        guard !active.isEmpty else { return false }
+        var activeCount = 0
+        var rhoLow = 0.0
+        for pk in peaks where pk.r < 1 - 1e-6 {
+            if activeCount == 0 || pk.rho < rhoLow { rhoLow = pk.rho }
+            activeCount += 1
+        }
+        guard activeCount > 0 else { return false }
         func shape(_ rho: Double) -> (flat: Double, sigma: Double, extent: Double) {
             let flat = max(p.notchFlatBins, p.notchFlatFrac * rho)
             let sigma = max(p.notchSigmaBins, p.notchSigmaFrac * rho)
             return (flat, sigma, max(p.notchExtentBins, flat + 3 * sigma))
         }
-        let rhoLow = active.map(\.rho).min()!
         let guardRadius = rhoLow - shape(rhoLow).extent
         for k in touched { gain[k] = 1 }
         touched.removeAll(keepingCapacity: true)
-        for pk in active {
+        for pk in peaks where pk.r < 1 - 1e-6 {
             let sh = shape(pk.rho)
             let e = Int(ceil(sh.extent))
             for sign in [1.0, -1.0] {
@@ -124,9 +131,8 @@ final class CPUTileWorker {
                 if gain[k] < rb { gain[k] = rb }
             }
         }
-        // 差分スペクトル = X * (G - 1)(触れたビンだけ、他は 0)。power を新しい実部の作業域に使う
-        let dre = power, dim = UnsafeMutablePointer<Float>.allocate(capacity: NN)
-        defer { dim.deallocate() }
+        // 差分スペクトル = X * (G - 1)(触れたビンだけ、他は 0)。power と dim を作業域として使い回す
+        let dre = power, dim = self.dim
         memset(dre, 0, NN * 4)
         memset(dim, 0, NN * 4)
         for k in touched {
@@ -182,34 +188,46 @@ final class WorkerPool {
     }
 }
 
-/// 重ね合わせを画素ごとの集約として行う: 覆う 16 タイルを (ty, tx) の昇順に足し、wsum で割る
-/// (タイルごとに足し込む順と同じ和になる)
-func overlapAddGatherCPU(delta: UnsafeMutablePointer<Float>, W: Int, H: Int, nx: Int,
-                         slotOf: [Int32], changes: UnsafePointer<Float>, threads: Int) {
-    slotOf.withUnsafeBufferPointer { sp in
-        window2D.withUnsafeBufferPointer { wp in
-            wsumPattern.withUnsafeBufferPointer { pp in
-                let slot = sp.baseAddress!, win = wp.baseAddress!, pat = pp.baseAddress!
-                parallelFor(H, grain: 16, threads: threads) { y in
-                    let ty0 = (y + 96) / 32 - 3
-                    let row = delta + y * W
-                    for x in 0..<W {
-                        let tx0 = (x + 96) / 32 - 3
-                        var acc: Float = 0
-                        for ty in ty0...(ty0 + 3) {
-                            let ly = y - (ty * 32 - 96)
-                            for tx in tx0...(tx0 + 3) {
-                                let s = Int(slot[ty * nx + tx])
-                                if s < 0 { continue }
-                                let lx = x - (tx * 32 - 96)
-                                let k = ly * N + lx
-                                acc += changes[s * NN + k] * win[k]
-                            }
-                        }
-                        if acc != 0 { acc /= pat[(y & 31) * 32 + (x & 31)] }
-                        row[x] = acc
-                    }
+/// 1 タイル行 ty の変化量を覆う画素行へ tx 昇順に足し込む。
+/// ty 昇順で全タイル行を呼び出したあとに `normaliseDeltaCPU` で wsum で割ると、
+/// 全タイルの変化量を同時保持して (ty, tx) 昇順に集約する和とビット単位で一致する(cooViewer-nvib.6)。
+func overlapAddRowCPU(delta: UnsafeMutablePointer<Float>, W: Int, H: Int, ty: Int,
+                      rowSlots: UnsafeBufferPointer<Int32>, changes: UnsafePointer<Float>, threads: Int) {
+    let yStart = max(0, ty * 32 - 96)
+    let yEnd = min(H, ty * 32 - 96 + N)
+    guard yStart < yEnd else { return }
+    let slot = rowSlots.baseAddress!
+    window2D.withUnsafeBufferPointer { wp in
+        let win = wp.baseAddress!
+        parallelFor(yEnd - yStart, grain: 16, threads: threads) { dy in
+            let y = yStart + dy
+            let ly = y - (ty * 32 - 96)
+            let row = delta + y * W
+            for x in 0..<W {
+                let tx0 = (x + 96) / 32 - 3
+                var acc = row[x]
+                for tx in tx0...(tx0 + 3) {
+                    let s = Int(slot[tx])
+                    if s < 0 { continue }
+                    let lx = x - (tx * 32 - 96)
+                    let k = ly * N + lx
+                    acc += changes[s * NN + k] * win[k]
                 }
+                row[x] = acc
+            }
+        }
+    }
+}
+
+/// 集約後の delta の非ゼロ画素を wsum 周期模様で割る。
+func normaliseDeltaCPU(delta: UnsafeMutablePointer<Float>, W: Int, H: Int, threads: Int) {
+    wsumPattern.withUnsafeBufferPointer { pp in
+        let pat = pp.baseAddress!
+        parallelFor(H, grain: 16, threads: threads) { y in
+            let row = delta + y * W
+            let patRow = pat + (y & 31) * 32
+            for x in 0..<W where row[x] != 0 {
+                row[x] /= patRow[x & 31]
             }
         }
     }
@@ -222,26 +240,61 @@ struct PostCPUResult { var clamped = 0; var q3Touched = 0 }
 func gateAndEncodeCPU(lin: UnsafeMutablePointer<Float>, delta: UnsafeMutablePointer<Float>, src: UnsafePointer<UInt8>,
                       out: UnsafeMutablePointer<UInt8>, W: Int, H: Int, p: Params, threads: Int) throws -> PostCPUResult {
     let count = W * H
-    let low = try FloatPlane(count: count), tmp = try FloatPlane(count: count), a = try FloatPlane(count: count),
-        ex = try FloatPlane(count: count), ed = try FloatPlane(count: count)
-    try gaussianBlurVImage(lin, low.ptr, tmp.ptr, w: W, h: H, sigma: p.gateHighpassSigmaPx)
-    for i in 0..<count { let h = lin[i] - low.ptr[i]; a.ptr[i] = h * h }
-    try gaussianBlurVImage(a.ptr, ex.ptr, tmp.ptr, w: W, h: H, sigma: p.gateSigmaPx)
-    for i in 0..<count { a.ptr[i] = delta[i] * delta[i] }
-    try gaussianBlurVImage(a.ptr, ed.ptr, tmp.ptr, w: W, h: H, sigma: p.gateSigmaPx)
-    var clamp = 0
-    for i in 0..<count where delta[i] != 0 {
-        let g = ed.ptr[i] > 1e-12 ? min(1, (ex.ptr[i] / ed.ptr[i]).squareRoot()) : 1
-        delta[i] *= g
+    // low は高域二乗の計算後に不要になるため、ed として再利用して 64 MB(16 MP 時)節約する。
+    let lowOrEd = try FloatPlane(count: count), tmp = try FloatPlane(count: count),
+        a = try FloatPlane(count: count), ex = try FloatPlane(count: count)
+    try gaussianBlurVImage(lin, lowOrEd.ptr, tmp.ptr, w: W, h: H, sigma: p.gateHighpassSigmaPx)
+    let lowPtr = lowOrEd.ptr, aPtr = a.ptr, exPtr = ex.ptr
+    parallelFor(H, grain: 32, threads: threads) { y in
+        let base = y * W
+        for x in 0..<W {
+            let i = base + x
+            let h = lin[i] - lowPtr[i]
+            aPtr[i] = h * h
+        }
+    }
+    try gaussianBlurVImage(aPtr, exPtr, tmp.ptr, w: W, h: H, sigma: p.gateSigmaPx)
+    parallelFor(H, grain: 32, threads: threads) { y in
+        let base = y * W
+        for x in 0..<W {
+            let i = base + x
+            let d = delta[i]
+            aPtr[i] = d * d
+        }
+    }
+    try gaussianBlurVImage(aPtr, lowPtr, tmp.ptr, w: W, h: H, sigma: p.gateSigmaPx)
+    parallelFor(H, grain: 32, threads: threads) { y in
+        let base = y * W
+        for x in 0..<W {
+            let i = base + x
+            guard delta[i] != 0 else { continue }
+            let e = lowPtr[i]
+            let g: Float = e > 1e-12 ? min(1, (exPtr[i] / e).squareRoot()) : 1
+            delta[i] *= g
+        }
     }
     var res = PostCPUResult()
     res.q3Touched = q3ClampCPU(lin: UnsafePointer(lin), delta: delta, src: src, W: W, H: H, threads: threads)
-    memcpy(out, src, count)
-    for i in 0..<count where delta[i] != 0 {
-        let raw = lin[i] + delta[i]
-        if raw < 0 || raw > 1 { clamp += 1 }
-        out[i] = encodeByte(raw)
+    let clampedRows = UnsafeMutablePointer<Int>.allocate(capacity: H)
+    defer { clampedRows.deallocate() }
+    parallelFor(H, grain: 32, threads: threads) { y in
+        let base = y * W
+        var rowClamped = 0
+        for x in 0..<W {
+            let i = base + x
+            let d = delta[i]
+            if d == 0 {
+                out[i] = src[i]
+            } else {
+                let raw = lin[i] + d
+                if raw < 0 || raw > 1 { rowClamped += 1 }
+                out[i] = encodeByte(raw)
+            }
+        }
+        clampedRows[y] = rowClamped
     }
+    var clamp = 0
+    for y in 0..<H { clamp += clampedRows[y] }
     res.clamped = clamp
     return res
 }

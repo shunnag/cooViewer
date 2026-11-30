@@ -85,7 +85,7 @@ public enum PrintAppearanceLevel: Int, Sendable, CaseIterable {
 /// エンジンへの入力: 8 bit の輝度(上の行から順、行の詰め物なし)。
 /// RGB のソースは、色を戻すための sRGB の描き直しも持つ(1 画素 4 バイト。輝度と合わせて 5 バイト)。
 /// エンジンの処理を待つ間と処理中もこれを保ち、recolour で完成画像にしたら手放す(設計書 §5)。
-/// 輝度と描き直しは仮想記憶に置き、手放したらすぐ OS へ返す(設計書 §2.3。PageMemory.swift)
+/// 輝度と描き直しは仮想記憶に置き、手放したらすぐ OS へ返す(設計書 §5。PageMemory.swift)
 public struct PrintAppearancePage: Sendable {
     public let width: Int
     public let height: Int
@@ -192,7 +192,7 @@ public struct PrintAppearanceGray: Sendable {
 
     init(copying bytes: UnsafePointer<UInt8>, width: Int, height: Int, changed: Bool) {
         let rowBytes = Self.alignedRowBytes(width)
-        // 仮想記憶に置き、手放したらすぐ OS へ返す(設計書 §2.3)。行末の詰め物は 0 のまま
+        // 仮想記憶に置き、手放したらすぐ OS へ返す(設計書 §5)。行末の詰め物は 0 のまま
         let data = PageMemory.zeroedData(byteCount: rowBytes * height) { base in
             for y in 0..<height { memcpy(base + y * rowBytes, bytes + y * width, width) }
         }

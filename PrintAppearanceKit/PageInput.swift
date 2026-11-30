@@ -27,7 +27,7 @@ import ImageIO
 //   デコードする。上限ありの経路は先にヘッダを読むので、素通しの raw はそちらとは一致しないことがある。
 //   ヘッダの色モデルがグレーのページだけは、同じく何も問い合わせていないソースから ShouldCache を切った
 //   遅延デコードの画像を作り、輝度の領域へ描く中でデコードする(全面のデコード結果を ImageIO が malloc に
-//   作らないため。設計書 §2.3。輝度・判定・raw が従来の呼び出しと同じになることをコーパスの全ページで確かめた)。
+//   作らないため。設計書 §5。輝度・判定・raw が従来の呼び出しと同じになることをコーパスの全ページで確かめた)。
 //   輝度: 8 bit・不透明・1 チャンネルで色空間の名前が Generic Gray Gamma 2.2 の画像は標本のバイトをそのまま使う
 //     (同じ形式・同じ色空間の文脈へ等倍で描いて得る)。
 //     それ以外は 0 で埋めた 8 bit sRGB RGBA(premultipliedLast)の文脈へ描き直し、
@@ -59,7 +59,7 @@ enum PageInput {
         let headerGray = (properties[kCGImagePropertyColorModel] as? String) == (kCGImagePropertyColorModelGray as String)
         // ヘッダがグレーのページは遅延デコードの画像から輝度の領域へ直接描く(デコードはその描画の中で起き、
         // ImageIO が全面のデコード結果を malloc に作らない。手放したそれが large-entry キャッシュに残るため。
-        // 設計書 §2.3)。グレーのページは色で素通しにならないので、素通しの raw が要るのはまれな透明度・形式の
+        // 設計書 §5)。グレーのページは色で素通しにならないので、素通しの raw が要るのはまれな透明度・形式の
         // ときだけで、そのときは従来と同じ呼び出しでデコードし直す。RGB のヘッダのページは色のページとして
         // 素通しになりうる(raw を表示に使う)ので、従来どおり先にデコードする
         let options = (headerGray ? [kCGImageSourceShouldCache: false]
@@ -162,7 +162,7 @@ enum PageInput {
 
     /// 8 bit・不透明・1 チャンネル・Generic Gray Gamma 2.2 の画像の標本のバイト(行の詰め物を除く)。
     /// この画像を sRGB へ描き直すと v はそのまま v になるので、描き直しと同じ輝度になる。
-    /// 輝度は仮想記憶の領域に置き(設計書 §2.3)、同じ形式・同じ色空間の文脈へ等倍で描いて得る: 色の変換も
+    /// 輝度は仮想記憶の領域に置き(設計書 §5)、同じ形式・同じ色空間の文脈へ等倍で描いて得る: 色の変換も
     /// 補間も起きないので標本のバイトそのものになり(コーパスの全ページで確かめた)、遅延デコードの画像では
     /// デコードがこの描画の中で起きる
     static func directLuma(_ image: CGImage) throws -> PageBuffer? {
@@ -191,7 +191,7 @@ enum PageInput {
 
     /// sRGB RGBA へ 1 回描き直し、透明度・輝度・色を調べる。mayBeColour(RGB のソース)で色なしなら、
     /// 完成画像の色に使うので描き直しを返す。
-    /// 描き直しと輝度は仮想記憶の領域に置く(設計書 §2.3)。行のバイト数は、文脈に領域を任せたときに
+    /// 描き直しと輝度は仮想記憶の領域に置く(設計書 §5)。行のバイト数は、文脈に領域を任せたときに
     /// CoreGraphics が選ぶ値(4 * 幅を 32 バイトに揃えたもの)と同じにし、描き方を変えない
     static func redrawnLuma(_ image: CGImage, mayBeColour: Bool) throws -> Redrawn {
         let w = image.width, h = image.height
@@ -220,25 +220,29 @@ enum PageInput {
         let level = Params.printAppearance.colourLevel
         let out = try PageBuffer(byteCount: w * h)
         var colourPixels = 0
+        let totalPixels = Double(w * h)
+        let colourFrac = Params.printAppearance.colourFrac
         let op = out.bytes
         for y in 0..<h {
             let row = base + y * bpr
+            let outRow = op + y * w
             for x in 0..<w {
                 let p = row + x * 4
                 // 式を分ける: 1 つの式のままだと Xcode 26 の型検査が時間切れになる(値は同じ)
                 let r = Int(p[0]), g = Int(p[1]), b = Int(p[2])
                 let weighted: Int = 299 * r + 587 * g + 114 * b + 500
-                op[y * w + x] = UInt8(weighted / 1000)
-                if max(r, g, b) - min(r, g, b) >= level { colourPixels += 1 }
+                outRow[x] = UInt8(weighted / 1000)
+                if mayBeColour, max(r, g, b) - min(r, g, b) >= level { colourPixels += 1 }
             }
+            // カラーページは閾値を超えた行で即座に打ち切り、残りの画素走査と仮想記憶フォルトを省く。
+            if mayBeColour, Double(colourPixels) / totalPixels > colourFrac { return .colour }
         }
-        if mayBeColour && Double(colourPixels) / Double(w * h) > Params.printAppearance.colourFrac { return .colour }
         return .luma(out, mayBeColour ? SRGBRedraw(buffer: buffer, bytesPerRow: bpr, width: w, height: h) : nil)
     }
 
     // MARK: - 縮小
 
-    /// 出力と vImage の一時領域は仮想記憶に置く(設計書 §2.3。一時領域を渡しても結果は同じ)
+    /// 出力と vImage の一時領域は仮想記憶に置く(設計書 §5。一時領域を渡しても結果は同じ)
     static func reduce(_ page: PrintAppearanceGray, width: Int, height: Int) throws -> PrintAppearanceGray {
         guard width > 0, height > 0 else { throw PrintAppearanceError.invalidPage("縮小先の大きさ \(width)x\(height)") }
         if width == page.width && height == page.height { return page }

@@ -320,7 +320,7 @@ final class PrintAppearanceEngineTests: XCTestCase {
     }
 
     /// ページ大の輝度・出力・描き直し・縮小の出力は malloc ではなく仮想記憶に置く(手放したらすぐ OS へ返す。
-    /// 設計書 §2.3)。仮想記憶の領域は頁の境目から始まり、malloc の管理外(malloc_size が 0)
+    /// 設計書 §5)。仮想記憶の領域は頁の境目から始まり、malloc の管理外(malloc_size が 0)
     func testPageSizedBuffersLiveOutsideMalloc() throws {
         func assertVirtualMemory(_ pointer: UnsafeRawPointer, _ name: String) {
             XCTAssertEqual(Int(bitPattern: pointer) % Int(getpagesize()), 0, "\(name) は頁の境目から")
@@ -395,6 +395,49 @@ final class PrintAppearanceEngineTests: XCTestCase {
         }
         XCTAssertEqual(try run(mixed[0], [pageB]), cpu)
         XCTAssertEqual(try run(mixed[1], [pageB]), automatic)
+    }
+
+    /// 除去すべきピークがないページは、パス 2 と後段を省いても元の画素と停止位置を保つ
+    func testNoActiveTilesFastPathPreservesBytesAndStopPoint() throws {
+        let W = 384, H = 512
+        let flat = PrintAppearanceTestPages.flat(width: W, height: H, value: 180)
+        let page = try PrintAppearancePage(luma: flat, width: W, height: H)
+        for mode in Self.modes() {
+            let engine = PrintAppearanceEngine(mode: mode)
+            var seen: [PrintAppearanceStopPoint] = []
+            let out = try engine.process(page, level: .standard, threads: 4) { point in
+                seen.append(point)
+                return false
+            }
+            XCTAssertFalse(out.changed, "\(mode)")
+            XCTAssertEqual(Self.bytes(out), flat, "\(mode)")
+            XCTAssertTrue(seen.contains(.beforeOutput), "\(mode)")
+            // beforeOutput で止める要求も有効
+            XCTAssertThrowsError(try engine.process(page, level: .standard, threads: 4) { $0 == .beforeOutput }) { error in
+                XCTAssertEqual(error as? PrintAppearanceError, .stopped(.beforeOutput), "\(mode)")
+            }
+        }
+    }
+
+    /// ストリーミング化した CPU パス 2 は非タイル境界の様々なサイズでも GPU 経路と 1 階調以内に一致する
+    func testStreamingCPUPass2MatchesGPUAcrossNonAlignedSizes() throws {
+        try Self.requireGPUPath()
+        let sizes = [(333, 517), (509, 1013), (641, 1301)]
+        let cpu = PrintAppearanceEngine(mode: .cpuOnly)
+        let gpu = PrintAppearanceEngine(mode: .automatic)
+        for (idx, (w, h)) in sizes.enumerated() {
+            let luma = PrintAppearanceTestPages.mix(width: w, height: h, seed: UInt64(100 + idx))
+            let page = try PrintAppearancePage(luma: luma, width: w, height: h)
+            let cpuOut = Self.bytes(try cpu.process(page, level: .standard, threads: 4))
+            let gpuOut = Self.bytes(try gpu.process(page, level: .standard, threads: 4))
+            var maxDiff = 0, changed = 0
+            for i in 0..<(w * h) {
+                maxDiff = max(maxDiff, abs(Int(cpuOut[i]) - Int(gpuOut[i])))
+                if cpuOut[i] != luma[i] { changed += 1 }
+            }
+            XCTAssertGreaterThan(changed, 0, "\(w)x\(h)")
+            XCTAssertLessThanOrEqual(maxDiff, 1, "\(w)x\(h)")
+        }
     }
 
     // MARK: - GPU の失敗からの回復

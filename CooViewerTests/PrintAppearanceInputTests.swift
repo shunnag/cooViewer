@@ -90,7 +90,7 @@ final class PrintAppearanceInputTests: XCTestCase {
     }
 
     /// ヘッダがグレーのページ(遅延デコードで輝度の領域へ直接描く)でも、デコードの後に決まる素通しの raw は
-    /// 従来と同じ呼び出しの全面のデコード結果(設計書 §2.3)
+    /// 従来と同じ呼び出しの全面のデコード結果(設計書 §5)
     func testGrayHeaderPassThroughRawIsTheFullDecode() throws {
         let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.genericGrayGamma2_2))
         var bytes = [UInt8](repeating: 255, count: 200 * 300 * 2)

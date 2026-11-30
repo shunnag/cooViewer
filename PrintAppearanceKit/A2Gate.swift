@@ -19,7 +19,7 @@ import Foundation
 // 述語の答え、したがってすべての判定は、全ノードを評価したときと同じになる。
 //
 // 節点・辺・成分の表は 1 ページの間だけ使う作業域(ScratchArena と FlatLists。EngineScratch.swift)から取り、
-// ページごとに malloc しない(設計書 §2.3)。数の分かる表は先に数えてから取る。落とした成分のピークは
+// ページごとに malloc しない(設計書 §5)。数の分かる表は先に数えてから取る。落とした成分のピークは
 // 残したかの印(PeakLists.keep)を消して列から除く。
 
 struct A2Outcome {

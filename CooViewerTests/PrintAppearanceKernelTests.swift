@@ -342,6 +342,59 @@ final class PrintAppearanceKernelTests: XCTestCase {
         XCTAssertEqual(mismatched, 0)
     }
 
+    /// 1 タイルのピーク数が上限(DetectorA.maxPeaksPerTile)を超えた場合は異常スペクトルとして破棄する
+    func testDetectorCapsPeaksPerTile() throws {
+        let p = Params.printAppearance
+        let geo = Geometry(pageHeightMM: 173, distanceMM: 300, pageHeightPx: 2048)
+        let detector = DetectorA(params: p, geometry: geo)
+        // 5 ビン間隔の格子点なら 3x3 近傍も [3,4] 環も半径 ±3 も互いに重ならない
+        var coords: [(Int, Int)] = []
+        for v in stride(from: 5, through: 55, by: 5) {
+            for u in stride(from: -55, through: 55, by: 5) {
+                coords.append((u, v))
+            }
+        }
+        XCTAssertGreaterThan(coords.count, DetectorA.maxPeaksPerTile)
+        let scan = makeScan(p)
+        let words = (scan.count + 31) / 32
+
+        func runDetection(peakCount: Int, useCandidates: Bool) throws -> [Peak] {
+            var power = [Float](repeating: 0, count: NN)
+            for idx in 0..<peakCount {
+                let (u, v) = coords[idx]
+                power[pidx(u, v)] = 10_000.0
+                power[pidx(-u, -v)] = 10_000.0
+            }
+            if !useCandidates {
+                return try power.withUnsafeBufferPointer {
+                    try XCTUnwrap(detector.detect(power: $0.baseAddress!, candidates: nil))
+                }
+            }
+            var mask = [UInt32](repeating: 0, count: words)
+            let placed = Set(coords.prefix(peakCount).map { pidx($0.0, $0.1) })
+            for (i, pt) in scan.enumerated() where placed.contains(pidx(Int(pt.u), Int(pt.v))) {
+                mask[i >> 5] |= UInt32(1) << UInt32(i & 31)
+            }
+            return try power.withUnsafeBufferPointer { pw in
+                try mask.withUnsafeBufferPointer { mk in
+                    try XCTUnwrap(detector.detect(power: pw.baseAddress!, candidates: mk.baseAddress!))
+                }
+            }
+        }
+
+        // 上限ちょうどまではすべて検出される
+        let atCapFull = try runDetection(peakCount: DetectorA.maxPeaksPerTile, useCandidates: false)
+        let atCapFiltered = try runDetection(peakCount: DetectorA.maxPeaksPerTile, useCandidates: true)
+        XCTAssertEqual(atCapFull.count, DetectorA.maxPeaksPerTile)
+        XCTAssertTrue(Self.samePeaks(atCapFull, atCapFiltered))
+
+        // 上限を 1 つでも超えると CPU / GPU 絞り込み経路ともに破棄して空になる
+        let overCapFull = try runDetection(peakCount: DetectorA.maxPeaksPerTile + 1, useCandidates: false)
+        let overCapFiltered = try runDetection(peakCount: DetectorA.maxPeaksPerTile + 1, useCandidates: true)
+        XCTAssertTrue(overCapFull.isEmpty)
+        XCTAssertTrue(overCapFiltered.isEmpty)
+    }
+
     // MARK: - GPU の能力の確認
 
     /// カーネルの前提: 実行幅 32 と、ディスパッチするスレッドグループの大きさ(512 / 416 / 256 / 32)

@@ -209,7 +209,7 @@ func gaussianBlurVImage(_ src: UnsafeMutablePointer<Float>, _ dst: UnsafeMutable
 }
 
 /// ページ境界に揃えて 0 で埋めた Float の作業面(CPU 経路の後段で使う)。仮想記憶から確保し
-/// (vm_allocate の領域は 0 で埋まっている)、手放したらすぐ OS へ返す(設計書 §2.3)
+/// (vm_allocate の領域は 0 で埋まっている)、手放したらすぐ OS へ返す(設計書 §5)
 final class FloatPlane {
     let count: Int
     let byteCount: Int

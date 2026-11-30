@@ -63,19 +63,6 @@ inline void fftInvN2B(thread float2 *v, ushort L, constant float2 *tw) {
     }
 }
 
-// 各タイルの Float の逐次平均(走査順、鏡像の端処理)。CPU の和と同じ値になる。
-kernel void tileMeans(device const float *lin [[buffer(0)]], constant PageInfo &pg [[buffer(1)]],
-                      device float *means [[buffer(2)]], uint t [[thread_position_in_grid]]) {
-    if (t >= uint(pg.nx * pg.ny)) return;
-    int ox = -96 + 32 * int(t % uint(pg.nx)), oy = -96 + 32 * int(t / uint(pg.nx));
-    float sum = 0;
-    for (int y = 0; y < 128; y++) {
-        device const float *row = lin + mirrorIdx(oy + y, pg.H) * pg.W;
-        for (int x = 0; x < 128; x++) sum += row[mirrorIdx(ox + x, pg.W)];
-    }
-    means[t] = sum / 16384.0f;
-}
-
 // パス A: タイルの列 FFT。実数の 2 列を 1 つの複素 FFT に詰める。Z[slot][q][v]、q = 列の組。
 // グリッド: スレッドグループ (4, slots)、各 16 SIMD グループ。
 kernel void colFwd(device const float *lin [[buffer(0)]], constant PageInfo &pg [[buffer(1)]],
@@ -337,20 +324,28 @@ kernel void q3Window(device const uchar *src [[buffer(0)]], device uchar2 *bound
                      uint2 gid [[thread_position_in_grid]]) {
     int x = int(gid.x), y = int(gid.y);
     if (x >= pg.W || y >= pg.H) return;
+    // 9 個の 3x3 窓が参照する画素はすべて (baseX..baseX+4, baseY..baseY+4) の 5x5 に収まる。
+    // 81 回の重複読み込みをやめ、25 画素だけを読んで横 3 幅の (min, max) へ畳んでから 9 窓を選ぶ。
+    int baseX = max(0, x - 2), baseY = max(0, y - 2);
+    int xs[5];
+    for (int j = 0; j < 5; j++) xs[j] = min(pg.W - 1, baseX + j);
+    uchar rlo[5][3], rhi[5][3];
+    for (int i = 0; i < 5; i++) {
+        device const uchar *row = src + min(pg.H - 1, baseY + i) * pg.W;
+        uchar p0 = enc[row[xs[0]]], p1 = enc[row[xs[1]]], p2 = enc[row[xs[2]]],
+              p3 = enc[row[xs[3]]], p4 = enc[row[xs[4]]];
+        rlo[i][0] = min(min(p0, p1), p2); rhi[i][0] = max(max(p0, p1), p2);
+        rlo[i][1] = min(min(p1, p2), p3); rhi[i][1] = max(max(p1, p2), p3);
+        rlo[i][2] = min(min(p2, p3), p4); rhi[i][2] = max(max(p2, p3), p4);
+    }
     int bestR = 256;
     uchar lo = 0, hi = 255;
     for (int oy = 0; oy < 3; oy++) {
-        int ay = max(0, y - oy);
+        int cy = max(0, y - oy) - baseY;
         for (int ox = 0; ox < 3; ox++) {
-            int ax = max(0, x - ox);
-            uchar a = 255, b = 0;
-            for (int dy = 0; dy < 3; dy++) {
-                device const uchar *row = src + min(pg.H - 1, ay + dy) * pg.W;
-                for (int dx = 0; dx < 3; dx++) {
-                    uchar q = enc[row[min(pg.W - 1, ax + dx)]];
-                    a = min(a, q); b = max(b, q);
-                }
-            }
+            int cx = max(0, x - ox) - baseX;
+            uchar a = min(min(rlo[cy][cx], rlo[cy + 1][cx]), rlo[cy + 2][cx]);
+            uchar b = max(max(rhi[cy][cx], rhi[cy + 1][cx]), rhi[cy + 2][cx]);
             int r = int(b) - int(a);
             if (r < bestR) { bestR = r; lo = a; hi = b; }
         }

@@ -25,7 +25,7 @@ enum PageOutput {
             throw PrintAppearanceError.invalidPage("描き直しの大きさがページと一致しない")
         }
         let rowBytes = PrintAppearanceRGB.alignedRowBytes(w)
-        // 仮想記憶に置き、手放したらすぐ OS へ返す(設計書 §2.3)
+        // 仮想記憶に置き、手放したらすぐ OS へ返す(設計書 §5)
         let pixels = PageMemory.zeroedData(byteCount: rowBytes * h) { out in
             processed.pixels.withUnsafeBytes { after in
                 page.withLuma { before in
@@ -61,7 +61,7 @@ enum PageOutput {
 
     /// グレーの縮小と同じ高品質の再標本化(vImage)。ARGB8888 の関数は 4 つのチャンネルを同じ核で独立に
     /// 再標本化し、どれも透明度として扱わない(Planar8 をチャンネルごとにかけたのと同じバイト。検査で確かめる)。
-    /// 4 番目の欄は 255 のまま保たれる。出力と vImage の一時領域は仮想記憶に置く(設計書 §2.3)
+    /// 4 番目の欄は 255 のまま保たれる。出力と vImage の一時領域は仮想記憶に置く(設計書 §5)
     static func reduce(_ page: PrintAppearanceRGB, width: Int, height: Int) throws -> PrintAppearanceRGB {
         guard width > 0, height > 0 else { throw PrintAppearanceError.invalidPage("縮小先の大きさ \(width)x\(height)") }
         if width == page.width && height == page.height { return page }

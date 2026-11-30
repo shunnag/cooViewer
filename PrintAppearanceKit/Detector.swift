@@ -84,6 +84,11 @@ func makeScan(_ p: Params) -> [ScanEntry] {
 
 /// 網点ピークの検出器(エイリアスの付け替えは無し)。
 final class DetectorA: TileDetector {
+    /// 1 タイルあたりのピーク数の安全上限(cooViewer-nvib.6)。
+    /// 実在の漫画の網点タイル(二重網点と倍音を含めても通常 10〜30 個)に対して十分な余裕を持ち、
+    /// 細工した周期画像による PeakTable・A2・ノッチ表のメモリと時間の肥大を防ぐ。
+    static let maxPeaksPerTile = 128
+
     let p: Params
     let geo: Geometry
     let scan: [ScanEntry]
@@ -97,7 +102,7 @@ final class DetectorA: TileDetector {
         self.init(params: params, geometry: geometry, scan: makeScan(params))
     }
 
-    /// scan は makeScan(params) の結果(エンジンが作ったものを使い回し、ページごとに作らない。設計書 §2.3)
+    /// scan は makeScan(params) の結果(エンジンが作ったものを使い回し、ページごとに作らない。設計書 §5)
     init(params: Params, geometry: Geometry, scan: [ScanEntry]) {
         p = params
         geo = geometry
@@ -113,10 +118,12 @@ final class DetectorA: TileDetector {
     }
 
     /// detect と同じ検出を、呼び出し側が使い回す配列 peaks へ書く(中身を捨てて容量は残す。
-    /// タイルごとに配列を確保しないため。設計書 §2.3)。断ったときは偽を返す(peaks の中身は使わない)
+    /// タイルごとに配列を確保しないため。設計書 §5)。断ったときは偽を返す(peaks の中身は使わない)
     func detect(power: UnsafePointer<Float>, candidates: UnsafePointer<UInt32>?, into peaks: inout [Peak]) -> Bool {
         peaks.removeAll(keepingCapacity: true)
         var refused = false
+        var exceededPeakCap = false
+        let cap = Self.maxPeaksPerTile
         withUnsafeTemporaryAllocation(of: Float.self, capacity: 64) { sb in
             let scratch = sb.baseAddress!
             if let cand = candidates {
@@ -135,7 +142,13 @@ final class DetectorA: TileDetector {
                         let prominence = Double(pk) / background
                         // 絞り込みは CPU の判定と厳密に一致するはずなので、通らないビンは GPU の結果の食い違い
                         guard prominence >= p.kBackground else { refused = true; break candidateWords }
-                        finish(power, u, v, prominence, &peaks)
+                        if !exceededPeakCap {
+                            finish(power, u, v, prominence, &peaks)
+                            if peaks.count > cap {
+                                exceededPeakCap = true
+                                peaks.removeAll(keepingCapacity: true)
+                            }
+                        }
                     }
                 }
             } else {
@@ -161,9 +174,14 @@ final class DetectorA: TileDetector {
                     let prominence = Double(pk) / background
                     guard prominence >= p.kBackground else { continue }
                     finish(power, u, v, prominence, &peaks)
+                    if peaks.count > cap {
+                        exceededPeakCap = true
+                        peaks.removeAll(keepingCapacity: true)
+                        break
+                    }
                 }
             }
-            if refused { return }
+            if refused || exceededPeakCap { return }
             subharmonicGate(&peaks, power, scratch)
             // A2 の位相揃いは近傍の判定を通ったピークにしか使わないので A2Gate へ回すが、直交フラグは
             // 絞り込み前の列を読むため、ここで付ける
@@ -246,7 +264,7 @@ final class DetectorA: TileDetector {
 }
 
 /// 近傍の一致: 消すべきピーク(r < 1)は、周り 8 タイルのうち minNeighbours 個以上に近い重心のピークがあるときだけ残す。
-/// 残した列はパス 1 の列への印で表す(タイルごとの配列を作らない。設計書 §2.3)。印は列の全部のピークに書く
+/// 残した列はパス 1 の列への印で表す(タイルごとの配列を作らない。設計書 §5)。印は列の全部のピークに書く
 struct NeighbourGateA: TileGate {
     let p: Params
     let threads: Int

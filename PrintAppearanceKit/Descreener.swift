@@ -33,7 +33,7 @@ struct DescreenResult {
 
 /// 伸びるだけのホストまたは GPU 共有の記憶域。確保したらすぐ触れるので、初回のページフォルトは
 /// 処理本体ではなく prepare() で起きる。ホストの記憶域は仮想記憶から確保し、手放したらすぐ OS へ返す
-/// (malloc の大きな確保は手放した後もキャッシュに残るため。設計書 §2.3)
+/// (malloc の大きな確保は手放した後もキャッシュに残るため。設計書 §5)
 final class Store {
     let device: MTLDevice?
     private var mtl: MTLBuffer?
@@ -82,11 +82,19 @@ final class Descreener {
     let scanBuf: MTLBuffer?
     let srcS, linS, deltaS, exS, aS, tmpS, outS, meansS, actS, zS, psS, candS, ntS, neS, rbS, cntS: Store
     let qS: Store              // q3: 画素ごとの選んだ窓の (lo, hi)(GPU の後段のみ)、1 画素 2 バイト
-    /// パス 1 の検出の列と残したかの印、A2 の辺の列、1 ページの間だけ使う配列(EngineScratch.swift。設計書 §2.3)
+    /// パス 1 の検出の列と残したかの印、A2 の辺の列、1 ページの間だけ使う配列(EngineScratch.swift。設計書 §5)
     let peakTable = PeakTable()
     let edgeLists = FlatLists<UInt64>()
     let arena = ScratchArena()
     var q3OnGPU: Bool { opts.post == .gpu && gpu != nil }
+    /// rbS テーブルのキャッシュ鍵(同じ寸法・観察距離の連続ページでは 8,193 点の計算を省く)
+    private struct RetentionTableKey: Equatable {
+        let pageHeightPx: Int
+        let pageHeightMM: Double
+        let distanceMM: Double
+        let floorAtBinRetention: Bool
+    }
+    private var cachedRetentionKey: RetentionTableKey?
     /// 実行中のページの CPU 段の並列数
     private var threads = 1
     /// この run で積んだコマンドバッファ。run のどの出口でも drain() で完了を待つ
@@ -126,18 +134,36 @@ final class Descreener {
         (tileOrigins(W, maxExtent: max(W, H)).count, tileOrigins(H, maxExtent: max(W, H)).count)
     }
 
-    /// この大きさのページに要る記憶域を確保して触れておく(伸びるだけ)。それまでより大きいページでだけ仕事をする
+    /// この大きさのページに要る記憶域を確保して触れておく(伸びるだけ)。それまでより大きいページでだけ仕事をする。
+    /// 選択された段で使わない GPU 専用記憶域は確保しない(CPU のみの経路で ~256 MB の無駄な確保を避ける)。
     func prepare(W: Int, H: Int) throws {
         let count = W * H
         let (nx, ny) = grid(W, H)
         let T = nx * ny
         let K = min(opts.chunk, T)
-        try srcS.ensure(count); try linS.ensure(count * 4); try deltaS.ensure(count * 4); try exS.ensure(count * 4)
-        try aS.ensure(count * 4); try tmpS.ensure(count * 4); try outS.ensure(count); try meansS.ensure(T * 4)
-        try actS.ensure(T * 4); try zS.ensure(K * 8192 * 8)
-        try psS.ensure(max(2 * K * NN * 4, K * 8320 * 8)); try candS.ensure(2 * K * words * 4)
-        try ntS.ensure(T * 16); try rbS.ensure(8193 * 4); try cntS.ensure(16)
-        if q3OnGPU { try qS.ensure(count * 2) }
+        try linS.ensure(count * 4)
+        try deltaS.ensure(count * 4)
+        try outS.ensure(count)
+        if opts.prefilter {
+            try psS.ensure(max(2 * K * NN * 4, opts.pass2 == .gpu ? K * 8320 * 8 : 0))
+            try candS.ensure(2 * K * words * 4)
+        }
+        if opts.pass2 == .gpu {
+            try meansS.ensure(T * 4)
+            try actS.ensure(T * 4)
+            try zS.ensure(K * 8192 * 8)
+            try psS.ensure(max(opts.prefilter ? 2 * K * NN * 4 : 0, K * 8320 * 8))
+            try ntS.ensure(T * 16)
+            try rbS.ensure(8193 * 4)
+        }
+        if opts.post == .gpu {
+            try srcS.ensure(count)
+            try exS.ensure(count * 4)
+            try aS.ensure(count * 4)
+            try tmpS.ensure(count * 4)
+            try cntS.ensure(16)
+            if q3OnGPU { try qS.ensure(count * 2) }
+        }
     }
 
     /// 直前の run の出力(W * H バイト)。次の run まで有効
@@ -146,7 +172,7 @@ final class Descreener {
     /// 確保済みの作業域のバイト数(記憶域と作業者のタイル面。稼働状況の表示用の概算)
     var workingBytes: Int {
         let stores = [srcS, linS, deltaS, exS, aS, tmpS, outS, meansS, actS, zS, psS, candS, ntS, neS, rbS, cntS, qS]
-        return stores.reduce(0) { $0 + $1.length } + pool.workers.count * 4 * NN * 4
+        return stores.reduce(0) { $0 + $1.length } + pool.workers.count * 5 * NN * 4
             + peakTable.byteCount + edgeLists.byteCount + arena.byteCount
     }
 
@@ -184,7 +210,9 @@ final class Descreener {
         let detector = DetectorA(params: p, geometry: geo, scan: scan)
         detector.ortho = (a2.orthoRadiusTol, a2.orthoAngleTol)
         var pg = PageInfo(W: Int32(W), H: Int32(H), nx: Int32(nx), ny: Int32(ny))
-        memcpy(srcS.raw, src, count)
+        if opts.post == .gpu {
+            memcpy(srcS.raw, src, count)
+        }
         let lin = linS.f()
         // ---- 段 0: 線形化は CPU で行う(パス 1 のスペクトルと A2 の位相揃いが CPU で lin を読む。GPU と同じ表で同じ値)
         eotf.withUnsafeBufferPointer { e in
@@ -194,13 +222,22 @@ final class Descreener {
                 for x in 0..<W { o[x] = ep[Int(s[x])] }
             }
         }
-        // ---- パス 1: スペクトルと検出
+        // ---- パス 1: スペクトルと検出(GPU パス 2 用のタイル平均も同時に meansS へ記録する)
         let peaks = try pass1(detector: detector, W: W, H: H, nx: nx, T: T, K: K, stop: stop)
         try stop(.afterPass1)
-        // ---- GPU の前段(lin と src だけに依存する)。パス 1 の後に積み、近傍の一致・A2・パス 2 の準備で GPU が
-        // 空いている間に走らせる(パス 1 の前に積むと、パス 1 の最初のチャンクの絞り込みが同じキューで前段の後ろに
-        // 並んで待つ)。止める位置の後に積むので、ここで止めるときは前段の完了を待たない
-        try commitFrontWork(count: count, T: T, pg: &pg)
+        // 消すべきピーク候補(r < 1)が 1 つも無いページ(白紙・文字・線画のみ等)では GPU 前段を積まない。
+        var hasNotchCandidate = false
+        outer: for ti in 0..<T {
+            for pk in peaks.found(ti) where pk.r < 1 - 1e-6 {
+                hasNotchCandidate = true
+                break outer
+            }
+        }
+        if hasNotchCandidate {
+            // ---- GPU の前段(lin と src だけに依存する)。パス 1 の後に積み、近傍の一致・A2・パス 2 の準備で GPU が
+            // 空いている間に走らせる。止める位置の後に積むので、ここで止めるときは前段の完了を待たない
+            try commitFrontWork(count: count, pg: &pg)
+        }
         // ---- 近傍の一致(タイルをまたぐ唯一の同期点)。残したピークは peaks の印で表す
         res.dropped = NeighbourGateA(p: p, threads: threads).gate(peaks, nx: nx, ny: ny)
         try stop(.afterNeighbourGate)
@@ -224,6 +261,15 @@ final class Descreener {
         res.tilesNotched = active.count
         // 出力を作る段(最後のコマンドバッファ)に入る前の最後の停止位置
         try stop(.beforeOutput)
+        // 消すべきタイルが 0 のページは delta が全域 0 で出力が入力と厳密一致するため、パス 2 と後段を省く。
+        if active.isEmpty {
+            for cb in committed {
+                cb.waitUntilCompleted()
+                try checkStatus(cb)
+            }
+            memcpy(outS.u8(), src, count)
+            return res
+        }
         // ---- パス 2 + 後段
         let delta = deltaS.f()
         if opts.pass2 == .gpu, let g = gpu {
@@ -236,29 +282,52 @@ final class Descreener {
             } else {
                 commit(cb); cb.waitUntilCompleted()
                 try checkStatus(cb)
-                wsumPattern.withUnsafeBufferPointer { pat in
-                    for y in 0..<H { for x in 0..<W where delta[y * W + x] != 0 { delta[y * W + x] /= pat[(y & 31) * 32 + (x & 31)] } }
-                }
+                normaliseDeltaCPU(delta: delta, W: W, H: H, threads: threads)
                 let pr = try gateAndEncodeCPU(lin: lin, delta: delta, src: src, out: outS.u8(), W: W, H: H, p: p,
                                               threads: threads)
                 res.clamped = pr.clamped
                 res.q3Touched = pr.q3Touched
             }
         } else {
-            // 厳密な CPU のパス 2(解析し直し、Double のノッチ、vDSP の逆変換、タイル走査順の集約による重ね合わせ)
-            var slotOf = [Int32](repeating: -1, count: T)
-            let changes = try FloatPlane(count: max(1, active.count) * NN)
-            for (s, ti) in active.enumerated() { slotOf[ti] = Int32(s) }
-            pool.run(active.count, threads: threads) { w, s in
-                let ti = active[s]
-                w.analyse(lin, w: W, h: H, x0: -96 + 32 * (ti % nx), y0: -96 + 32 * (ti / nx))
-                // 残した列を作業者の配列へ写して渡す(タイルごとに配列を確保しない)
-                w.peakList.removeAll(keepingCapacity: true)
-                for pk in peaks.kept(ti) { w.peakList.append(pk) }
-                _ = w.notchDelta(w.peakList, p, geo)
-                memcpy(changes.ptr + s * NN, w.re, NN * 4)
+            // 厳密な CPU のパス 2(解析し直し、Double のノッチ、vDSP の逆変換、1 タイル行ずつ ty 昇順→tx 昇順に集約)。
+            // 全有効タイルを同時保持せず 1 タイル行(最大 nx タイル)だけ確保し、16 MP 時の作業域を ~1.1 GB → ~10 MB へ抑える(cooViewer-nvib.6)。
+            memset(delta, 0, count * 4)
+            var maxRowActive = 0
+            var idx = 0
+            while idx < active.count {
+                let ty = active[idx] / nx
+                var end = idx + 1
+                while end < active.count, active[end] / nx == ty { end += 1 }
+                if end - idx > maxRowActive { maxRowActive = end - idx }
+                idx = end
             }
-            overlapAddGatherCPU(delta: delta, W: W, H: H, nx: nx, slotOf: slotOf, changes: changes.ptr, threads: threads)
+            let rowChanges = try FloatPlane(count: max(1, maxRowActive) * NN)
+            let rowSlots = try arena.take(Int32.self, nx)
+            idx = 0
+            while idx < active.count {
+                let ty = active[idx] / nx
+                var end = idx + 1
+                while end < active.count, active[end] / nx == ty { end += 1 }
+                let rowCount = end - idx
+                for tx in 0..<nx { rowSlots[tx] = -1 }
+                for s in 0..<rowCount {
+                    rowSlots[active[idx + s] % nx] = Int32(s)
+                }
+                let rowBase = idx
+                pool.run(rowCount, threads: threads) { w, s in
+                    let ti = active[rowBase + s]
+                    w.analyse(lin, w: W, h: H, x0: -96 + 32 * (ti % nx), y0: -96 + 32 * ty)
+                    w.peakList.removeAll(keepingCapacity: true)
+                    for pk in peaks.kept(ti) { w.peakList.append(pk) }
+                    _ = w.notchDelta(w.peakList, p, geo)
+                    memcpy(rowChanges.ptr + s * NN, w.re, NN * 4)
+                }
+                overlapAddRowCPU(delta: delta, W: W, H: H, ty: ty,
+                                 rowSlots: UnsafeBufferPointer(rowSlots),
+                                 changes: rowChanges.ptr, threads: threads)
+                idx = end
+            }
+            normaliseDeltaCPU(delta: delta, W: W, H: H, threads: threads)
             if opts.post == .gpu, let g = gpu {
                 let cb = try g.makeCommandBuffer()
                 try encodePost(cb, g, count: count, pg: &pg, divide: false)
@@ -271,7 +340,7 @@ final class Descreener {
                 res.q3Touched = pr.q3Touched
             }
         }
-        // 前段(タイル平均・delta の 0 埋め・ゲートの高域エネルギー・q3 の窓)の結果も出力に入るので、積んだ
+        // 前段(delta の 0 埋め・ゲートの高域エネルギー・q3 の窓)の結果も出力に入るので、積んだ
         // すべてのコマンドバッファの成否を確かめる(失敗は GPU の失敗として CPU でやり直させる)。
         // 出力の段が同じキューで後に走ったので、どれももう終わっている
         for cb in committed {
@@ -296,18 +365,14 @@ final class Descreener {
         }
     }
 
-    /// GPU の前段を積む。パス 2 が GPU のとき: タイル平均(colFwd が引く)と delta の 0 埋め(colInvScatter が
-    /// 足し込む先。出力の段から外して GPU が空いている間に済ませる)。後段が GPU のとき: ゲートの高域エネルギーと、
+    /// GPU の前段を積む。パス 2 が GPU のとき: delta の 0 埋め(colInvScatter が足し込む先。タイル平均は
+    /// パス 1 で既に meansS へ記録済み)。後段が GPU のとき: ゲートの高域エネルギーと、
     /// 別のコマンドバッファで q3 の窓の選択。どれも lin と src だけに依存し、同じキューで後に積む出力の段が読む。
     /// 例外を投げうる呼び出しはエンコードの外に置く(積み終えたものは run の出口の drain() が待つ)
-    private func commitFrontWork(count: Int, T: Int, pg: inout PageInfo) throws {
+    private func commitFrontWork(count: Int, pg: inout PageInfo) throws {
         guard let g = gpu, opts.pass2 == .gpu || opts.post == .gpu else { return }
         let cb = try g.makeCommandBuffer()
         let enc = try g.makeEncoder(cb)
-        if opts.pass2 == .gpu {
-            enc.set([linS.buffer]); enc.bytes(pg, 1); enc.setBuffer(meansS.buffer, offset: 0, index: 2)
-            enc.grid1D(g.pipe(.tileMeans), T)
-        }
         if opts.post == .gpu {
             encodeBlur(enc, g, src: linS.buffer, dst: aS.buffer, sigma: p.gateHighpassSigmaPx, pg: &pg)
             enc.set([linS.buffer, aS.buffer]); enc.bytes(UInt32(count), 2)
@@ -349,6 +414,7 @@ final class Descreener {
     private func pass1(detector: DetectorA, W: Int, H: Int, nx: Int, T: Int, K: Int,
                        stop: (PrintAppearanceStopPoint) throws -> Void) throws -> PeakLists {
         let lin = linS.f()
+        let means: UnsafeMutablePointer<Float>? = opts.pass2 == .gpu ? meansS.f() : nil
         let threads = self.threads
         let table = peakTable
         try table.begin(tiles: T)
@@ -361,7 +427,8 @@ final class Descreener {
                 let first = start, n = min(K, T - start)
                 pool.run(n, threads: threads) { w, i in
                     let ti = first + i
-                    w.analyse(lin, w: W, h: H, x0: -96 + 32 * (ti % nx), y0: -96 + 32 * (ti / nx))
+                    let mean = w.analyse(lin, w: W, h: H, x0: -96 + 32 * (ti % nx), y0: -96 + 32 * (ti / nx))
+                    means?[ti] = mean
                     w.powerSpectrum(into: w.power)
                     // 候補を渡さない全走査は断らない
                     if detector.detect(power: w.power, candidates: nil, into: &w.peakList) {
@@ -408,7 +475,9 @@ final class Descreener {
             let base = psS.f(parity * K * NN)
             pool.run(n, threads: threads) { w, i in
                 let ti = start + i
-                w.analyse(lin, w: W, h: H, x0: -96 + 32 * (ti % nx), y0: -96 + 32 * (ti / nx))
+                // GPU の colFwd が使うタイル平均をここで記録し、GPU 側の全画素再走査(tileMeans)を省く。
+                let mean = w.analyse(lin, w: W, h: H, x0: -96 + 32 * (ti % nx), y0: -96 + 32 * (ti / nx))
+                means?[ti] = mean
                 w.powerSpectrum(into: base + i * NN)
             }
             let cb = try g.makeCommandBuffer()
@@ -454,7 +523,7 @@ final class Descreener {
             return (flat, sigma, max(p.notchExtentBins, flat + 3 * sigma))
         }
         // ノッチの項目は neS へ直接書く(配列を append で伸ばすと 11 MP のページで 32 MB とその倍々の列を
-        // malloc に残すため。設計書 §2.3)。先に数を数え、ノッチの範囲が GPU の集約に収まるかもここで確かめる
+        // malloc に残すため。設計書 §5)。先に数を数え、ノッチの範囲が GPU の集約に収まるかもここで確かめる
         var entryCount = 0
         for ti in order {
             for pk in kept.kept(ti) where pk.r < 1 - 1e-6 {
@@ -494,9 +563,15 @@ final class Descreener {
                 }
             }
         }
-        let rb = rbS.f()
-        for n2 in 0...8192 {
-            rb[n2] = p.floorAtBinRetention ? Float(retention(geo.cpd(Double(n2).squareRoot() / Double(N)))) : 0
+        let retentionKey = RetentionTableKey(
+            pageHeightPx: geo.pageHeightPx, pageHeightMM: geo.pageHeightMM,
+            distanceMM: geo.distanceMM, floorAtBinRetention: p.floorAtBinRetention)
+        if cachedRetentionKey != retentionKey {
+            let rb = rbS.f()
+            for n2 in 0...8192 {
+                rb[n2] = p.floorAtBinRetention ? Float(retention(geo.cpd(Double(n2).squareRoot() / Double(N)))) : 0
+            }
+            cachedRetentionKey = retentionKey
         }
         // delta の 0 埋めは前段で済ませてある(commitFrontWork。同じキューで先に走る)
         let enc = try g.makeEncoder(cb)
