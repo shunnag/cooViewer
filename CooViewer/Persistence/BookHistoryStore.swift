@@ -83,8 +83,15 @@ final class BookHistoryStore {
 
     private func stateURL(forNormalizedPath path: String) -> URL {
         let digest = SHA256.hash(data: Data(path.utf8))
-        let name = digest.map { String(format: "%02x", $0) }.joined()
-        return directory.appendingPathComponent("\(name).json")
+        let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
+        var bytes = [UInt8](repeating: 0, count: 64)
+        var index = 0
+        for byte in digest {
+            bytes[index] = hexDigits[Int(byte >> 4)]
+            bytes[index + 1] = hexDigits[Int(byte & 0x0F)]
+            index += 2
+        }
+        return directory.appendingPathComponent("\(String(decoding: bytes, as: UTF8.self)).json")
     }
 
     private var recentsURL: URL { directory.appendingPathComponent("recents.json") }
@@ -173,9 +180,12 @@ final class BookHistoryStore {
     @discardableResult
     private func writeState(_ state: BookStateRecord, forNormalizedPath path: String) -> Bool {
         if state.isEmpty {
-            // 実内容が何もなければファイルごと消す(旧 §7.1 のエントリ削除相当)
+            // 実内容が何もなければファイルごと消す(旧 §7.1 のエントリ削除相当)。
+            // ディスクに未作成と判明済みの新規本では不要な removeItem(ENOENT) を省く
+            let wasKnownAbsent = stateCache[path] == nil && missCache.contains(path)
             stateCache[path] = nil
             missCache.insert(path)
+            if wasKnownAbsent { return true }
             do {
                 try FileManager.default.removeItem(at: stateURL(forNormalizedPath: path))
                 return true
@@ -236,6 +246,9 @@ final class BookHistoryStore {
                 normalize(resolved.path) == path else { continue }
             let oldPath = state.path
             state.path = path
+            if stale, let refreshed = try? URL(fileURLWithPath: path).bookmarkData() {
+                state.urlBookmark = refreshed
+            }
             // 新しい状態を永続化できてから旧ファイルを外す。先に削除すると、
             // 書込不能・容量不足等で唯一のしおり/最終ページを失ってしまう。
             if writeState(state, forNormalizedPath: path) {
@@ -684,7 +697,10 @@ final class BookHistoryStore {
     }
 
     /// 位置・しおり・設定のどの経路で作った状態でも、移動した本を再配置できるようにする。
+    /// 同一パスのブックマークを既に持つ場合は、2 秒ごとのデバウンス保存で
+    /// URL.bookmarkData() の同期 I/O をメインアクターで繰り返さない。
     private func updateURLBookmark(_ state: inout BookStateRecord, path: String) {
+        guard state.urlBookmark == nil || state.path != path else { return }
         if let data = try? URL(fileURLWithPath: path).bookmarkData() {
             state.urlBookmark = data
         }

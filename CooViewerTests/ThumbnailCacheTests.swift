@@ -606,6 +606,43 @@ final class ThumbnailCacheTests: XCTestCase {
         await cache.trimDiskCache(olderThanDays: 30)
         XCTAssertFalse(FileManager.default.fileExists(atPath: bookDir.path))
     }
+
+    /// '/' を含む EPUB/合本キーや 200 バイト超の長いキーも diskRoot 直下の
+    /// 平坦なハッシュディレクトリへ写像され、freshen と trimDiskCache が機能する。
+    func testSlashAndLongBookKeysFlattenUnderDiskRootAndTrimCleanly() async throws {
+        let source = CountingSource()
+        let entry = try await source.entries()[0]
+        let epubKey = "epub:/Users/test/deep/dir/book.epub#12x2#1.0#1##metrics:a#theme:l#readable:1#pixels:2"
+        let longKey = "col:" + String(repeating: "segment", count: 40) + "#exp100"
+
+        let cache = ThumbnailCache(diskRoot: diskRoot, pressure: FixedMemoryPressure())
+        _ = await cache.thumbnail(for: entry, in: source, bookKey: epubKey)
+        _ = await cache.thumbnail(for: entry, in: source, bookKey: longKey)
+        await DeferredImageWriter.shared.waitForPendingWrites()
+
+        let epubDir = ThumbnailCache.diskDirectory(for: epubKey, under: diskRoot)
+        let longDir = ThumbnailCache.diskDirectory(for: longKey, under: diskRoot)
+        XCTAssertEqual(epubDir.deletingLastPathComponent().standardizedFileURL,
+                       diskRoot.standardizedFileURL)
+        XCTAssertEqual(longDir.deletingLastPathComponent().standardizedFileURL,
+                       diskRoot.standardizedFileURL)
+        XCTAssertTrue(FileManager.default.fileExists(
+            atPath: epubDir.appendingPathComponent("0@256.heic").path))
+        XCTAssertTrue(FileManager.default.fileExists(
+            atPath: longDir.appendingPathComponent("0@256.heic").path))
+
+        // 40 日前へ戻した後、epubKey は読み直しで freshen されて残り、longKey は回収される
+        let oldDate = Date(timeIntervalSinceNow: -40 * 86400)
+        try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: epubDir.path)
+        try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: longDir.path)
+
+        let fresh = ThumbnailCache(diskRoot: diskRoot, pressure: FixedMemoryPressure())
+        let reloaded = await fresh.thumbnail(for: entry, in: source, bookKey: epubKey)
+        XCTAssertNotNil(reloaded)
+        await fresh.trimDiskCache(olderThanDays: 30)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: epubDir.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: longDir.path))
+    }
 }
 
 /// 複数ページのカウント付きスタブ(先読み検証用)

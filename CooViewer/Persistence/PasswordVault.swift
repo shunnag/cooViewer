@@ -116,7 +116,8 @@ actor PasswordVault {
     /// にまとめる — 照会のたびにディスクへ書かない)
     func password(for key: Key) -> String? {
         guard isEnabledNow else { return nil }
-        guard case .ready(_, var entries) = loadedBacking() else { return nil }
+        guard case .ready(_, var entries) = loadedBacking(creatingKeyIfNeeded: false)
+        else { return nil }
         let storageKey = key.storageString
         guard var entry = entries[storageKey] else { return nil }
         entry.lastUsedAt = Date().timeIntervalSince1970
@@ -130,7 +131,8 @@ actor PasswordVault {
     /// 保存(同キーは上書き=パスワード変更対応)。seal できない場合は書かない
     func save(_ password: String, for key: Key) {
         guard isEnabledNow else { return }
-        guard case .ready(let cryptoKey, var entries) = loadedBacking() else { return }
+        guard case .ready(let cryptoKey, var entries) = loadedBacking(creatingKeyIfNeeded: true)
+        else { return }
         let now = Date().timeIntervalSince1970
         let storageKey = key.storageString
         let createdAt = entries[storageKey]?.createdAt ?? now
@@ -141,7 +143,7 @@ actor PasswordVault {
     }
 
     func deleteAll() {
-        if case .ready(let cryptoKey, _) = loadedBacking() {
+        if case .ready(let cryptoKey, _) = backing {
             backing = .ready(key: cryptoKey, entries: [:])
         }
         // マスターキーは残す(再保存時の Keychain プロンプト再発を防ぐ)
@@ -153,48 +155,74 @@ actor PasswordVault {
     }
 
     func count() -> Int {
-        guard case .ready(_, let entries) = loadedBacking() else { return 0 }
+        if case .uninitialized = backing, injectedKey == nil {
+            guard !Self.isKeychainDisabledForAutomation else { return 0 }
+            if case .absent = PersistedFile.readBytes(at: vaultURL) { return 0 }
+        }
+        guard case .ready(_, let entries) = loadedBacking(creatingKeyIfNeeded: false)
+        else { return 0 }
         return entries.count
     }
 
-    /// 設定 UI 用: 保管庫が使える状態か(Keychain 拒否時は false)
+    /// 設定 UI 用: 保管庫が使える状態か(Keychain 拒否・破損時は false)。
+    /// vault.enc が未作成の段階では設定を開いただけで Keychain 鍵を作らない。
     func isAvailable() -> Bool {
-        if case .ready = loadedBacking() { return true }
+        if case .uninitialized = backing, injectedKey == nil {
+            guard !Self.isKeychainDisabledForAutomation else { return false }
+            if case .absent = PersistedFile.readBytes(at: vaultURL) { return true }
+        }
+        if case .ready = loadedBacking(creatingKeyIfNeeded: false) { return true }
         return false
     }
 
     // MARK: - 読み書き
 
+    private static var isKeychainDisabledForAutomation: Bool {
+        AutomatedRun.isXCTest || AutomatedRun.isSnapshot || AutomatedRun.isArchiveAudit
+    }
+
     private var vaultURL: URL { directory.appendingPathComponent("vault.enc") }
 
-    private func loadedBacking() -> Backing {
+    private func loadedBacking(creatingKeyIfNeeded: Bool) -> Backing {
         if case .uninitialized = backing {
-            backing = loadBacking()
+            guard let loaded = loadBacking(creatingKeyIfNeeded: creatingKeyIfNeeded) else {
+                return .uninitialized
+            }
+            backing = loaded
         }
         return backing
     }
 
-    private func loadBacking() -> Backing {
-        let key: SymmetricKey
-        if let injectedKey {
-            key = injectedKey
-        } else if AutomatedRun.isXCTest || AutomatedRun.isSnapshot || AutomatedRun.isArchiveAudit {
+    private func loadBacking(creatingKeyIfNeeded: Bool) -> Backing? {
+        if injectedKey == nil, Self.isKeychainDisabledForAutomation {
             // テスト・スナップショット検証・書庫監査では Keychain に一切触れない
             // (検証は COOVIEWER_TEST_VAULT_KEY の注入鍵で行う)
             return .unavailable
-        } else if let loaded = VaultKeyStore.loadOrCreateKey() {
-            key = loaded
-        } else {
-            return .unavailable  // 拒否・失敗はセッション内で静かに無効
         }
         switch PersistedFile.readBytes(at: vaultURL) {
         case .absent:
-            // ファイル無し(または 0 バイト)= 未作成。空の保管庫で開始(保存で作る)
+            // ファイル無し(または 0 バイト)= 未作成。読み取り/設定確認だけでは
+            // Keychain に新規鍵を作らず未初期化のままにし、初回保存時に遅延作成する
+            if let injectedKey {
+                return .ready(key: injectedKey, entries: [:])
+            }
+            guard creatingKeyIfNeeded else { return nil }
+            guard let key = VaultKeyStore.loadOrCreateKey() else { return .unavailable }
             return .ready(key: key, entries: [:])
         case .unreadable:
             // 在るのに読めない(I/O エラー)= 保存を止めて潰さない(次回照会で再読)
             return .unavailable
         case .data(let combined):
+            // 既存の vault.enc があるときは既存鍵の読み取りだけを行う(鍵紛失時に
+            // 無関係な新規鍵を Keychain へ作ってしまわない)
+            let key: SymmetricKey
+            if let injectedKey {
+                key = injectedKey
+            } else if let loaded = VaultKeyStore.loadKey() {
+                key = loaded
+            } else {
+                return .unavailable
+            }
             guard let plain = SuperResCacheCrypto.open(combined, using: key),
                   let file = try? JSONDecoder().decode(VaultFile.self, from: plain),
                   file.version <= 1 else {
@@ -232,6 +260,10 @@ enum VaultKeyStore {
     private static let service = "jp.coo.cooViewer.password-vault"
     private static let account = "vaultKey"
     private static let keyByteCount = 32
+
+    nonisolated static func loadKey() -> SymmetricKey? {
+        load()
+    }
 
     nonisolated static func loadOrCreateKey() -> SymmetricKey? {
         if let existing = load() { return existing }

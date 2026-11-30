@@ -161,7 +161,7 @@ final class ActivityMonitor: ObservableObject {
 
     init(controller: ReaderWindowController?) {
         self.controller = controller
-        snapshot = .empty(ml: Self.mlSnapshot(encrypted: false))
+        snapshot = .empty(ml: Self.mlSnapshot(encrypted: false, disk: (0, 0)))
     }
 
     func start() {
@@ -183,9 +183,10 @@ final class ActivityMonitor: ObservableObject {
 
     // MARK: - スナップショット構築
 
-    private static func mlSnapshot(encrypted: Bool) -> ActivitySnapshot.ML {
-        let disk = MLSuperResolver.diskCacheStats()
-        return ActivitySnapshot.ML(
+    private static func mlSnapshot(
+        encrypted: Bool, disk: (count: Int, bytes: Int64)
+    ) -> ActivitySnapshot.ML {
+        ActivitySnapshot.ML(
             noiseState: describe(MLModelInstallStatus.noise.state),
             superResState: describe(MLModelInstallStatus.superResolution.state),
             diskCount: disk.count, diskBytes: disk.bytes, encrypted: encrypted)
@@ -202,7 +203,10 @@ final class ActivityMonitor: ObservableObject {
 
     private func makeSnapshot() async -> ActivitySnapshot {
         let encrypted = controller?.currentBookIsEncrypted ?? false
-        let ml = Self.mlSnapshot(encrypted: encrypted)
+        let disk = await Task.detached(priority: .utility) {
+            MLSuperResolver.diskCacheStats()
+        }.value
+        let ml = Self.mlSnapshot(encrypted: encrypted, disk: disk)
         let openBook = controller?.book.flatMap { $0.pageCount > 0 ? $0 : nil }
         let halftone = ActivitySnapshot.Halftone.current(book: openBook)
         let relevantHalftone = ActivitySnapshot.Halftone.isRelevant(enabled: halftone.enabled,

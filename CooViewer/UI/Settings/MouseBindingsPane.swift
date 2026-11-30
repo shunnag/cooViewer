@@ -240,32 +240,34 @@ struct MouseBindingsPane: View {
         let overrides = array(for: overrideSlot)
         if overrides.indices.contains(index) {
             let binding = overrides[index]
-            HStack(spacing: 8) {
-                Picker(ActionNames.mouseTriggerName(button: binding.button,
-                                                    modifiers: binding.modifiers),
-                       selection: actionBinding(at: index, in: overrideSlot)) {
-                    ForEach(ActionNames.allMouseActionNumbers, id: \.self) { number in
-                        Text(ActionNames.mouseActionName(number)).tag(number)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Picker(ActionNames.mouseTriggerName(button: binding.button,
+                                                        modifiers: binding.modifiers),
+                           selection: actionBinding(at: index, in: overrideSlot)) {
+                        ForEach(ActionNames.allMouseActionNumbers, id: \.self) { number in
+                            Text(ActionNames.mouseActionName(number)).tag(number)
+                        }
                     }
+                    Button {
+                        var updated = overrides
+                        updated.remove(at: index)
+                        setArray(updated, for: overrideSlot)
+                    } label: {
+                        Image(systemName: "minus.circle")
+                    }
+                    .buttonStyle(.borderless)
+                    .help(String(localized: "Remove this assignment"))
                 }
-                Button {
-                    var updated = overrides
-                    updated.remove(at: index)
-                    setArray(updated, for: overrideSlot)
-                } label: {
-                    Image(systemName: "minus.circle")
+                if ActionNames.mouseValueUnit(binding.legacyActionNumber) != nil {
+                    overrideValueRow(at: index)
                 }
-                .buttonStyle(.borderless)
-                .help(String(localized: "Remove this assignment"))
-            }
-            if ActionNames.mouseValueUnit(binding.legacyActionNumber) != nil {
-                overrideValueRow(at: index)
-            }
-            if ActionNames.mouseSwitchActionEligible.contains(binding.legacyActionNumber) {
-                Toggle(String(localized: "Swap forward/backward in left-to-right books"),
-                       isOn: switchBinding(at: index, in: overrideSlot))
-                    .font(.callout)
-                    .padding(.leading, 16)
+                if ActionNames.mouseSwitchActionEligible.contains(binding.legacyActionNumber) {
+                    Toggle(String(localized: "Swap forward/backward in left-to-right books"),
+                           isOn: switchBinding(at: index, in: overrideSlot))
+                        .font(.callout)
+                        .padding(.leading, 16)
+                }
             }
         }
     }
