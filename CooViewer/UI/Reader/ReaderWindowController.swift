@@ -1054,16 +1054,17 @@ final class ReaderWindowController: NSWindowController {
         normalProfile.conserveEnergy = false
         // 予算は本のキャッシュの実効上限(設定値に圧迫段階を適用済み。設計書 §5)
         // 網点処理の要求があるときは予算の項を使わず、ジャンプ後に処理するページ数を抑える(設計書 §5)
-        book.prefetchAhead = PreresamplePolicy.decodeAhead(
+        // 進行方向は SSD だけ予算の項を外し、逆方向は 2.0b57 の値を保つ(cooViewer-dku0、設計書 §5)
+        let depth = PreresamplePolicy.decodeDepth(
             resamplePages: resamplePages,
             decodedPageBytes: decodedBytes,
             pageCacheByteLimit: book.pageCacheStats().limit,
             mediaFloor: normalProfile.defaultPrefetchAhead,
             conserveEnergy: conserveEnergy,
             printAppearance: book.printAppearanceLevel != nil,
-            isFastLocal: book.mediaProfile.mediaClass == .fastLocal)
-        book.prefetchBehind = PreresamplePolicy.decodeBehind(
-            ahead: book.prefetchAhead)
+            mediaClass: book.mediaProfile.mediaClass)
+        book.prefetchAhead = depth.ahead
+        book.prefetchBehind = depth.behind
     }
 
     /// いまのウインドウ実寸・原寸表示設定から適切なデコード上限を求める

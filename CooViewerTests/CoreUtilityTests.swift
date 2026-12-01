@@ -583,6 +583,55 @@ final class PreresamplePolicyTests: XCTestCase {
             PreresamplePolicy.maxDecodePages)
     }
 
+    /// cooViewer-dku0 で浅くするのは SSD の進行方向だけ。逆方向は SSD でも 2.0b57 と同じ値を保ち、
+    /// 判定できなかった媒体(.unknown)は前後とも 2.0b57 のまま(設計書 §5)
+    func testDecodeDepthKeepsLegacyBehindOnFastLocal() {
+        func depth(_ mediaClass: MediaProfile.MediaClass, floor: Int = 12, conserve: Bool = false,
+                   printAppearance: Bool = false) -> (ahead: Int, behind: Int) {
+            PreresamplePolicy.decodeDepth(resamplePages: 8, decodedPageBytes: 3 << 20,
+                pageCacheByteLimit: 16 << 30, mediaFloor: floor, conserveEnergy: conserve,
+                printAppearance: printAppearance, mediaClass: mediaClass)
+        }
+        // 小さなページと大きな予算: 2.0b57 は進行方向 64・逆方向 16
+        XCTAssertEqual(depth(.fastLocal).ahead, 12)
+        XCTAssertEqual(depth(.fastLocal).behind, 16, "SSD でも後方のデコード済み保持を減らさない")
+        XCTAssertEqual(depth(.unknown).ahead, PreresamplePolicy.maxDecodePages)
+        XCTAssertEqual(depth(.unknown).behind, 16)
+        XCTAssertEqual(depth(.slowLocal, floor: 16).ahead, PreresamplePolicy.maxDecodePages)
+        XCTAssertEqual(depth(.slowLocal, floor: 16).behind, 16)
+        XCTAssertEqual(depth(.network, floor: 20).ahead, PreresamplePolicy.maxDecodePages)
+        XCTAssertEqual(depth(.network, floor: 20).behind, 16)
+        // 省エネ: 2.0b57 は 32・8
+        XCTAssertEqual(depth(.fastLocal, conserve: true).ahead, 6)
+        XCTAssertEqual(depth(.fastLocal, conserve: true).behind, 8)
+        XCTAssertEqual(depth(.unknown, conserve: true).ahead, 32)
+        XCTAssertEqual(depth(.unknown, conserve: true).behind, 8)
+        // 網点処理では 2.0b57 も予算の項を使わない
+        XCTAssertEqual(depth(.fastLocal, printAppearance: true).ahead, 12)
+        XCTAssertEqual(depth(.fastLocal, printAppearance: true).behind, 3)
+
+        // 逆方向は媒体の判定に関係なく 2.0b57 の式(予算の項込みの進行方向の 1/4)と一致する
+        for mediaClass in [MediaProfile.MediaClass.fastLocal, .slowLocal, .network, .unknown] {
+            for bytes in [0, 1 << 20, 24 << 20, 200 << 20] {
+                for conserve in [false, true] {
+                    for printAppearance in [false, true] {
+                        let legacyAhead = PreresamplePolicy.decodeAhead(resamplePages: 4,
+                            decodedPageBytes: bytes, pageCacheByteLimit: 4 << 30, mediaFloor: 12,
+                            conserveEnergy: conserve, printAppearance: printAppearance)
+                        let result = PreresamplePolicy.decodeDepth(resamplePages: 4,
+                            decodedPageBytes: bytes, pageCacheByteLimit: 4 << 30, mediaFloor: 12,
+                            conserveEnergy: conserve, printAppearance: printAppearance,
+                            mediaClass: mediaClass)
+                        XCTAssertEqual(result.behind, PreresamplePolicy.decodeBehind(ahead: legacyAhead))
+                        if mediaClass != .fastLocal {
+                            XCTAssertEqual(result.ahead, legacyAhead, "SSD 以外の進行方向は 2.0b57 のまま")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// 設計書 §5: 網点処理の要求があるときのデコード先読みの並列幅は 4 まで。ないときは従来どおり
     func testDecodeWidthWithPrintAppearanceIsAtMostFour() {
         XCTAssertEqual(PreresamplePolicy.decodeWidth(mediaConcurrency: 6, printAppearance: false), 6)

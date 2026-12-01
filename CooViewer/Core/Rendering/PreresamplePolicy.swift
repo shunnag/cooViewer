@@ -124,4 +124,26 @@ enum PreresamplePolicy {
     static func decodeBehind(ahead: Int) -> Int {
         min(16, max(3, ahead / 4))
     }
+
+    /// デコード先読みの前後の深さ(設計書 §5)。
+    /// 進行方向は decodeAhead で、高速ローカル(SSD)と判定した媒体だけ予算の項を使わない
+    /// (cooViewer-dku0)。逆方向は SSD でも予算の項を含めた進行方向から 1/4(3...16)を
+    /// 求める(2.0b57 と同じ値): リサイズ・ズーム・回転・ルーペ・画質変更の後に戻り読み
+    /// すると原画が要るため、SSD で後方の保持を 3 ページまで減らすと 4 ページ目以降を
+    /// 毎回デコードし直し、solid 書庫では逐次展開をやり直すことになる。
+    /// 判定できなかった媒体(.unknown。適応チューニング OFF を含む)は 2.0b57 どおり
+    /// 進行方向にも予算の項を使う
+    static func decodeDepth(resamplePages: Int, decodedPageBytes: Int,
+                            pageCacheByteLimit: Int, mediaFloor: Int,
+                            conserveEnergy: Bool, printAppearance: Bool,
+                            mediaClass: MediaProfile.MediaClass) -> (ahead: Int, behind: Int) {
+        func ahead(isFastLocal: Bool) -> Int {
+            decodeAhead(resamplePages: resamplePages, decodedPageBytes: decodedPageBytes,
+                        pageCacheByteLimit: pageCacheByteLimit, mediaFloor: mediaFloor,
+                        conserveEnergy: conserveEnergy, printAppearance: printAppearance,
+                        isFastLocal: isFastLocal)
+        }
+        return (ahead(isFastLocal: mediaClass == .fastLocal),
+                decodeBehind(ahead: ahead(isFastLocal: false)))
+    }
 }
