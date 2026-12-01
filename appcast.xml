@@ -10,6 +10,70 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
         <language>en</language>
         <!-- make-appcast.sh inserts new items below -->
         <item>
+            <title>cooViewer 2.0b58</title>
+            <pubDate>Tue, 01 Dec 2026 01:36:23 +0000</pubDate>
+            <sparkle:version>2058</sparkle:version>
+            <sparkle:shortVersionString>2.0b58</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+            <link>https://github.com/shunnag/cooViewer/releases/tag/v2.0b58</link>
+            <sparkle:fullReleaseNotesLink>https://github.com/shunnag/cooViewer/releases/tag/v2.0b58</sparkle:fullReleaseNotesLink>
+            <description><![CDATA[<style>
+:root { color-scheme: light dark; }
+body { font: 14px -apple-system, sans-serif; line-height: 1.6; color: #24292f; background: #fff; }
+a { color: #0969da; }
+table { border-collapse: collapse; margin: 1em 0; width: 100%; }
+th, td { border: 1px solid #d0d7de; padding: 6px 10px; text-align: left; }
+th { background: #f6f8fa; }
+code, pre { font-family: ui-monospace, monospace; font-size: 0.9em; background: #f6f8fa; }
+code { padding: 0.15em 0.3em; border-radius: 3px; overflow-wrap: anywhere; }
+pre { padding: 12px; border-radius: 6px; overflow-x: auto; }
+pre code { padding: 0; overflow-wrap: normal; }
+@media (prefers-color-scheme: dark) {
+  body { color: #e6edf3; background: #0d1117; }
+  a { color: #79c0ff; }
+  th, td { border-color: #484f58; }
+  th, code, pre { background: #161b22; }
+}
+</style>
+<p dir="auto">同梱の書庫エンジン KaitoKit を 0.23.0、EPUB ツールキット Washi を 1.28.0 に上げ、描画・書庫・PDF・サムネイルなどの内部処理を見直しました。あわせて、ファイル名の一覧まで暗号化した書庫が開けなかった問題などを直しました。</p>
+<h2 dir="auto">修正</h2>
+<ul dir="auto">
+<li>ファイル名の一覧まで暗号化した書庫(RAR5 の <code class="notranslate">-hp</code>、7z の <code class="notranslate">-mhe</code>、StuffIt X の暗号化カタログ)を開くと、パスワードを聞かずに黒い画面のままになっていた問題を直しました。パスワードを入力するか、保存済みのパスワードで開けます。</li>
+<li>読書中に開いた本が見つからなかったときの画面から、「次の本」「前の本」やページ送りで抜けられないことがあった問題を直しました。</li>
+<li>フォルダ内の書庫をまとめて読むとき、名前や日付で並べ替えた読む順ではなく、フォルダ内の並びで次の巻を先に展開することがあった問題を直しました。</li>
+<li>書庫の一時展開(スプール)の容量の上限を、本を開いている途中に変えても、その本に反映されるようにしました。</li>
+<li>網かけの表示で、細工した画像によって処理のメモリや時間が大きく膨らまないよう上限を設けました。通常のページの見え方は変わりません。</li>
+</ul>
+<h2 dir="auto">内部処理の見直し</h2>
+<ul dir="auto">
+<li>画像の縮小・拡大、PDF の描画、サムネイル、書庫の一時展開、設定画面の内部処理を見直し、不要な処理やメモリの確保を減らしました。表示される画像は 2.0b57 と同じです。</li>
+<li>パスワードの保管庫の鍵は、初めてパスワードを保存するときに作るようにしました。設定画面を開いただけではキーチェーンに鍵を作りません。</li>
+</ul>
+<h2 dir="auto">EPUB(Washi 1.28.0)</h2>
+<ul dir="auto">
+<li>読み込み・解析・検索・表示の内部処理を速くし、メモリの確保を減らしました。</li>
+<li>本文検索で、ゼロ幅スペース(U+200B)を空白として扱わなくなりました。検索結果の位置が、表示中の本文の文字の位置と一致します。</li>
+<li>細工された EPUB への守りを強めました(中のファイル名の判定と、XML の宣言の検査)。</li>
+</ul>
+<h2 dir="auto">前回までの主な変更</h2>
+<ul dir="auto">
+<li><a href="https://github.com/shunnag/cooViewer/releases/tag/v2.0b57">2.0b57</a>: 網かけの表示(スキャンした漫画の細かい網点を、紙の本で見たときに近いなめらかな階調で表示)を加えました。</li>
+<li><a href="https://github.com/shunnag/cooViewer/releases/tag/v2.0b56">2.0b56</a>: 同梱の EPUB ツールキット Washi を 1.27.2 に上げ、壊れた EPUB や細工された EPUB への守りを固めました。</li>
+</ul>
+<h2 dir="auto">同梱</h2>
+<p dir="auto">KaitoKit 0.23.0 / Washi 1.28.0 / Sparkle 2.10.1</p>
+<h2 dir="auto">1.x に戻す場合 / Reverting to 1.x</h2>
+<p dir="auto">2.0 は初回起動時に 1.x の設定・履歴・しおりを取り込み、旧データはその時点の内容で残します。1.x はそのまま起動できますが、2.0 で進めた読書位置や追加したしおりは 1.x には反映されません。</p>
+<p dir="auto">データを完全に消して初期状態へ戻したい場合だけ、アプリを終了してから次を実行してください。<strong>1.x のデータも消えます。</strong></p>
+<p dir="auto">2.0 imports 1.x data once and leaves the legacy data unchanged. You can still run 1.x, but reading positions and bookmarks added in 2.0 do not carry back. Only if you want to reset everything, quit the app and run the following commands. <strong>This also erases 1.x data.</strong></p>
+<div class="highlight highlight-source-shell" dir="auto"><pre class="notranslate">defaults delete jp.coo.cooViewer
+rm -rf <span class="pl-k">~</span>/Library/Application<span class="pl-cce">\ </span>Support/jp.coo.cooViewer
+rm -rf <span class="pl-k">~</span>/Library/Caches/jp.coo.cooViewer</pre></div>
+<p><a href="https://github.com/shunnag/cooViewer/releases/tag/v2.0b58">GitHub のリリースページ</a></p>
+]]></description>
+            <enclosure url="https://github.com/shunnag/cooViewer/releases/download/v2.0b58/cooViewer-2.0b58.zip" sparkle:edSignature="99NjKDf1O6WV0Yf5Ui6nCGdmrcN97xQJ8g0YkdGNvDh2Yd//JfVvWUr5kVXnUVmf7GJK0FTgZRwoVdWKYeVnAg==" length="9820764" type="application/octet-stream"/>
+        </item>
+        <item>
             <title>cooViewer 2.0b57</title>
             <pubDate>Wed, 18 Nov 2026 05:34:42 +0000</pubDate>
             <sparkle:version>2057</sparkle:version>
@@ -825,6 +889,6 @@ rm -rf <span class="pl-k">~</span>/Library/Caches/jp.coo.cooViewer</pre></div>
         </item>
     </channel>
 </rss><!-- sparkle-signatures:
-edSignature: kUuwajpDDDpFTDlXOdAsuyLJwwgcK44iU2wgQVMhyqoCpW/lnPGGnLDIBXqurGp6rczn73418XsrFak/ooBKAQ==
-length: 67632
+edSignature: +KRkArrtHdiQKBb4YWhNiDyxerks6P+CS7dkjUzKgtvTONwfp94OigVyrxQ4nHmJFS+3lRgAp7Kr7+mZvqQoCQ==
+length: 73788
 -->
