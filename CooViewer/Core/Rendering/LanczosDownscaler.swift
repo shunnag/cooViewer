@@ -8,8 +8,7 @@ import Metal
 /// 大判ページの縮小リサンプルを速くする。Metal が使えない環境や失敗時は
 /// 呼び出し側(ImageResampler)が従来の CG 経路へフォールバックする。
 ///
-/// CIImage(cgImage:) は CG と同じ向きで取り込まれるため、MetalFXUpscaler の
-/// テクスチャ経路のような上下反転補正は不要(向きの回帰テストあり)。
+/// CIImage(cgImage:) は元の CGImage の向きを保つため、そのまま縮小する。
 final class LanczosDownscaler: @unchecked Sendable {
     private let context: CIContext
 
