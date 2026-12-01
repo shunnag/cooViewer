@@ -51,6 +51,8 @@ final class BookHistoryStore {
     private struct BookmarkedFile {
         let fileID: FileID?
         var checkedAt: TimeInterval
+        /// 前回は作れなかった(届かないファイル)。作り直しを間隔ごとに 1 回までにする
+        var creationFailed = false
     }
     private struct FileID: Equatable {
         let device: Int64
@@ -63,6 +65,8 @@ final class BookHistoryStore {
     private let now: @MainActor () -> TimeInterval
     /// 検証用: URL ブックマークを作った回数(保存のたびに作り直していないかの確認)
     private(set) var urlBookmarkCreationCount = 0
+    /// 検証用: URL ブックマークの作成を試みた回数(失敗を含む)
+    private(set) var urlBookmarkAttemptCount = 0
 
     init(defaults: UserDefaults = .standard, directory: URL? = nil,
          fileSystem: any FileSystemProbing = FileManagerProbe(),
@@ -724,23 +728,33 @@ final class BookHistoryStore {
     /// ただし 2 秒ごとのデバウンス保存で URL.bookmarkData() の同期 I/O をメインアクターで
     /// 繰り返さないよう、作り直すのはこのセッションで最初の保存と、ファイルの同一性
     /// (デバイス+inode)が作成時と変わったときだけにする。同一性の確認(stat 1 回)も
-    /// パスごとに bookmarkRecheckInterval に 1 回まで
+    /// パスごとに bookmarkRecheckInterval に 1 回まで。作れなかったとき(外れたボリューム・
+    /// 消えたファイル)も確認時刻を残し、届かないファイルへの I/O を保存ごとに繰り返さない
     private func updateURLBookmark(_ state: inout BookStateRecord, path: String) {
         let checkTime = now()
-        if state.urlBookmark != nil, state.path == path, var known = bookmarkedFiles[path] {
+        // ブックマークの無い状態(新規・空になって消えた後の作り直し)はすぐ作る。
+        // 前回作れなかったときだけ間隔を待つ
+        if state.path == path, var known = bookmarkedFiles[path],
+           state.urlBookmark != nil || known.creationFailed {
             guard checkTime - known.checkedAt >= Self.bookmarkRecheckInterval else { return }
             known.checkedAt = checkTime
             bookmarkedFiles[path] = known
-            // 消えている(nil)ときは作り直せないので今のブックマークを保つ
-            guard let current = Self.fileID(atPath: path), current != known.fileID else { return }
+            if state.urlBookmark != nil {
+                // 消えている(nil)ときは作り直せないので今のブックマークを保つ
+                guard let current = Self.fileID(atPath: path), current != known.fileID else { return }
+            }
         }
         // 同一性はブックマークより先に読む: 間で差し替わっても次の確認で食い違いとして拾える
         let fileID = Self.fileID(atPath: path)
-        if let data = try? URL(fileURLWithPath: path).bookmarkData() {
-            state.urlBookmark = data
-            urlBookmarkCreationCount += 1
-            bookmarkedFiles[path] = BookmarkedFile(fileID: fileID, checkedAt: checkTime)
+        urlBookmarkAttemptCount += 1
+        guard let data = try? URL(fileURLWithPath: path).bookmarkData() else {
+            // 同一性を記録しないので、次の確認でファイルが読めれば作り直す
+            bookmarkedFiles[path] = BookmarkedFile(fileID: nil, checkedAt: checkTime, creationFailed: true)
+            return
         }
+        state.urlBookmark = data
+        urlBookmarkCreationCount += 1
+        bookmarkedFiles[path] = BookmarkedFile(fileID: fileID, checkedAt: checkTime)
     }
 
     private static func fileID(atPath path: String) -> FileID? {
