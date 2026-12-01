@@ -137,6 +137,44 @@ final class ImageResamplerTests: XCTestCase {
         try! ImageDecoding.decode(TestFixtures.pngData(width: width, height: height))
     }
 
+    /// 設計書 §5: 先読み(.prefetch)のノイズ低減・拡大は userInitiated で走らせず utility に落とす。
+    /// 表示の要求は userInitiated のまま
+    func testPrefetchWorkRunsBelowUserInitiatedQoS() async {
+        final class QoSLog: @unchecked Sendable {
+            private let lock = NSLock()
+            private var values: [qos_class_t] = []
+            func record() { lock.withLock { values.append(qos_class_self()) } }
+            func take() -> [qos_class_t] {
+                lock.withLock {
+                    defer { values = [] }
+                    return values
+                }
+            }
+        }
+        let log = QoSLog()
+        let resampler = ImageResampler(
+            byteLimit: 64 << 20, pressure: FixedMemoryPressure(.normal), center: NotificationCenter(),
+            noiseReductionOverride: { image, _ in log.record(); return image },
+            upscaleOverride: { _, _ in log.record(); return nil })
+        let source = image(width: 20, height: 30)
+
+        _ = await resampler.resample(source, to: CGSize(width: 40, height: 60),
+            cacheKey: "qos-prefetch", upscaleWithMetalFX: true, noiseReduction: .medium,
+            priority: .prefetch)
+        let prefetch = log.take()
+        XCTAssertEqual(prefetch.count, 2, "ノイズ低減と拡大の両方が actor の外で走る")
+        XCTAssertTrue(prefetch.allSatisfy { $0 == QOS_CLASS_UTILITY },
+                      "先読みは utility: \(prefetch.map(\.rawValue))")
+
+        _ = await resampler.resample(source, to: CGSize(width: 40, height: 60),
+            cacheKey: "qos-display", upscaleWithMetalFX: true, noiseReduction: .medium,
+            priority: .display)
+        let display = log.take()
+        XCTAssertEqual(display.count, 2)
+        XCTAssertTrue(display.allSatisfy { $0 == QOS_CLASS_USER_INITIATED },
+                      "表示は userInitiated: \(display.map(\.rawValue))")
+    }
+
     func testDownscaleProducesExactTargetSize() async {
         let source = image(width: 100, height: 100)
         let result = await ImageResampler.shared.resample(
