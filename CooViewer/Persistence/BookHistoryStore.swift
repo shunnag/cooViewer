@@ -46,11 +46,30 @@ final class BookHistoryStore {
     /// 進行中の実在確認(単一飛行。メニューと起動オープンが同時に要求しても
     /// 一度しか走らせない)
     private var recentExistenceRefresh: Task<[String: Bool], Never>?
+    /// URL ブックマークを作ったファイルの同一性(デバイス+inode)と最後に確かめた時刻。
+    /// メモリ内だけに持ち、v2 の JSON には書かない(スキーマ互換)
+    private struct BookmarkedFile {
+        let fileID: FileID?
+        var checkedAt: TimeInterval
+    }
+    private struct FileID: Equatable {
+        let device: Int64
+        let inode: UInt64
+    }
+    private var bookmarkedFiles: [String: BookmarkedFile] = [:]
+    /// 同じパスの同一性の再確認は最大 5 秒に 1 回(EPUB の 2 秒デバウンス保存で stat を
+    /// 毎回重ねない。EPUBAtlasStore の差替え検査と同じ間隔。cooViewer-oxr.66)
+    static let bookmarkRecheckInterval: TimeInterval = 5
+    private let now: @MainActor () -> TimeInterval
+    /// 検証用: URL ブックマークを作った回数(保存のたびに作り直していないかの確認)
+    private(set) var urlBookmarkCreationCount = 0
 
     init(defaults: UserDefaults = .standard, directory: URL? = nil,
-         fileSystem: any FileSystemProbing = FileManagerProbe()) {
+         fileSystem: any FileSystemProbing = FileManagerProbe(),
+         now: @escaping @MainActor () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
         self.defaults = defaults
         self.fileSystem = fileSystem
+        self.now = now
         self.directory = directory ?? FileManager.default
             .userDomainDirectory(.applicationSupportDirectory)
             .appendingPathComponent("jp.coo.cooViewer/BookStates")
@@ -458,6 +477,8 @@ final class BookHistoryStore {
 
     func noteOpened(path rawPath: String) {
         let path = normalize(rawPath)
+        // 開き直した本は次の保存で必ず同一性を確かめる(閉じている間の差替えを拾う)
+        bookmarkedFiles[path]?.checkedAt = -.infinity
         updateState(forNormalizedPath: path) { state in
             state.lastOpened = Date().timeIntervalSince1970
         }
@@ -697,13 +718,35 @@ final class BookHistoryStore {
     }
 
     /// 位置・しおり・設定のどの経路で作った状態でも、移動した本を再配置できるようにする。
-    /// 同一パスのブックマークを既に持つ場合は、2 秒ごとのデバウンス保存で
-    /// URL.bookmarkData() の同期 I/O をメインアクターで繰り返さない。
+    /// ブックマークは常に「いまそのパスにあるファイル」を指さなければならない: 同じパスへ
+    /// 再ダウンロード・再圧縮・原子的保存で別ファイルが置かれた後に古いブックマークを
+    /// 保ち続けると、その本を移動したとき解決できず状態を再配置できない(仕様書 §7)。
+    /// ただし 2 秒ごとのデバウンス保存で URL.bookmarkData() の同期 I/O をメインアクターで
+    /// 繰り返さないよう、作り直すのはこのセッションで最初の保存と、ファイルの同一性
+    /// (デバイス+inode)が作成時と変わったときだけにする。同一性の確認(stat 1 回)も
+    /// パスごとに bookmarkRecheckInterval に 1 回まで
     private func updateURLBookmark(_ state: inout BookStateRecord, path: String) {
-        guard state.urlBookmark == nil || state.path != path else { return }
+        let checkTime = now()
+        if state.urlBookmark != nil, state.path == path, var known = bookmarkedFiles[path] {
+            guard checkTime - known.checkedAt >= Self.bookmarkRecheckInterval else { return }
+            known.checkedAt = checkTime
+            bookmarkedFiles[path] = known
+            // 消えている(nil)ときは作り直せないので今のブックマークを保つ
+            guard let current = Self.fileID(atPath: path), current != known.fileID else { return }
+        }
+        // 同一性はブックマークより先に読む: 間で差し替わっても次の確認で食い違いとして拾える
+        let fileID = Self.fileID(atPath: path)
         if let data = try? URL(fileURLWithPath: path).bookmarkData() {
             state.urlBookmark = data
+            urlBookmarkCreationCount += 1
+            bookmarkedFiles[path] = BookmarkedFile(fileID: fileID, checkedAt: checkTime)
         }
+    }
+
+    private static func fileID(atPath path: String) -> FileID? {
+        var info = stat()
+        guard stat(path, &info) == 0 else { return nil }
+        return FileID(device: Int64(info.st_dev), inode: UInt64(info.st_ino))
     }
 
     // MARK: - 旧形式からの一括インポート(§13.5 の移行マッピング v2)
