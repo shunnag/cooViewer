@@ -41,6 +41,8 @@ final class EPUBAtlasStore {
     private struct LoadingTask {
         let id: UUID
         let task: Task<CachedAtlas?, Never>
+        /// 生成完了を待って合流した要求の数。公開時に生成者の分と合わせて inUse へ積む
+        var joiners = 0
     }
 
     private let makeAtlas: @MainActor (EPUBPublication) -> any EPUBScreenAtlasing
@@ -133,7 +135,8 @@ final class EPUBAtlasStore {
 
     /// リフロー EPUB のアトラス(解析失敗・FXL・DRM は nil)。同じ URL の並行
     /// 要求は解析に合流する。返す各経路で inUse を +1 する(呼び出し元での増分
-    /// では atlas 取得〜使用開始の間に退避される窓が残るため、ここで増やす)。
+    /// では atlas 取得〜使用開始の間に退避される窓が残るため、ここで増やす。
+    /// 生成と合流の経路では生成タスクが公開と同時に積む)。
     /// 呼び出し元は使い終えたら必ず release(key) すること
     private func atlas(
         for url: URL, preparsed: EPUBPublication?
@@ -163,12 +166,14 @@ final class EPUBAtlasStore {
         if let running = loading[key] {
             // 生成タスク自体が MainActor で atlases[key] へ公開してから返るため、
             // 継続順による偽 nil を防ぎつつ、待機中に失効・退避された旧アトラスを
-            // 再挿入(蘇り)させない。
-            guard let loaded = await running.task.value,
-                  let current = atlases[key],
-                  current.atlas === loaded.atlas else { return nil }
+            // 再挿入(蘇り)させない。参照は公開時に生成タスクが積んだものを引き継ぐ
+            loading[key]?.joiners += 1
+            guard let loaded = await running.task.value else { return nil }
+            guard let current = atlases[key], current.atlas === loaded.atlas else {
+                release(key)
+                return nil
+            }
             touch(key)
-            inUse[key, default: 0] += 1
             evictIfNeeded()
             return (key, current.atlas)
         }
@@ -193,23 +198,29 @@ final class EPUBAtlasStore {
                 atlas: self.makeAtlas(publication),
                 fileIdentity: self.fileIdentity(for: url),
                 lastIdentityCheck: self.now())
-            guard self.loading[key]?.id == taskID else {
+            guard let pending = self.loading[key], pending.id == taskID else {
                 created.atlas.invalidate()
                 return nil
             }
+            // 公開と同時に生成者と合流者の分の参照を積む(設計書 §5)。公開から各継続の
+            // 再開までに別の要求の evictIfNeeded(critical では上限 0)が走っても、
+            // まだ受け取っていない新しいアトラスを退避して呼び出し元へ nil を返さない
             self.loading[key] = nil
             self.atlases[key] = created
+            self.inUse[key, default: 0] += 1 + pending.joiners
             self.touch(key)
             return created
         }
         loading[key] = LoadingTask(id: taskID, task: task)
         let loaded = await task.value
         if loading[key]?.id == taskID { loading[key] = nil }
-        guard let loaded, let current = atlases[key],
-              current.atlas === loaded.atlas else { return nil }
+        guard let loaded else { return nil }
+        // 公開時に積まれた参照を引き継ぐ。差替え検出で既に失効していたら返して nil
+        guard let current = atlases[key], current.atlas === loaded.atlas else {
+            release(key)
+            return nil
+        }
         touch(key)
-        // 生成直後の自分を退避しないよう、増分を evict の前に置く
-        inUse[key, default: 0] += 1
         evictIfNeeded()
         return (key, current.atlas)
     }
