@@ -258,7 +258,10 @@ final class ReaderWindowController: NSWindowController {
     /// ページバー・本文位置の全体基準化。サムネイルの寿命とは独立して構築する。
     let collectionPageMaps = CollectionPageMapState()
 
-    private var cursorHideTimer: Timer?
+    /// フルスクリーンのカーソル自動非表示(仕様書 §3.3)
+    private lazy var cursorHideTimer = AutoHideTimer(interval: 3) {
+        NSCursor.setHiddenUntilMouseMoves(true)
+    }
     /// アプリと同寿命のため解除しない(Swift 6 の nonisolated deinit 制約)
     private var settingsObserver: (any NSObjectProtocol)?
     private var spoolSettingsTask: Task<Void, Never>?
@@ -444,7 +447,11 @@ final class ReaderWindowController: NSWindowController {
     private var displayedEntryIDs: Set<Int> = []
     private var indicatorLayoutSignature = ""
     /// 自動隠し(仕様書 §3.4: マウス移動で復活+2 秒で非表示)
-    private var indicatorHideTimer: Timer?
+    private lazy var indicatorHideTimer = AutoHideTimer(interval: 2) { [weak self] in
+        guard let self else { return }
+        self.indicatorsTemporarilyVisible = false
+        self.updateIndicatorVisibility()
+    }
     private var indicatorsTemporarilyVisible = true
     /// applySettings の一括化フラグ(defaults 連続書込対策)
     private var applySettingsScheduled = false
@@ -970,21 +977,7 @@ final class ReaderWindowController: NSWindowController {
             indicatorsTemporarilyVisible = true
             updateIndicatorVisibility()
         }
-        let nextFireDate = Date(timeIntervalSinceNow: 2)
-        if let timer = indicatorHideTimer, timer.isValid {
-            timer.fireDate = nextFireDate
-        } else {
-            indicatorHideTimer = Timer.scheduledTimer(
-                withTimeInterval: 2, repeats: false
-            ) { [weak self] _ in
-                Task { @MainActor in
-                    guard let self else { return }
-                    self.indicatorHideTimer = nil
-                    self.indicatorsTemporarilyVisible = false
-                    self.updateIndicatorVisibility()
-                }
-            }
-        }
+        indicatorHideTimer.restart()
     }
 
     /// 実効メディアプロファイル: 自動調整の判定結果に、高度設定の明示値
@@ -3919,8 +3912,7 @@ final class ReaderWindowController: NSWindowController {
 
     func windowDidExitFullScreen(_ notification: Notification) {
         SettingsStore.shared.lastWindowWasFullscreen = false
-        cursorHideTimer?.invalidate()
-        cursorHideTimer = nil
+        cursorHideTimer.cancel()
     }
 
     func noteMouseMoved() {
@@ -3929,17 +3921,7 @@ final class ReaderWindowController: NSWindowController {
     }
 
     private func scheduleCursorHide() {
-        let nextFireDate = Date(timeIntervalSinceNow: 3)
-        if let timer = cursorHideTimer, timer.isValid {
-            timer.fireDate = nextFireDate
-        } else {
-            cursorHideTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: false) { [weak self] _ in
-                Task { @MainActor in
-                    self?.cursorHideTimer = nil
-                    NSCursor.setHiddenUntilMouseMoves(true)
-                }
-            }
-        }
+        cursorHideTimer.restart()
     }
 
 }
