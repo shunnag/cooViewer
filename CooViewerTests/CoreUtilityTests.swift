@@ -798,6 +798,40 @@ final class AnimatedImageTests: XCTestCase {
         XCTAssertEqual(animation.duration, 0.45, accuracy: 0.05)
     }
 
+    /// cooViewer-5yut: デコード後の合計が 192 MiB を超えても、120 フレーム・2048 px の上限内なら
+    /// 全フレームを返す(途中のフレームで打ち切って先頭へ戻るループにしない)
+    func testLoadKeepsAllFramesBeyond192MiBOfDecodedPixels() throws {
+        let side = 2048
+        let frameCount = 14
+        let data = NSMutableData()
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithData(
+            data, "com.compuserve.gif" as CFString, frameCount, nil))
+        let frameProperties = [
+            kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: 0.1]
+        ] as CFDictionary
+        let space = CGColorSpace(name: CGColorSpace.sRGB)!
+        for index in 0..<frameCount {
+            // 単色のフレームは GIF では数 KB だが、デコード後は 1 枚 16 MiB になる
+            let context = try XCTUnwrap(CGContext(
+                data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: 0,
+                space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            let shade = index.isMultiple(of: 2) ? 0.2 : 0.8
+            context.setFillColor(red: shade, green: 0.4, blue: 1 - shade, alpha: 1)
+            context.fill(CGRect(x: 0, y: 0, width: side, height: side))
+            CGImageDestinationAddImage(destination, try XCTUnwrap(context.makeImage()), frameProperties)
+        }
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+        XCTAssertLessThan(data.length, 4 << 20, "ディスク上は小さい")
+
+        let animation = try XCTUnwrap(AnimatedImage.load(from: data as Data))
+
+        let decodedBytes = animation.frames.reduce(0) { $0 + $1.bytesPerRow * $1.height }
+        XCTAssertGreaterThan(decodedBytes, 192 << 20, "検証の前提: デコード後は 192 MiB を超える")
+        XCTAssertEqual(animation.frames.count, frameCount, "全フレームを返す")
+        XCTAssertEqual(animation.delays.count, frameCount)
+        XCTAssertEqual(animation.frames.first?.width, side)
+    }
+
     func testSingleFrameReturnsNil() {
         XCTAssertNil(AnimatedImage.load(
             from: TestFixtures.pngData(width: 10, height: 10)))
