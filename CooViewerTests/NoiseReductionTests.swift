@@ -345,6 +345,17 @@ final class NoiseReductionTests: XCTestCase {
         XCTAssertEqual(store.renderQuality, .standard)
     }
 
+    /// 設計書 §2.4: ML 処理の適用範囲は ML 段階が 0 のときだけ選べなくする。2.0b16 以前の
+    /// CI 弱・中(1・2)も適用範囲がルーペ・原寸表示で効くため選べるまま(2.0b57 と同じ条件)
+    @MainActor
+    func testNoiseReductionScopePickerIsDisabledOnlyWithoutReduction() {
+        XCTAssertTrue(SettingsView.isNoiseReductionScopeDisabled(noiseReductionLevel: 0))
+        for level in 1...4 {
+            XCTAssertFalse(SettingsView.isNoiseReductionScopeDisabled(noiseReductionLevel: level),
+                           "NoiseReductionLevel \(level) では適用範囲を選べる")
+        }
+    }
+
     @MainActor
     func testToggleInterpolationNoneRestoresQuality() {
         // f キーのトグルは ML 段階も含めた品質単位で往復する
