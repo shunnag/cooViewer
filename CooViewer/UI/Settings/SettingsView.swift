@@ -663,7 +663,7 @@ struct SettingsView: View {
                     Text(String(localized: "Main view and loupe")).tag(1)
                     Text(String(localized: "Everywhere (incl. View Original)")).tag(2)
                 }
-                .disabled(renderQualityValue < RenderQuality.mlDenoise.rawValue)
+                .disabled(Self.isNoiseReductionScopeDisabled(noiseReductionLevel: noiseReductionLevel))
                 Toggle(String(localized: "Play animated images (GIF, WebP, etc.)"),
                        isOn: $playAnimatedImages)
                 ColorPicker(String(localized: "Background color:"),
@@ -1159,6 +1159,14 @@ struct SettingsView: View {
                     .frame(minWidth: 44, alignment: .trailing)
             }
         }
+    }
+
+    /// 「ML 処理の適用範囲」(NoiseReductionScope)を選べないのは ML 段階が無い(0)ときだけ。
+    /// 2.0b16 以前の CI 弱・中(1・2)は補間ピッカー上は基礎補間に見えるが、パイプラインでは
+    /// 従来どおり効き、適用範囲もルーペ・原寸表示で効くため選べるままにする
+    /// (設計書 §2.4 補間=描画品質 5 段階)
+    static func isNoiseReductionScopeDisabled(noiseReductionLevel: Int) -> Bool {
+        noiseReductionLevel == 0
     }
 
     /// 現在の描画品質(2 キーの組合せから導出。SettingsStore.renderQuality と同じ規則)

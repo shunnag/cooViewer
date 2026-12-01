@@ -18,11 +18,12 @@ struct AnimatedImage {
         return CGImageSourceGetCount(source) > 1
     }
 
-    /// 複数フレームを持つ場合のみ返す。メモリ保護のためフレーム数・解像度・
-    /// 合計デコードバイト数(既定 192 MiB)に上限を設ける。
+    /// 複数フレームを持つ場合のみ返す。メモリ保護のためフレーム数と
+    /// 解像度(既定 2048px)に上限を設ける。合計デコードバイト数では打ち切らない:
+    /// 途中までのフレームで黙ってループすると、アニメーションが途中で先頭へ戻って見えるため
+    /// (cooViewer-5yut。2.0b57 の上限へ戻した)
     static func load(from data: Data, maxPixelSize: Int? = nil,
-                     maxFrames: Int = 120,
-                     maxTotalBytes: Int = 192 << 20) -> AnimatedImage? {
+                     maxFrames: Int = 120) -> AnimatedImage? {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
             return nil
         }
@@ -38,13 +39,9 @@ struct AnimatedImage {
         ]
         var frames: [CGImage] = []
         var delays: [Double] = []
-        var totalBytes = 0
         for index in 0..<min(count, maxFrames) {
             guard let frame = CGImageSourceCreateThumbnailAtIndex(
                 source, index, options as CFDictionary) else { continue }
-            let frameBytes = frame.bytesPerRow * frame.height
-            if !frames.isEmpty, totalBytes + frameBytes > maxTotalBytes { break }
-            totalBytes += frameBytes
             frames.append(frame)
             delays.append(delay(source: source, index: index))
         }

@@ -193,12 +193,13 @@ jobs:
             github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository &&
             '["xcode-27"]' || '["self-hosted", "shunnag-arm64"]'
           ) || matrix.os }}
-    # macos-26 の通常約 10 分に対し、hang は約 2 倍で打ち切る。
-    timeout-minutes: 20
+    # macos-26 は PR #87 の時点で約 17 分かかる(2026-12-01 の実測 16 分 41 秒)。hosted runner の
+    # 遅い日でも誤って打ち切らず、hang だけを止める上限として 30 分にする。
+    timeout-minutes: 30
     env:
       # 通常は次に出荷する版のタグに固定する。未リリースの兄弟変更が要る PR だけ完全なコミット SHA を指定する。
       KAITOKIT_REF: v0.23.0
-      WASHI_REF: 1.27.2
+      WASHI_REF: 1.28.0
     strategy:
       fail-fast: false
       matrix:

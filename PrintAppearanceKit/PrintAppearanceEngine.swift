@@ -10,6 +10,8 @@ import Foundation
 //     生の画素を返すことはない(キャッシュのタグの下に未処理の画素が入るのを防ぐため)。
 //   GPU だけの制約で断ったページ(unsupportedPage: ノッチの範囲が GPU の集約に収まらない): CPU の経路で
 //     処理し直す。ページで決まることなので GPU の失敗には数えない。CPU の経路も断れば呼び出し側へ投げる。
+//   網点のピークが多すぎるページ(PeakBudgetExceeded。cooViewer-yu91): 検出は両方の経路で同じなので CPU で
+//     処理し直さず、GPU の失敗にも数えず(続いた数も変えない)、unsupportedPage にして呼び出し側へ投げる。
 //   GPU を用意できない(デバイスが無い・コンパイルの失敗・能力の不足): 以後 CPU だけで動く。
 
 /// エンジンが CPU だけの経路で動く理由
@@ -152,6 +154,8 @@ public final class PrintAppearanceEngine {
                 }
                 consecutiveGPUFailures = 0
                 return gray
+            } catch let decline as PeakBudgetExceeded {
+                throw decline.declined
             } catch let error as PrintAppearanceError {
                 switch error {
                 case .stopped, .invalidPage, .invalidParameters:
@@ -166,8 +170,12 @@ public final class PrintAppearanceEngine {
             }
         }
         let engine = try cpuEngine(threads: threads)
-        return try run(engine, page, geo: geo, threads: threads) { point in
-            if shouldStop(point) { throw PrintAppearanceError.stopped(point) }
+        do {
+            return try run(engine, page, geo: geo, threads: threads) { point in
+                if shouldStop(point) { throw PrintAppearanceError.stopped(point) }
+            }
+        } catch let decline as PeakBudgetExceeded {
+            throw decline.declined
         }
     }
 

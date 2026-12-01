@@ -258,7 +258,10 @@ final class ReaderWindowController: NSWindowController {
     /// ページバー・本文位置の全体基準化。サムネイルの寿命とは独立して構築する。
     let collectionPageMaps = CollectionPageMapState()
 
-    private var cursorHideTimer: Timer?
+    /// フルスクリーンのカーソル自動非表示(仕様書 §3.3)
+    private lazy var cursorHideTimer = AutoHideTimer(interval: 3) {
+        NSCursor.setHiddenUntilMouseMoves(true)
+    }
     /// アプリと同寿命のため解除しない(Swift 6 の nonisolated deinit 制約)
     private var settingsObserver: (any NSObjectProtocol)?
     private var spoolSettingsTask: Task<Void, Never>?
@@ -444,7 +447,11 @@ final class ReaderWindowController: NSWindowController {
     private var displayedEntryIDs: Set<Int> = []
     private var indicatorLayoutSignature = ""
     /// 自動隠し(仕様書 §3.4: マウス移動で復活+2 秒で非表示)
-    private var indicatorHideTimer: Timer?
+    private lazy var indicatorHideTimer = AutoHideTimer(interval: 2) { [weak self] in
+        guard let self else { return }
+        self.indicatorsTemporarilyVisible = false
+        self.updateIndicatorVisibility()
+    }
     private var indicatorsTemporarilyVisible = true
     /// applySettings の一括化フラグ(defaults 連続書込対策)
     private var applySettingsScheduled = false
@@ -970,21 +977,7 @@ final class ReaderWindowController: NSWindowController {
             indicatorsTemporarilyVisible = true
             updateIndicatorVisibility()
         }
-        let nextFireDate = Date(timeIntervalSinceNow: 2)
-        if let timer = indicatorHideTimer, timer.isValid {
-            timer.fireDate = nextFireDate
-        } else {
-            indicatorHideTimer = Timer.scheduledTimer(
-                withTimeInterval: 2, repeats: false
-            ) { [weak self] _ in
-                Task { @MainActor in
-                    guard let self else { return }
-                    self.indicatorHideTimer = nil
-                    self.indicatorsTemporarilyVisible = false
-                    self.updateIndicatorVisibility()
-                }
-            }
-        }
+        indicatorHideTimer.restart()
     }
 
     /// 実効メディアプロファイル: 自動調整の判定結果に、高度設定の明示値
@@ -1061,16 +1054,17 @@ final class ReaderWindowController: NSWindowController {
         normalProfile.conserveEnergy = false
         // 予算は本のキャッシュの実効上限(設定値に圧迫段階を適用済み。設計書 §5)
         // 網点処理の要求があるときは予算の項を使わず、ジャンプ後に処理するページ数を抑える(設計書 §5)
-        book.prefetchAhead = PreresamplePolicy.decodeAhead(
+        // 進行方向は SSD だけ予算の項を外し、逆方向は 2.0b57 の値を保つ(cooViewer-dku0、設計書 §5)
+        let depth = PreresamplePolicy.decodeDepth(
             resamplePages: resamplePages,
             decodedPageBytes: decodedBytes,
             pageCacheByteLimit: book.pageCacheStats().limit,
             mediaFloor: normalProfile.defaultPrefetchAhead,
             conserveEnergy: conserveEnergy,
             printAppearance: book.printAppearanceLevel != nil,
-            isFastLocal: book.mediaProfile.mediaClass == .fastLocal)
-        book.prefetchBehind = PreresamplePolicy.decodeBehind(
-            ahead: book.prefetchAhead)
+            mediaClass: book.mediaProfile.mediaClass)
+        book.prefetchAhead = depth.ahead
+        book.prefetchBehind = depth.behind
     }
 
     /// いまのウインドウ実寸・原寸表示設定から適切なデコード上限を求める
@@ -2306,6 +2300,16 @@ final class ReaderWindowController: NSWindowController {
         return fields.joined(separator: " ") + " "
     }
 
+    /// パスワードのモーダルを出さずキャンセル扱いにする無人実行か。ヘッダ暗号化書庫も isEncrypted に
+    /// なったため、--snapshot の検証が入力待ちで止まらないよう XCTest と同じに扱う(cooViewer-p2r1)。
+    nonisolated static func suppressesPasswordModal(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        isXCTest: Bool = AutomatedRun.isXCTest,
+        isSnapshot: Bool = AutomatedRun.isSnapshot
+    ) -> Bool {
+        environment["COOVIEWER_UI_TEST_CANCEL_PASSWORD"] != nil || isXCTest || isSnapshot
+    }
+
     private enum UnlockResult {
         case unlocked
         case cancelled
@@ -2323,11 +2327,8 @@ final class ReaderWindowController: NSWindowController {
         return { [weak self] name, attempt in
             await MainActor.run {
                 guard let self, generation == self.openGeneration else { return nil }
-                // UI 検証用の隠しフック/XCTest 実行(モーダルを出さずキャンセル扱い)
-                if ProcessInfo.processInfo.environment[
-                    "COOVIEWER_UI_TEST_CANCEL_PASSWORD"] != nil || AutomatedRun.isXCTest {
-                    return nil
-                }
+                // UI 検証用の隠しフック/XCTest/--snapshot 実行(モーダルを出さずキャンセル扱い)
+                if Self.suppressesPasswordModal() { return nil }
                 let alert = NSAlert()
                 alert.messageText = Self.nestedPasswordMessage(name: name)
                 // 2 回目以降は誤入力を伝える(外側書庫のダイアログと同じ書式)
@@ -2403,10 +2404,8 @@ final class ReaderWindowController: NSWindowController {
     /// 保存済みパスワード(PasswordVault)があれば先に無言で試し、成功なら
     /// ダイアログを出さない(自動解錠。設計書 §2.4)
     private func unlock(_ source: any BookSource, generation: Int) async -> UnlockResult {
-        // UI 検証用の隠しフック/XCTest 実行(モーダルを出さずキャンセル扱いにする)
-        if ProcessInfo.processInfo.environment["COOVIEWER_UI_TEST_CANCEL_PASSWORD"] != nil
-            || AutomatedRun.isXCTest,
-           await source.isEncrypted() {
+        // UI 検証用の隠しフック/XCTest/--snapshot 実行(モーダルを出さずキャンセル扱いにする)
+        if Self.suppressesPasswordModal(), await source.isEncrypted() {
             return .cancelled
         }
         let vaultKey = PasswordVault.Key.file(path: source.url.path)
@@ -3919,8 +3918,7 @@ final class ReaderWindowController: NSWindowController {
 
     func windowDidExitFullScreen(_ notification: Notification) {
         SettingsStore.shared.lastWindowWasFullscreen = false
-        cursorHideTimer?.invalidate()
-        cursorHideTimer = nil
+        cursorHideTimer.cancel()
     }
 
     func noteMouseMoved() {
@@ -3929,17 +3927,7 @@ final class ReaderWindowController: NSWindowController {
     }
 
     private func scheduleCursorHide() {
-        let nextFireDate = Date(timeIntervalSinceNow: 3)
-        if let timer = cursorHideTimer, timer.isValid {
-            timer.fireDate = nextFireDate
-        } else {
-            cursorHideTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: false) { [weak self] _ in
-                Task { @MainActor in
-                    self?.cursorHideTimer = nil
-                    NSCursor.setHiddenUntilMouseMoves(true)
-                }
-            }
-        }
+        cursorHideTimer.restart()
     }
 
 }

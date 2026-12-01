@@ -455,3 +455,66 @@ extension PDFSourceTests {
         XCTAssertEqual(thumbnail.width, 50)
     }
 }
+
+extension PDFSourceTests {
+    /// 表示レンダラーは書庫のアイドル冊数 LRU に参加せず、他の本の利用が続いても本の寿命まで残る
+    /// (8 GB 機の上限 1 で solid 書庫の状態と PDF の文書が追い出し合わない。2.0b57 と同じ。cooViewer-9pf4)。
+    func testDisplayRendererStaysOutOfArchiveIdleBookLimit() async throws {
+        let source = try PDFSource(url: makePDF())
+        XCTAssertFalse((source as Any) is any ArchiveDecodedStateOwner)
+        let entry = try await source.entries()[0]
+        _ = try await source.image(for: entry, maxPixelSize: nil)
+        let rendered = await source.debugRendererStatistics()
+        XCTAssertEqual(rendered.display.count, 1)
+        try await churnArchiveIdleBooks { await source.debugRendererStatistics().display.count == 1 }
+    }
+
+    /// 成長に失敗した後も作成済みのレンダラーを保ち、並列ロードの可否も変えない
+    /// (成長停止は恒久でも、既存レンダラーは本の寿命まで残す 2.0b57 の挙動。cooViewer-9pf4)。
+    func testFailedPoolGrowthKeepsExistingRendererAndParallelLoads() async throws {
+        let url = try makeImagePDF(pageCount: 6)
+        let source = try PDFSource(url: url)
+        let entries = try await source.entries()
+        _ = try await source.image(for: entries[0], maxPixelSize: nil)
+        // 以後の成長は PDFDocument(url:) が開けずに失敗し、成長を止める
+        try FileManager.default.removeItem(at: url)
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for entry in entries {
+                group.addTask { _ = try await source.image(for: entry, maxPixelSize: nil) }
+            }
+            try await group.waitForAll()
+        }
+        let grown = await source.debugRendererStatistics()
+        XCTAssertEqual(grown.display.count, 1, "開けない文書はプールへ採用しない")
+        try await churnArchiveIdleBooks {
+            let count = await source.debugRendererStatistics().display.count
+            let parallel = await source.currentlySupportsParallelPageLoads()
+            return count == 1 && parallel
+        }
+        let image = try await source.image(for: entries[1], maxPixelSize: nil)
+        XCTAssertGreaterThan(image.width, 0)
+    }
+
+    /// 他の本の利用で書庫のアイドル冊数上限を何度も超えさせ、その間ずっと条件が保たれることを確かめる。
+    /// 利用記録は非同期に届くため、一定時間繰り返してから合格とする。
+    private func churnArchiveIdleBooks(_ holds: () async -> Bool) async throws {
+        var owners: [PDFTestIdleOwner] = []
+        for _ in 0..<30 {
+            for _ in 0...ArchiveDecodedStateCache.maximumIdleBooks {
+                let owner = PDFTestIdleOwner()
+                owners.append(owner)
+                await ArchiveDecodedStateCache.shared.recordUse(owner)
+            }
+            guard await holds() else {
+                return XCTFail("書庫のアイドル冊数の追い出しで PDF のレンダラーが解放された")
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        withExtendedLifetime(owners) {}
+    }
+}
+
+/// 書庫のアイドル冊数 LRU を埋めるだけの所有者。解放要求には常に応じる。
+private actor PDFTestIdleOwner: ArchiveDecodedStateOwner {
+    func releaseIdleDecodedState() -> Bool { true }
+}

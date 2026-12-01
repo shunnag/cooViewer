@@ -253,6 +253,104 @@ final class EPUBAtlasStoreTests: XCTestCase {
         XCTAssertEqual(stubs.filter { $0.invalidateCount == 1 }.count, 6)
     }
 
+    /// 設計書 §5: critical(保持上限 0)で別の本の生成が同時に公開されても、受け取り前の
+    /// 新しいアトラスを退避して画面計画が nil にならない。使い終えた後は残さず退避する
+    func testCriticalPressureKeepsConcurrentlyPublishedAtlasesUntilCallersReceiveThem() async throws {
+        let center = NotificationCenter()
+        let pressure = MutableMemoryPressure(.critical)
+        for _ in 0..<5 {
+            var stubs: [AtlasStub] = []
+            let store = EPUBAtlasStore(
+                makeAtlas: {
+                    let stub = AtlasStub(publication: $0)
+                    stubs.append(stub)
+                    return stub
+                },
+                pressure: pressure,
+                center: center)
+            let urls = (0..<2).map { URL(fileURLWithPath: "/test/critical-\($0).epub") }
+            let publications = try urls.enumerated().map { index, url in
+                try EPUBPublication(
+                    data: Self.epubData(identifier: "critical-\(index)", body: "本文"),
+                    displayURL: url)
+            }
+            let screenMetrics = self.metrics
+            // 解析済み publication を渡して生成タスクを中断なしにし、両方の公開を
+            // 各呼び出し元の再開より先に起こす
+            let first = Task { await store.screenPlan(for: urls[0], metrics: screenMetrics,
+                                                      preparsed: publications[0]) }
+            let second = Task { await store.screenPlan(for: urls[1], metrics: screenMetrics,
+                                                       preparsed: publications[1]) }
+            let plans = await [first.value, second.value]
+
+            XCTAssertNotNil(plans[0])
+            XCTAssertNotNil(plans[1], "公開済みで受け取り前のアトラスを他の要求が退避しない")
+            XCTAssertEqual(stubs.count, 2)
+            XCTAssertEqual(stubs.map(\.invalidateCount), [1, 1],
+                           "上限 0 では使い終えたアトラスを残さない(参照の積み残しがない)")
+        }
+    }
+
+    /// 同じ本へ合流した要求も、先に終えた生成者の解放で退避されない(設計書 §5)
+    func testCriticalPressureKeepsAtlasForJoinedCaller() async throws {
+        let center = NotificationCenter()
+        let pressure = MutableMemoryPressure(.critical)
+        for _ in 0..<5 {
+            var stubs: [AtlasStub] = []
+            let store = EPUBAtlasStore(
+                makeAtlas: {
+                    let stub = AtlasStub(publication: $0)
+                    stubs.append(stub)
+                    return stub
+                },
+                pressure: pressure,
+                center: center)
+            let url = URL(fileURLWithPath: "/test/joined.epub")
+            let publication = try EPUBPublication(
+                data: Self.epubData(identifier: "joined", body: "本文"), displayURL: url)
+            let screenMetrics = self.metrics
+            let creator = Task { await store.screenPlan(for: url, metrics: screenMetrics,
+                                                        preparsed: publication) }
+            let joiner = Task { await store.screenPlan(for: url, metrics: screenMetrics,
+                                                       preparsed: publication) }
+            let plans = await [creator.value, joiner.value]
+
+            XCTAssertNotNil(plans[0])
+            XCTAssertNotNil(plans[1], "合流した要求も生成直後のアトラスを受け取る")
+            XCTAssertEqual(stubs.count, 1, "同じ本の生成は 1 回に合流する")
+            XCTAssertEqual(stubs.first?.invalidateCount, 1,
+                           "両方が使い終えたら上限 0 で退避する(参照の積み残しがない)")
+        }
+    }
+
+    /// 生成・合流で積んだ参照は使い終えると外れ、圧迫時に退避できる(設計書 §5)
+    func testLoadedAtlasesBecomeEvictableAfterUse() async throws {
+        let center = NotificationCenter()
+        let pressure = MutableMemoryPressure(.normal)
+        var stubs: [AtlasStub] = []
+        let store = EPUBAtlasStore(
+            makeAtlas: {
+                let stub = AtlasStub(publication: $0)
+                stubs.append(stub)
+                return stub
+            },
+            pressure: pressure,
+            center: center)
+        let url = URL(fileURLWithPath: "/test/evictable.epub")
+        let publication = try EPUBPublication(
+            data: Self.epubData(identifier: "evictable", body: "本文"), displayURL: url)
+        let screenMetrics = self.metrics
+        let tasks = (0..<3).map { _ in
+            Task { await store.screenPlan(for: url, metrics: screenMetrics, preparsed: publication) }
+        }
+        for task in tasks { _ = await task.value }
+        XCTAssertEqual(stubs.count, 1)
+        XCTAssertEqual(stubs.first?.invalidateCount, 0, "通常時は保持する")
+
+        store.applyMemoryPressure(.critical)
+        XCTAssertEqual(stubs.first?.invalidateCount, 1, "使用中の参照が残っていれば退避できない")
+    }
+
     /// 他の EPUB テスト(EPUBOffscreenSettingsTests)も同じ最小 EPUB を使う
     nonisolated static func epubData(
         identifier: String, body: String

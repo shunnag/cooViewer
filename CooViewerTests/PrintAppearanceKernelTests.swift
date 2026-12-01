@@ -342,19 +342,24 @@ final class PrintAppearanceKernelTests: XCTestCase {
         XCTAssertEqual(mismatched, 0)
     }
 
-    /// 1 タイルのピーク数が上限(DetectorA.maxPeaksPerTile)を超えた場合は異常スペクトルとして破棄する
+    /// 1 タイルのピーク数が上限(512 個。cooViewer-yu91)を超えたタイルは検出しない(列を空にする)。
+    /// 上限ちょうどは全部を残す。全ビンの走査と GPU の候補の両方の経路で確かめる
     func testDetectorCapsPeaksPerTile() throws {
         let p = Params.printAppearance
         let geo = Geometry(pageHeightMM: 173, distanceMM: 300, pageHeightPx: 2048)
         let detector = DetectorA(params: p, geometry: geo)
-        // 5 ビン間隔の格子点なら 3x3 近傍も [3,4] 環も半径 ±3 も互いに重ならない
+        // u は 2 ビン、v は 4 ビン間隔の格子(半平面の v = 4...60、u = -62...62 の 945 点)。3x3 の近傍に別の点は
+        // 入らず、チェビシェフ距離 3〜4 の環に入る点は 12 個(56 値の中央値は 0 のまま)。半径方向に ±3 ずらした
+        // 内外の点は各成分が 3 以下しか動かず v は 0 以上に留まるので、当たりうるのは v が同じで u が ±2 の点だけだが、
+        // それには u の移動が 2.5 以下で v の移動が 0.5 未満の必要があり、長さ 3 の移動では両立しない
         var coords: [(Int, Int)] = []
-        for v in stride(from: 5, through: 55, by: 5) {
-            for u in stride(from: -55, through: 55, by: 5) {
+        for v in stride(from: 4, through: 60, by: 4) {
+            for u in stride(from: -62, through: 62, by: 2) {
                 coords.append((u, v))
             }
         }
-        XCTAssertGreaterThan(coords.count, DetectorA.maxPeaksPerTile)
+        let cap = 512
+        XCTAssertGreaterThan(coords.count, cap)
         let scan = makeScan(p)
         let words = (scan.count + 31) / 32
 
@@ -383,14 +388,15 @@ final class PrintAppearanceKernelTests: XCTestCase {
         }
 
         // 上限ちょうどまではすべて検出される
-        let atCapFull = try runDetection(peakCount: DetectorA.maxPeaksPerTile, useCandidates: false)
-        let atCapFiltered = try runDetection(peakCount: DetectorA.maxPeaksPerTile, useCandidates: true)
-        XCTAssertEqual(atCapFull.count, DetectorA.maxPeaksPerTile)
+        let atCapFull = try runDetection(peakCount: cap, useCandidates: false)
+        let atCapFiltered = try runDetection(peakCount: cap, useCandidates: true)
+        XCTAssertEqual(atCapFull.count, cap)
+        XCTAssertEqual(atCapFiltered.count, cap)
         XCTAssertTrue(Self.samePeaks(atCapFull, atCapFiltered))
 
         // 上限を 1 つでも超えると CPU / GPU 絞り込み経路ともに破棄して空になる
-        let overCapFull = try runDetection(peakCount: DetectorA.maxPeaksPerTile + 1, useCandidates: false)
-        let overCapFiltered = try runDetection(peakCount: DetectorA.maxPeaksPerTile + 1, useCandidates: true)
+        let overCapFull = try runDetection(peakCount: cap + 1, useCandidates: false)
+        let overCapFiltered = try runDetection(peakCount: cap + 1, useCandidates: true)
         XCTAssertTrue(overCapFull.isEmpty)
         XCTAssertTrue(overCapFiltered.isEmpty)
     }

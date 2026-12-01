@@ -140,6 +140,40 @@ final class ArchiveDecodedStateCacheTests: XCTestCase {
             XCTAssertEqual(image.width, 4)
         }
     }
+
+    /// 予算停止で保持したスプール専用の復号器も、表示の有無にかかわらずアイドル冊数の上限で
+    /// 解放される(本の寿命まで二つ目の復号状態を残さない。cooViewer-puk8、設計書 §5)。
+    func testBudgetStoppedSpoolWorkerIsReleasedByIdleBookLimit() async throws {
+        let probe = SpoolEngineProbe()
+        let factory = ArchiveEngineFactory(
+            openFile: { _, _, _ in SpoolTestArchiveEngine(groups: [0, 0, 0, 0], probe: probe) },
+            openData: { _, _, _ in SpoolTestArchiveEngine(groups: [0, 0, 0, 0], probe: probe) })
+        let source = try ArchiveSource(data: Data([0]), name: "budget.7z", nestingDepth: 0,
+                                       unlocker: NestedUnlocker(), persistenceKey: .file(path: "/budget.7z"),
+                                       sensitive: false, engineFactory: factory)
+        await source.applyMediaProfile(MediaProfile(mediaClass: .network, spoolOverride: true))
+        _ = try await source.entries()
+        await source.beginSpooling(sizeLimit: Int64(probe.data.count * 2), interactive: false)
+        await source.waitForSpoolCompletion()
+        let stats = await source.spoolStats()
+        XCTAssertTrue(stats.paused)
+        XCTAssertEqual(stats.spooled, 2)
+        XCTAssertEqual(probe.state.withLock { $0.liveSpoolEngines }, 1, "予算停止では続きのために復号器を保持する")
+        // 他の本の利用で冊数上限を超えさせる。利用記録は非同期なので、解放されるまで繰り返す。
+        var others: [DecoderOwner] = []
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(5))
+        while probe.state.withLock({ $0.liveSpoolEngines }) > 0, clock.now < deadline {
+            for _ in 0...ArchiveDecodedStateCache.maximumIdleBooks {
+                let owner = DecoderOwner()
+                others.append(owner)
+                await ArchiveDecodedStateCache.shared.recordUse(owner)
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(probe.state.withLock { $0.liveSpoolEngines }, 0, "保持した復号器もアイドル冊数の上限で解放する")
+        withExtendedLifetime((source, others)) {}
+    }
 }
 
 private actor DecoderOwner: ArchiveDecodedStateOwner {

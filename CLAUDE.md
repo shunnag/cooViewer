@@ -150,7 +150,7 @@ DocC カタログ記事、README は日本語を主、英語を併記**する。
   `PowerPolicy.conserves` is the single decision point, mapped to KaitoKit's `DecodePowerPolicy`
   at reader open and to Washi's `EPUBOffscreenEnergyPolicy`; memory-pressure limits still
   apply); non-ML pre-resampling is capped at 8 pages / 4 spreads with existing byte budgets
-  and LRU limits preserved (decode-ahead keeps its media floor–64 range); strong NR intermediates
+  and LRU limits preserved; strong NR intermediates
   are retained only for the current and adjacent spreads (unknown pairs protect 2 pages), while
   decoded originals beyond decodeBehind are released when an exact current-size/color/quality
   resample is cached, protecting current/adjacent spreads, displayed pages and forward/in-flight
@@ -176,6 +176,11 @@ DocC カタログ記事、README は日本語を主、英語を併記**する。
   copies stay within min(8 GiB, 10% of the staging volume's free space measured before each
   copy); mapped copies are never evicted). Copies are deleted when their last publication goes
   away, at quit, and by the next launch's cleanup.
+  Automatic decode-ahead on SSD is max(12, effective pre-resample count + 4) without the byte-budget term,
+  while decode-behind keeps the 2.0b57 depth (設計書 §5, cooViewer-dku0). Header-encrypted archives open in a
+  locked state (`isEncrypted()` true, empty entry list); the saved or typed password reopens them through
+  `checkAndSetPassword`, and a `KaitoError.limitExceeded` during that reopen counts as unreadable, not as a wrong
+  password (設計書 §2.4, cooViewer-p2r1).
 - Washi(`../Washi`、別リポジトリ) — standalone EPUB 3 toolkit package (OCF/OPF/nav parsing, font deobfuscation,
   DRM detection, reflowable WKWebView renderer with vertical-writing pagination,
   paper-book page furniture (folio / page number in the bottom margin), light/dark theming,
@@ -208,10 +213,12 @@ DocC カタログ記事、README は日本語を主、英語を併記**する。
 - `PrintAppearanceKit/` — engine behind 網かけの表示 ("Halftone Display": as scanned / like the printed book;
   subtle / standard / strong). A **native framework target in this repo** (filesystem-synchronized group; built
   `-O` + whole-module in Debug too, because the app's Debug is `-Onone`; embedded and signed; linked by the tests).
-  No `.metal` files: the 11 kernels are a Swift string compiled at run time with `makeLibrary(source:options:)`.
+  No `.metal` files: the 10 kernels are a Swift string compiled at run time with `makeLibrary(source:options:)`.
   Engine stages: linearise → pass 1 (128 px tiles at a 32 px hop, vDSP spectra + peak detection, GPU candidate
   prefilter) → GPU front work → neighbour gate → A2 → pass 2 (notch, inverse FFT, overlap-add) → post (normalise,
-  energy gate, q3 edge clamp, re-encode). The GPU path stays within 1 level of the exact CPU path; output bytes
+  energy gate, q3 edge clamp, re-encode). Pass 1 bounds peaks at 512 per tile (an over-cap tile gets none) and a
+  page mean of 128 per tile (an over-budget page passes through as `unsupportedPage`). The GPU path stays within
+  1 level of the exact CPU path; output bytes
   depend on the OS's vDSP/libm and the GPU, so tests assert properties, never golden bytes. App side:
   `PageImageDecoding.decode` runs `PrintAppearance.prepare`, then the engine through `PrintAppearanceService`
   (one engine on one serial queue, display jobs before prefetch), then `recolour` (luminance only: gray sources

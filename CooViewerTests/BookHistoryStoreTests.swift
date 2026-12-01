@@ -306,6 +306,139 @@ final class BookHistoryStoreTests: XCTestCase {
                        "新しい状態を保存できてから旧ファイルを削除する")
     }
 
+    /// 同じパスへ別ファイルが置かれた(再ダウンロード・原子的保存)後の保存では、
+    /// ブックマークを今のファイルへ作り直す。古いままだと移動後に再配置できない(仕様書 §7)
+    func testBookmarkFollowsFileReplacedAtSamePathInLaterSession() throws {
+        let oldPath = try makeBookFile("replaced.zip")
+        store.save(displayName: "replaced.zip", path: oldPath,
+                   settings: .init(readMode: nil, sortMode: nil, marks: PageMarks(),
+                                   bookmarks: [.init(name: "keep", pageIndex: 3)]))
+        try Data("replacement".utf8).write(to: URL(fileURLWithPath: oldPath), options: .atomic)
+
+        // 次のセッションで読み続けて保存する
+        let nextSession = BookHistoryStore(defaults: defaults, directory: stateDir)
+        nextSession.noteClosed(path: oldPath, pageIndex: 4)
+        nextSession.save(displayName: "replaced.zip", path: oldPath,
+                         settings: .init(readMode: nil, sortMode: nil, marks: PageMarks(),
+                                         bookmarks: [.init(name: "keep", pageIndex: 3)]))
+
+        let newDir = tempDir.appendingPathComponent("moved-after-replace")
+        try FileManager.default.createDirectory(at: newDir, withIntermediateDirectories: true)
+        let newPath = newDir.appendingPathComponent("replaced.zip").resolvingSymlinksInPath().path
+        try FileManager.default.moveItem(atPath: oldPath, toPath: newPath)
+
+        let fresh = BookHistoryStore(defaults: defaults, directory: stateDir)
+        XCTAssertEqual(fresh.settings(displayName: "replaced.zip", path: newPath)?
+            .bookmarks.first?.name, "keep", "差替え後のファイルを指すブックマークで再配置する")
+        XCTAssertEqual(fresh.savedPage(forPath: newPath)?.page, 4)
+    }
+
+    @MainActor
+    private final class TestClock {
+        var value: TimeInterval = 100
+    }
+
+    /// 開いたまま同じパスのファイルが差し替わっても、以後の保存がブックマークを作り直す(仕様書 §7)
+    func testBookmarkFollowsFileReplacedDuringSession() throws {
+        let clock = TestClock()
+        let session = BookHistoryStore(defaults: defaults, directory: stateDir, now: { clock.value })
+        let oldPath = try makeBookFile("live.zip")
+        let settings = SavedBookSettings(readMode: nil, sortMode: nil, marks: PageMarks(),
+                                         bookmarks: [.init(name: "live", pageIndex: 2)])
+        session.save(displayName: "live.zip", path: oldPath, settings: settings)
+        XCTAssertEqual(session.urlBookmarkCreationCount, 1)
+
+        try Data("replacement".utf8).write(to: URL(fileURLWithPath: oldPath), options: .atomic)
+        clock.value += BookHistoryStore.bookmarkRecheckInterval
+        session.noteClosed(path: oldPath, pageIndex: 6)
+        session.save(displayName: "live.zip", path: oldPath, settings: settings)
+        XCTAssertEqual(session.urlBookmarkCreationCount, 2, "同一性が変わったら作り直す")
+
+        let newDir = tempDir.appendingPathComponent("moved-live")
+        try FileManager.default.createDirectory(at: newDir, withIntermediateDirectories: true)
+        let newPath = newDir.appendingPathComponent("live.zip").resolvingSymlinksInPath().path
+        try FileManager.default.moveItem(atPath: oldPath, toPath: newPath)
+
+        let fresh = BookHistoryStore(defaults: defaults, directory: stateDir)
+        XCTAssertEqual(fresh.settings(displayName: "live.zip", path: newPath)?
+            .bookmarks.first?.name, "live")
+        XCTAssertEqual(fresh.savedPage(forPath: newPath)?.page, 6)
+    }
+
+    /// 同じファイルのままなら、保存のたびに URL ブックマークを作り直さない。
+    /// 同一性の確認も間隔内は省き、開き直しでは間隔を待たずに確かめる
+    func testRepeatedSavesDoNotRecreateBookmarkForSameFile() throws {
+        let clock = TestClock()
+        let session = BookHistoryStore(defaults: defaults, directory: stateDir, now: { clock.value })
+        let path = try makeBookFile("steady.zip")
+        for page in 1...5 {
+            session.noteClosedReflow(path: path, spineIndex: 0, progression: Double(page) / 10)
+            clock.value += 2
+        }
+        XCTAssertEqual(session.urlBookmarkCreationCount, 1, "同じファイルなら最初の 1 回だけ作る")
+
+        clock.value += BookHistoryStore.bookmarkRecheckInterval
+        session.noteClosedReflow(path: path, spineIndex: 0, progression: 0.9)
+        XCTAssertEqual(session.urlBookmarkCreationCount, 1, "確認しても同じファイルなら作り直さない")
+
+        try Data("replacement".utf8).write(to: URL(fileURLWithPath: path), options: .atomic)
+        session.noteOpened(path: path)
+        session.noteClosedReflow(path: path, spineIndex: 1, progression: 0.1)
+        XCTAssertEqual(session.urlBookmarkCreationCount, 2, "開き直した本は次の保存で確かめる")
+    }
+
+    /// 届かないファイル(外れたボリューム・消えたファイル)では、ブックマークの作成も同一性の
+    /// 確認も保存のたびに繰り返さず、間隔ごとに 1 回までにする
+    func testUnreachableFileDoesNotRetryBookmarkOnEverySave() throws {
+        let path = try makeBookFile("gone.zip")
+        store.save(displayName: "gone.zip", path: path,
+                   settings: .init(readMode: nil, sortMode: nil, marks: PageMarks(),
+                                   bookmarks: [.init(name: "kept", pageIndex: 1)]))
+        try FileManager.default.removeItem(atPath: path)
+
+        let clock = TestClock()
+        let session = BookHistoryStore(defaults: defaults, directory: stateDir, now: { clock.value })
+        for page in 1...5 {
+            session.noteClosedReflow(path: path, spineIndex: 0, progression: Double(page) / 10)
+        }
+        XCTAssertEqual(session.urlBookmarkAttemptCount, 1, "作れなかった後は間隔内に試み直さない")
+
+        clock.value += BookHistoryStore.bookmarkRecheckInterval
+        session.noteClosedReflow(path: path, spineIndex: 0, progression: 0.9)
+        XCTAssertEqual(session.urlBookmarkAttemptCount, 1, "ファイルが無いうちは確認だけで作成を試みない")
+
+        try Data("back".utf8).write(to: URL(fileURLWithPath: path))
+        clock.value += BookHistoryStore.bookmarkRecheckInterval
+        session.noteClosedReflow(path: path, spineIndex: 1, progression: 0.1)
+        XCTAssertEqual(session.urlBookmarkAttemptCount, 2, "読めるようになったら作り直す")
+        XCTAssertEqual(session.urlBookmarkCreationCount, 1)
+    }
+
+    /// 空になって消えた状態を作り直すときは、間隔内でもブックマークをすぐ付ける
+    /// (付け損ねると、その後に保存が無いまま移動した本を再配置できない)
+    func testRecreatedStateGetsBookmarkImmediately() throws {
+        let clock = TestClock()
+        let session = BookHistoryStore(defaults: defaults, directory: stateDir, now: { clock.value })
+        let path = try makeBookFile("recreated.zip")
+        func save(_ bookmarks: [PageBookmark]) {
+            session.save(displayName: "recreated.zip", path: path,
+                         settings: .init(readMode: nil, sortMode: nil, marks: PageMarks(),
+                                         bookmarks: bookmarks))
+        }
+        save([.init(name: "first", pageIndex: 1)])
+        save([])  // 中身が空になり状態ファイルごと消える
+        save([.init(name: "again", pageIndex: 2)])
+        XCTAssertEqual(session.urlBookmarkCreationCount, 2)
+
+        let newDir = tempDir.appendingPathComponent("moved-recreated")
+        try FileManager.default.createDirectory(at: newDir, withIntermediateDirectories: true)
+        let newPath = newDir.appendingPathComponent("recreated.zip").resolvingSymlinksInPath().path
+        try FileManager.default.moveItem(atPath: path, toPath: newPath)
+        let fresh = BookHistoryStore(defaults: defaults, directory: stateDir)
+        XCTAssertEqual(fresh.settings(displayName: "recreated.zip", path: newPath)?
+            .bookmarks.first?.name, "again")
+    }
+
     /// 新規の本(既存状態と同名でない)の初回オープンは、再配置の高コスト全走査を
     /// 回避する(ファイル名索引で O(1) 判定。cooViewer-3ri)
     func testNewBookOpenSkipsRelocationScan() throws {

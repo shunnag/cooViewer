@@ -137,6 +137,44 @@ final class ImageResamplerTests: XCTestCase {
         try! ImageDecoding.decode(TestFixtures.pngData(width: width, height: height))
     }
 
+    /// 設計書 §5: 先読み(.prefetch)のノイズ低減・拡大は userInitiated で走らせず utility に落とす。
+    /// 表示の要求は userInitiated のまま
+    func testPrefetchWorkRunsBelowUserInitiatedQoS() async {
+        final class QoSLog: @unchecked Sendable {
+            private let lock = NSLock()
+            private var values: [qos_class_t] = []
+            func record() { lock.withLock { values.append(qos_class_self()) } }
+            func take() -> [qos_class_t] {
+                lock.withLock {
+                    defer { values = [] }
+                    return values
+                }
+            }
+        }
+        let log = QoSLog()
+        let resampler = ImageResampler(
+            byteLimit: 64 << 20, pressure: FixedMemoryPressure(.normal), center: NotificationCenter(),
+            noiseReductionOverride: { image, _ in log.record(); return image },
+            upscaleOverride: { _, _ in log.record(); return nil })
+        let source = image(width: 20, height: 30)
+
+        _ = await resampler.resample(source, to: CGSize(width: 40, height: 60),
+            cacheKey: "qos-prefetch", upscaleWithMetalFX: true, noiseReduction: .medium,
+            priority: .prefetch)
+        let prefetch = log.take()
+        XCTAssertEqual(prefetch.count, 2, "ノイズ低減と拡大の両方が actor の外で走る")
+        XCTAssertTrue(prefetch.allSatisfy { $0 == QOS_CLASS_UTILITY },
+                      "先読みは utility: \(prefetch.map(\.rawValue))")
+
+        _ = await resampler.resample(source, to: CGSize(width: 40, height: 60),
+            cacheKey: "qos-display", upscaleWithMetalFX: true, noiseReduction: .medium,
+            priority: .display)
+        let display = log.take()
+        XCTAssertEqual(display.count, 2)
+        XCTAssertTrue(display.allSatisfy { $0 == QOS_CLASS_USER_INITIATED },
+                      "表示は userInitiated: \(display.map(\.rawValue))")
+    }
+
     func testDownscaleProducesExactTargetSize() async {
         let source = image(width: 100, height: 100)
         let result = await ImageResampler.shared.resample(
@@ -583,6 +621,55 @@ final class PreresamplePolicyTests: XCTestCase {
             PreresamplePolicy.maxDecodePages)
     }
 
+    /// cooViewer-dku0 で浅くするのは SSD の進行方向だけ。逆方向は SSD でも 2.0b57 と同じ値を保ち、
+    /// 判定できなかった媒体(.unknown)は前後とも 2.0b57 のまま(設計書 §5)
+    func testDecodeDepthKeepsLegacyBehindOnFastLocal() {
+        func depth(_ mediaClass: MediaProfile.MediaClass, floor: Int = 12, conserve: Bool = false,
+                   printAppearance: Bool = false) -> (ahead: Int, behind: Int) {
+            PreresamplePolicy.decodeDepth(resamplePages: 8, decodedPageBytes: 3 << 20,
+                pageCacheByteLimit: 16 << 30, mediaFloor: floor, conserveEnergy: conserve,
+                printAppearance: printAppearance, mediaClass: mediaClass)
+        }
+        // 小さなページと大きな予算: 2.0b57 は進行方向 64・逆方向 16
+        XCTAssertEqual(depth(.fastLocal).ahead, 12)
+        XCTAssertEqual(depth(.fastLocal).behind, 16, "SSD でも後方のデコード済み保持を減らさない")
+        XCTAssertEqual(depth(.unknown).ahead, PreresamplePolicy.maxDecodePages)
+        XCTAssertEqual(depth(.unknown).behind, 16)
+        XCTAssertEqual(depth(.slowLocal, floor: 16).ahead, PreresamplePolicy.maxDecodePages)
+        XCTAssertEqual(depth(.slowLocal, floor: 16).behind, 16)
+        XCTAssertEqual(depth(.network, floor: 20).ahead, PreresamplePolicy.maxDecodePages)
+        XCTAssertEqual(depth(.network, floor: 20).behind, 16)
+        // 省エネ: 2.0b57 は 32・8
+        XCTAssertEqual(depth(.fastLocal, conserve: true).ahead, 6)
+        XCTAssertEqual(depth(.fastLocal, conserve: true).behind, 8)
+        XCTAssertEqual(depth(.unknown, conserve: true).ahead, 32)
+        XCTAssertEqual(depth(.unknown, conserve: true).behind, 8)
+        // 網点処理では 2.0b57 も予算の項を使わない
+        XCTAssertEqual(depth(.fastLocal, printAppearance: true).ahead, 12)
+        XCTAssertEqual(depth(.fastLocal, printAppearance: true).behind, 3)
+
+        // 逆方向は媒体の判定に関係なく 2.0b57 の式(予算の項込みの進行方向の 1/4)と一致する
+        for mediaClass in [MediaProfile.MediaClass.fastLocal, .slowLocal, .network, .unknown] {
+            for bytes in [0, 1 << 20, 24 << 20, 200 << 20] {
+                for conserve in [false, true] {
+                    for printAppearance in [false, true] {
+                        let legacyAhead = PreresamplePolicy.decodeAhead(resamplePages: 4,
+                            decodedPageBytes: bytes, pageCacheByteLimit: 4 << 30, mediaFloor: 12,
+                            conserveEnergy: conserve, printAppearance: printAppearance)
+                        let result = PreresamplePolicy.decodeDepth(resamplePages: 4,
+                            decodedPageBytes: bytes, pageCacheByteLimit: 4 << 30, mediaFloor: 12,
+                            conserveEnergy: conserve, printAppearance: printAppearance,
+                            mediaClass: mediaClass)
+                        XCTAssertEqual(result.behind, PreresamplePolicy.decodeBehind(ahead: legacyAhead))
+                        if mediaClass != .fastLocal {
+                            XCTAssertEqual(result.ahead, legacyAhead, "SSD 以外の進行方向は 2.0b57 のまま")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// 設計書 §5: 網点処理の要求があるときのデコード先読みの並列幅は 4 まで。ないときは従来どおり
     func testDecodeWidthWithPrintAppearanceIsAtMostFour() {
         XCTAssertEqual(PreresamplePolicy.decodeWidth(mediaConcurrency: 6, printAppearance: false), 6)
@@ -709,6 +796,40 @@ final class AnimatedImageTests: XCTestCase {
         XCTAssertEqual(animation.delays.count, 3)
         XCTAssertEqual(animation.delays[0], 0.15, accuracy: 0.02)
         XCTAssertEqual(animation.duration, 0.45, accuracy: 0.05)
+    }
+
+    /// cooViewer-5yut: デコード後の合計が 192 MiB を超えても、120 フレーム・2048 px の上限内なら
+    /// 全フレームを返す(途中のフレームで打ち切って先頭へ戻るループにしない)
+    func testLoadKeepsAllFramesBeyond192MiBOfDecodedPixels() throws {
+        let side = 2048
+        let frameCount = 14
+        let data = NSMutableData()
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithData(
+            data, "com.compuserve.gif" as CFString, frameCount, nil))
+        let frameProperties = [
+            kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: 0.1]
+        ] as CFDictionary
+        let space = CGColorSpace(name: CGColorSpace.sRGB)!
+        for index in 0..<frameCount {
+            // 単色のフレームは GIF では数 KB だが、デコード後は 1 枚 16 MiB になる
+            let context = try XCTUnwrap(CGContext(
+                data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: 0,
+                space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            let shade = index.isMultiple(of: 2) ? 0.2 : 0.8
+            context.setFillColor(red: shade, green: 0.4, blue: 1 - shade, alpha: 1)
+            context.fill(CGRect(x: 0, y: 0, width: side, height: side))
+            CGImageDestinationAddImage(destination, try XCTUnwrap(context.makeImage()), frameProperties)
+        }
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+        XCTAssertLessThan(data.length, 4 << 20, "ディスク上は小さい")
+
+        let animation = try XCTUnwrap(AnimatedImage.load(from: data as Data))
+
+        let decodedBytes = animation.frames.reduce(0) { $0 + $1.bytesPerRow * $1.height }
+        XCTAssertGreaterThan(decodedBytes, 192 << 20, "検証の前提: デコード後は 192 MiB を超える")
+        XCTAssertEqual(animation.frames.count, frameCount, "全フレームを返す")
+        XCTAssertEqual(animation.delays.count, frameCount)
+        XCTAssertEqual(animation.frames.first?.width, side)
     }
 
     func testSingleFrameReturnsNil() {

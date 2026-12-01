@@ -136,6 +136,9 @@ final class PeakTable {
 
     var byteCount: Int { lists.byteCount + flags.byteCount }
 
+    /// この回に書いたピークの数(ページ全体の予算の判定用。put の並列の呼び出しが終わってから読む)
+    var count: Int { lists.total }
+
     /// tiles 個の空の列から始める(仮想の大きさだけ取る。1 タイルあたり 48 個を見込み、足りなければ伸ばす)
     func begin(tiles: Int) throws {
         try lists.begin(slots: tiles, expected: tiles * 48)
