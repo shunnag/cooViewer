@@ -523,6 +523,97 @@ final class PrintAppearanceEngineTests: XCTestCase {
         XCTAssertEqual(engine.status.path, .gpu)
     }
 
+    // MARK: - ピークの予算(cooViewer-yu91)
+
+    /// パス 1 のピークの総数がタイル数 × 128(DetectorA.maxMeanPeaksPerTile)を超えるページは、CPU と GPU の
+    /// どちらの経路でも unsupportedPage(決定的な素通し)で断る。CPU で処理し直さず、GPU の失敗にも数えないので、
+    /// 2 ページ続けて断っても GPU の経路のまま。予算をわずかに下回るページはそのまま処理する
+    func testPageOverPeakBudgetIsDeclinedWithoutCountingAsGPUFailure() throws {
+        let W = 512, H = 512
+        let budget = Self.tileCount(width: W, height: H) * 128
+        let overLuma = PrintAppearanceTestPages.periodicPeaks(width: W, height: H, components: 140)
+        let underLuma = PrintAppearanceTestPages.periodicPeaks(width: W, height: H, components: 124)
+        // 前提: 予算をわずかに超えるページと、わずかに下回るページ(数は実際の検出で数える。測ると 1.048 倍と 0.949 倍)
+        let overPeaks = try Self.pass1PeakCounts(overLuma, width: W, height: H).reduce(0, +)
+        let underPeaks = try Self.pass1PeakCounts(underLuma, width: W, height: H).reduce(0, +)
+        XCTAssertGreaterThan(overPeaks, budget)
+        XCTAssertLessThan(overPeaks, budget * 11 / 10)
+        XCTAssertLessThanOrEqual(underPeaks, budget)
+        XCTAssertGreaterThan(underPeaks, budget * 9 / 10)
+        let over = try PrintAppearancePage(luma: overLuma, width: W, height: H)
+        let under = try PrintAppearancePage(luma: underLuma, width: W, height: H)
+        for mode in Self.modes() {
+            let engine = PrintAppearanceEngine(mode: mode)
+            for page in 1...2 {
+                var runs = 0
+                XCTAssertThrowsError(try engine.process(over, level: .standard, threads: 4) { point in
+                    if point == .beforeRun { runs += 1 }
+                    return false
+                }) { error in
+                    guard case .unsupportedPage? = error as? PrintAppearanceError else {
+                        return XCTFail("\(mode) \(page): 断りでない \(error)")
+                    }
+                }
+                XCTAssertEqual(runs, 1, "\(mode) \(page): CPU の経路で処理し直した")
+            }
+            XCTAssertEqual(engine.status.path, mode == .automatic ? .gpu : .cpuOnly(.requested), "\(mode)")
+            XCTAssertEqual(engine.status.gpuFallbackPages, 0, "\(mode)")
+            var runs = 0
+            let gray = try engine.process(under, level: .standard, threads: 4) { point in
+                if point == .beforeRun { runs += 1 }
+                return false
+            }
+            XCTAssertEqual(runs, 1, "\(mode)")
+            XCTAssertEqual(gray.width, W)
+            XCTAssertEqual(gray.height, H)
+            XCTAssertEqual(engine.status.path, mode == .automatic ? .gpu : .cpuOnly(.requested), "\(mode)")
+            XCTAssertEqual(engine.status.gpuFallbackPages, 0, "\(mode)")
+        }
+    }
+
+    /// 予算はパス 1 のチャンク(256 タイル)の検出のたびに確かめ、超えた時点で残りのタイルを解析せずに断る
+    /// (表に書くピークは予算 + 1 チャンク分まで)。8 チャンクのページで、ピークを先頭のチャンクから足した数は
+    /// j 番目のチャンクで初めて予算を超える(測ると j = 6)。CPU の経路はチャンクの間の停止位置を j - 1 度通り、
+    /// GPU の経路は次のチャンクのスペクトルを積んでから前のチャンクを検出するので j 度通る。最後にだけ確かめるなら
+    /// どちらも 7 度通るので、j が 6 以下なら両方の経路で見分けられる。periodicPeaks のページのピークは内側の
+    /// タイルで 200 個前後(端のタイルでも 250 個)までしか出ず、最初のチャンクだけで予算を超えるページ(タイル
+    /// あたり 256 個を超える)は作れないため、途中のチャンクで超えるページで確かめる
+    func testPeakBudgetIsCheckedAfterEachPass1Chunk() throws {
+        let W = 1280, H = 1280, chunk = 256
+        let tiles = Self.tileCount(width: W, height: H)
+        let chunks = (tiles + chunk - 1) / chunk
+        XCTAssertEqual(chunks, 8)
+        let budget = tiles * 128
+        let luma = PrintAppearanceTestPages.periodicPeaks(width: W, height: H, components: 180)
+        let perTile = try Self.pass1PeakCounts(luma, width: W, height: H)
+        // 前提: 先頭のチャンクから足した数が初めて予算を超えるチャンク j(1 から数える)が最後から 3 番目以前にあり、
+        // その前後で予算から 3% 以上離れている(測ると 0.937 倍と 1.128 倍)
+        var crossing = 0, before = 0, after = 0
+        for c in 0..<chunks where crossing == 0 {
+            before = after
+            after += perTile[(c * chunk)..<min((c + 1) * chunk, tiles)].reduce(0, +)
+            if after > budget { crossing = c + 1 }
+        }
+        XCTAssertGreaterThan(crossing, 0, "前提: ページ全体で予算を超える")
+        XCTAssertLessThanOrEqual(crossing, chunks - 2, "前提: 最後にだけ確かめる場合と GPU の経路でも見分けられる")
+        XCTAssertLessThan(before, budget * 97 / 100)
+        XCTAssertGreaterThan(after, budget * 103 / 100)
+        let page = try PrintAppearancePage(luma: luma, width: W, height: H)
+        for mode in Self.modes() {
+            let engine = PrintAppearanceEngine(mode: mode)
+            var between = 0
+            XCTAssertThrowsError(try engine.process(page, level: .standard, threads: 4) { point in
+                if point == .betweenPass1Chunks { between += 1 }
+                return false
+            }) { error in
+                guard case .unsupportedPage? = error as? PrintAppearanceError else {
+                    return XCTFail("\(mode): 断りでない \(error)")
+                }
+            }
+            XCTAssertEqual(between, mode == .automatic ? crossing : crossing - 1, "\(mode)")
+        }
+    }
+
     // MARK: - 準備・解放・状態
 
     func testCPUOnlyModeReportsRequestedReason() throws {
@@ -581,6 +672,33 @@ final class PrintAppearanceEngineTests: XCTestCase {
     /// CPU の経路は常に、GPU の経路は用意できるときだけ調べる
     private static func modes() -> [PrintAppearanceEngine.Mode] {
         gpuPathAvailable ? [.cpuOnly, .automatic] : [.cpuOnly]
+    }
+
+    /// width x height のページのタイル数(エンジンの格子と同じ)
+    private static func tileCount(width: Int, height: Int) -> Int {
+        tileOrigins(width, maxExtent: max(width, height)).count * tileOrigins(height, maxExtent: max(width, height)).count
+    }
+
+    /// エンジンのパス 1 と同じ解析と検出(標準の段階の幾何)で数えた、タイルごとのピークの数(1 タイルの上限で
+    /// 空にした列は 0)。GPU の候補の絞り込みは全ビンの走査と同じ列になる(PrintAppearanceKernelTests)ので、
+    /// どちらの経路の数でもある
+    private static func pass1PeakCounts(_ luma: [UInt8], width W: Int, height H: Int) throws -> [Int] {
+        let lin = luma.map { eotf[Int($0)] }
+        let detector = DetectorA(params: .printAppearance,
+                                 geometry: Geometry(pageHeightMM: PrintAppearance.pageHeightMM,
+                                                    distanceMM: PrintAppearanceLevel.standard.distanceMM,
+                                                    pageHeightPx: H))
+        let nx = tileOrigins(W, maxExtent: max(W, H)).count
+        let worker = try CPUTileWorker()
+        var counts = [Int](repeating: 0, count: tileCount(width: W, height: H))
+        lin.withUnsafeBufferPointer { lp in
+            for ti in counts.indices {
+                worker.analyse(lp.baseAddress!, w: W, h: H, x0: -96 + 32 * (ti % nx), y0: -96 + 32 * (ti / nx))
+                worker.powerSpectrum(into: worker.power)
+                counts[ti] = detector.detect(power: worker.power, candidates: nil)?.count ?? 0
+            }
+        }
+        return counts
     }
 
     /// canCreateGPU に渡す切り替え(テストの中で同じスレッドからだけ触る)

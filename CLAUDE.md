@@ -216,7 +216,9 @@ DocC カタログ記事、README は日本語を主、英語を併記**する。
   No `.metal` files: the 10 kernels are a Swift string compiled at run time with `makeLibrary(source:options:)`.
   Engine stages: linearise → pass 1 (128 px tiles at a 32 px hop, vDSP spectra + peak detection, GPU candidate
   prefilter) → GPU front work → neighbour gate → A2 → pass 2 (notch, inverse FFT, overlap-add) → post (normalise,
-  energy gate, q3 edge clamp, re-encode). The GPU path stays within 1 level of the exact CPU path; output bytes
+  energy gate, q3 edge clamp, re-encode). Pass 1 bounds peaks at 512 per tile (an over-cap tile gets none) and a
+  page mean of 128 per tile (an over-budget page passes through as `unsupportedPage`). The GPU path stays within
+  1 level of the exact CPU path; output bytes
   depend on the OS's vDSP/libm and the GPU, so tests assert properties, never golden bytes. App side:
   `PageImageDecoding.decode` runs `PrintAppearance.prepare`, then the engine through `PrintAppearanceService`
   (one engine on one serial queue, display jobs before prefetch), then `recolour` (luminance only: gray sources
