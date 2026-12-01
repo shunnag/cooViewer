@@ -17,7 +17,13 @@ final class Book {
             evictedResampleKeys.removeAll()
         }
     }
-    private(set) var entriesGeneration = 0
+    /// エントリ列の世代。CollectionPageMap・ActiveCollectionOverlay・サムネイル一覧は
+    /// (ObjectIdentifier, 世代) で O(1) に照合するが、解放済みの Book と同じアドレスに
+    /// 次の Book が載ると ObjectIdentifier が一致する。世代を Book ごとに重ならない区間
+    /// (プロセス内通し番号 << 32)から数え、別の Book の並びで作った古いマップや一覧が
+    /// 一致しないようにする(合本の開き直し直後の誤った N/M・ジャンプ先の防止。設計書 §2.4)
+    private(set) var entriesGeneration: Int
+    private static var entriesGenerationSerial = 0
     private var placeholderGeneration = -1
     private var cachedReflowPlaceholders: [(index: Int, url: URL)] = []
     private(set) var reflowPlaceholderScanCount = 0
@@ -163,6 +169,8 @@ final class Book {
          printAppearance: PrintAppearanceLevel? = nil) {
         self.source = source
         self.sortMode = sortMode
+        Self.entriesGenerationSerial += 1
+        entriesGeneration = Self.entriesGenerationSerial << 32
         self.entries = prepared.sortedEntries
         self.missingVolumeCount = prepared.sortedEntries.filter { $0.unreadableVolume != nil }.count
         self.cache = PageCache(byteLimit: cacheByteLimit)

@@ -40,6 +40,48 @@ final class EPUBCollectionTests: XCTestCase {
         }
     }
 
+    /// 設計書 §2.4: (ObjectIdentifier, 世代) の照合は、解放済みの別の Book と同じアドレスに
+    /// 載った Book を同一視しない。世代が Book ごとに重ならないので、古い Book の世代を
+    /// 持つマップ・一覧は新しい Book に一致しない
+    func testEntriesGenerationNeverRepeatsAcrossBooks() {
+        func makeBook(_ names: [String]) -> Book {
+            let entries = names.enumerated().map { index, name in
+                PageEntry(id: index, name: name, pathInBook: name, fileURL: nil,
+                          creationDate: nil, modificationDate: nil)
+            }
+            return Book(source: StubSource(sizes: Array(repeating: CGSize(width: 70, height: 100),
+                                                         count: names.count)),
+                        prepared: Book.prepare(url: URL(fileURLWithPath: "/stub/book"), entries: entries,
+                                               sortMode: .name, identity: .init()))
+        }
+        let first = makeBook(["a", "b", "c"])
+        let firstGeneration = first.entriesGeneration
+        let firstEntries = first.entries
+        let second = makeBook(["a", "b"])
+        XCTAssertNotEqual(second.entriesGeneration, firstGeneration)
+
+        // 古い Book のアドレスへ新しい Book が載った状況: ObjectIdentifier は新しい Book と
+        // 一致し、世代だけが古い Book のもの
+        let staleMap = CollectionPageMap.make(
+            folderPath: "/stub/book", metricsKey: "m", entries: firstEntries, counts: [:],
+            bookID: ObjectIdentifier(second), entriesGeneration: firstGeneration)
+        XCTAssertFalse(staleMap.matches(book: second), "別の並びで作った全体ページマップを使わない")
+        let currentMap = CollectionPageMap.make(
+            folderPath: "/stub/book", metricsKey: "m", entries: second.entries, counts: [:],
+            bookID: ObjectIdentifier(second), entriesGeneration: second.entriesGeneration)
+        XCTAssertTrue(currentMap.matches(book: second))
+
+        let plan = CollectionThumbnailPlan.make(
+            bookEntries: [], counts: [:], perBookPagesPerScreen: [:],
+            metrics: EPUBScreenMetrics(viewportSize: CGSize(width: 640, height: 900),
+                                       settings: EPUBReaderSettings()),
+            isDark: false)
+        let staleOverlay = ActiveCollectionOverlay(
+            plan: plan, baseEntries: firstEntries,
+            baseBookID: ObjectIdentifier(second), baseEntriesGeneration: firstGeneration)
+        XCTAssertFalse(staleOverlay.matches(book: second), "別の並びで作った展開一覧を使わない")
+    }
+
     func testCollectionContextCarriesPlaceholderIndices() async throws {
         let source = PlaceholderStubSource(count: 5, placeholderIndices: [1, 4])
         let book = try await Book.open(source: source)
