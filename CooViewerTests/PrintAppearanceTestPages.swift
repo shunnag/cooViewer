@@ -73,11 +73,12 @@ enum PrintAppearanceTestPages {
     /// 網点のピークを数多く持つ周期 128 px のページ(cooViewer-yu91 のピークの予算の検査用)。
     /// 5 ビン間隔の格子(半平面の v = 5...60、u = -60...60 の 300 点)から決まった順に components 個の周波数を選び、
     /// ビンの中心に乗る余弦(振幅 amplitude、位相は黄金比で散らす)を base に足す。周波数がどれも 1/128 の
-    /// 整数倍なので、ページの内側のタイルはどれも同じスペクトルで components 個のピークを持ち、ローブ(3x3)は
-    /// 隣の点の 3x3 の極大・環の中央値・半径方向の判定を崩さない。鏡像で埋める端のタイルの数は式では決まらないので、
-    /// 総数は検査の側で数える
-    static func periodicPeaks(width: Int, height: Int, components: Int, base: Double = 170,
-                              amplitude: Double = 3) -> [UInt8] {
+    /// 整数倍で、ローブ(3x3)は隣の点の 3x3 の極大・環の中央値・半径方向の判定を崩さない。既定の base 128・
+    /// 振幅 2 で components を 96〜160 個の間で 4 個おきに測ると、ページの内側のタイルはどれもちょうど components 個の
+    /// ピークを持つが、200 個では 172〜198 個とばらつく(base 170・振幅 3 では 96 個で 98〜100 個とずれた)。
+    /// 鏡像で埋める端のタイルの数は式では決まらないので、総数は検査の側で数える
+    static func periodicPeaks(width: Int, height: Int, components: Int, base: Double = 128,
+                              amplitude: Double = 2) -> [UInt8] {
         var lattice: [(u: Int, v: Int)] = []
         for v in stride(from: 5, through: 60, by: 5) {
             for u in stride(from: -60, through: 60, by: 5) { lattice.append((u, v)) }
