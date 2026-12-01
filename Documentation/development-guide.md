@@ -178,7 +178,8 @@ COOVIEWER_TEST_VAULT_KEY=$(openssl rand -hex 32) COOVIEWER_TEST_VAULT_DIR="$DIR"
 環境変数:
 
 - `COOVIEWER_UI_TEST_CANCEL_PASSWORD=1` — パスワードダイアログを出さず
-  キャンセル扱いにする(モーダルでハングさせないため)。
+  キャンセル扱いにする(モーダルでハングさせないため)。`--snapshot` と XCTest の実行は
+  この変数なしでも同じ扱いになり、暗号化書庫(ヘッダ暗号化を含む)は未解錠のまま撮る。
 - `RETRO_SAMPLE_DIR=<dir>` — レトロデコーダのゴールデン比較テストを有効化。
 
 **注意**: スナップショット実行は通常起動と同じく実ユーザーの defaults・

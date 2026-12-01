@@ -2306,6 +2306,16 @@ final class ReaderWindowController: NSWindowController {
         return fields.joined(separator: " ") + " "
     }
 
+    /// パスワードのモーダルを出さずキャンセル扱いにする無人実行か。ヘッダ暗号化書庫も isEncrypted に
+    /// なったため、--snapshot の検証が入力待ちで止まらないよう XCTest と同じに扱う(cooViewer-p2r1)。
+    nonisolated static func suppressesPasswordModal(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        isXCTest: Bool = AutomatedRun.isXCTest,
+        isSnapshot: Bool = AutomatedRun.isSnapshot
+    ) -> Bool {
+        environment["COOVIEWER_UI_TEST_CANCEL_PASSWORD"] != nil || isXCTest || isSnapshot
+    }
+
     private enum UnlockResult {
         case unlocked
         case cancelled
@@ -2323,11 +2333,8 @@ final class ReaderWindowController: NSWindowController {
         return { [weak self] name, attempt in
             await MainActor.run {
                 guard let self, generation == self.openGeneration else { return nil }
-                // UI 検証用の隠しフック/XCTest 実行(モーダルを出さずキャンセル扱い)
-                if ProcessInfo.processInfo.environment[
-                    "COOVIEWER_UI_TEST_CANCEL_PASSWORD"] != nil || AutomatedRun.isXCTest {
-                    return nil
-                }
+                // UI 検証用の隠しフック/XCTest/--snapshot 実行(モーダルを出さずキャンセル扱い)
+                if Self.suppressesPasswordModal() { return nil }
                 let alert = NSAlert()
                 alert.messageText = Self.nestedPasswordMessage(name: name)
                 // 2 回目以降は誤入力を伝える(外側書庫のダイアログと同じ書式)
@@ -2403,10 +2410,8 @@ final class ReaderWindowController: NSWindowController {
     /// 保存済みパスワード(PasswordVault)があれば先に無言で試し、成功なら
     /// ダイアログを出さない(自動解錠。設計書 §2.4)
     private func unlock(_ source: any BookSource, generation: Int) async -> UnlockResult {
-        // UI 検証用の隠しフック/XCTest 実行(モーダルを出さずキャンセル扱いにする)
-        if ProcessInfo.processInfo.environment["COOVIEWER_UI_TEST_CANCEL_PASSWORD"] != nil
-            || AutomatedRun.isXCTest,
-           await source.isEncrypted() {
+        // UI 検証用の隠しフック/XCTest/--snapshot 実行(モーダルを出さずキャンセル扱いにする)
+        if Self.suppressesPasswordModal(), await source.isEncrypted() {
             return .cancelled
         }
         let vaultKey = PasswordVault.Key.file(path: source.url.path)

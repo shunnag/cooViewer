@@ -35,3 +35,14 @@ enum PageRequestIntent {
 struct DisplayColorTarget: Sendable {
     let rgb: CGColorSpace
 }
+
+// ae840c1(PR #87)の PDFSource は書庫のアイドル冊数 LRU に登録していた。その版を
+// PDF_BASELINE_REF に指定しても比較できるよう、登録先だけを何もしない型で代用する(設計書 §7.6)。
+protocol ArchiveDecodedStateOwner: AnyObject, Sendable {
+    func releaseIdleDecodedState() async -> Bool
+}
+
+final class ArchiveDecodedStateCache: Sendable {
+    static let shared = ArchiveDecodedStateCache()
+    func scheduleRecordUse(_ owner: any ArchiveDecodedStateOwner) {}
+}

@@ -63,11 +63,6 @@ actor ArchiveSource: BookSource {
     private nonisolated let assemblyLifetime = OSAllocatedUnfairLock(initialState: AssemblyLifetime())
     private var locations: [Int: PageLocation] = [:]
     private var children: [any BookSource] = []
-    /// 書庫内書庫の子が N×上限までスプールしたり対話枠を占有し続けないよう、
-    /// 親書庫単位で稼働中の子と使用量台帳を調停する(cooViewer-9jsb)。
-    private var activeNestedSpoolChild: ArchiveSource?
-    private var spooledNestedChildren: [ObjectIdentifier: ArchiveSource] = [:]
-    private var nestedSpoolLRU: [ObjectIdentifier] = []
     private var excludedCount = 0
 
     private var nestedRoots: [URL] = []
@@ -546,6 +541,14 @@ actor ArchiveSource: BookSource {
         }
     }
 
+    /// ヘッダ暗号化書庫の解錠(パスワード付き再オープン)の読取上限は、正否を判定できない失敗として
+    /// 元の型のまま返し、誤パスワードとして試行回数を消費させない(設計書 §2.4、cooViewer-3tfd)。
+    /// パスワードなしの初回オープンは従来どおり unreadable にまとめる。
+    private static func preservesUnlockFailure(_ error: Error, password: String?) -> Bool {
+        guard password != nil, case .limitExceeded? = error as? KaitoError else { return false }
+        return true
+    }
+
     /// ファイル入力を KaitoKit で開き、生成・列挙失敗は unreadable にする(設計書 §2.4)。
     private static func open(url: URL, mappedData: Data?, nestingDepth: Int,
                              preferredEngine: ArchiveEngineKind,
@@ -563,6 +566,7 @@ actor ArchiveSource: BookSource {
             let message = "\(url.path): \(String(describing: error))"
             ArchiveEngineDiagnostics.recordError(message: message)
             logger.error("Archive open failed: \(message)")
+            if Self.preservesUnlockFailure(error, password: password) { throw error }
             throw BookSourceError.unreadable(url)
         }
     }
@@ -584,6 +588,7 @@ actor ArchiveSource: BookSource {
             let message = "\(name): \(String(describing: error))"
             ArchiveEngineDiagnostics.recordError(message: message)
             logger.error("Archive open failed: \(message)")
+            if Self.preservesUnlockFailure(error, password: password) { throw error }
             throw BookSourceError.unreadable(displayURL)
         }
     }
@@ -601,8 +606,8 @@ actor ArchiveSource: BookSource {
                 retainedData = mappedData
             } catch {
                 if error is CancellationError || Task.isCancelled { throw CancellationError() }
-                // ヘッダ暗号化の passwordRequired / wrongPassword は mmap 失敗ではないため再試行しない。
-                if Self.isPasswordError(error) { throw error }
+                // ヘッダ暗号化の passwordRequired / wrongPassword と解錠時の読取上限は mmap 失敗ではないため再試行しない。
+                if Self.isPasswordError(error) || Self.preservesUnlockFailure(error, password: password) { throw error }
                 // エンジンに関係なく mmap の解析失敗だけを file: で一度再試行する。
                 // 列挙はこの catch の外で行い、列挙失敗では再試行しない(設計書 §2.4)。
                 let message = "\(url.path): \(String(describing: error))"
@@ -649,7 +654,8 @@ actor ArchiveSource: BookSource {
         } catch let error as EngineOpenError {
             throw error
         } catch {
-            if SourceReadFailure.mustPropagate(error) || Self.isPasswordError(error) { throw error }
+            if SourceReadFailure.mustPropagate(error) || Self.isPasswordError(error)
+                || Self.preservesUnlockFailure(error, password: password) { throw error }
             throw EngineOpenError.threw(kind, "file", String(describing: error))
         }
     }
@@ -666,7 +672,8 @@ actor ArchiveSource: BookSource {
         } catch let error as EngineOpenError {
             throw error
         } catch {
-            if SourceReadFailure.mustPropagate(error) || Self.isPasswordError(error) { throw error }
+            if SourceReadFailure.mustPropagate(error) || Self.isPasswordError(error)
+                || Self.preservesUnlockFailure(error, password: password) { throw error }
             throw EngineOpenError.threw(kind, "data", String(describing: error))
         }
     }
@@ -1055,7 +1062,9 @@ actor ArchiveSource: BookSource {
 
     private func touchDecodedState() {
         // スプール済みの子も生データを持つ間は解放対象にし、最大 64 MiB を寿命まで保持しない(cooViewer-wlwp)。
-        guard primaryHasDecodedState || !extractors.isEmpty || !recentRawData.isEmpty else { return }
+        // 予算停止で保持した位置付きのスプール復号器も同じ冊数上限に数え、本の寿命まで残さない(cooViewer-puk8、設計書 §5)。
+        guard primaryHasDecodedState || !extractors.isEmpty || !recentRawData.isEmpty
+                || spoolWorker != nil else { return }
         // 解放候補の別の子が同期展開中でも表示完了を並べず、強参照で deinit も遅らせない。
         ArchiveDecodedStateCache.shared.scheduleRecordUse(self)
     }
@@ -1138,49 +1147,12 @@ actor ArchiveSource: BookSource {
         return data
     }
 
-    /// 書庫内書庫の表示委譲前に、兄弟の旧スプールを取り消し、合算使用量が親の上限内に
-    /// 収まるようアイドル兄弟のスプールを追い出す(cooViewer-9jsb)。
-    private func coordinateNestedDisplaySpool(for child: any BookSource) async {
-        guard PageRequestIntent.isDisplay, let nested = child as? ArchiveSource else { return }
-        let id = ObjectIdentifier(nested)
-        if let active = activeNestedSpoolChild, active !== nested {
-            active.cancelSpoolingForWindow()
-        }
-        activeNestedSpoolChild = nested
-        spooledNestedChildren[id] = nested
-        nestedSpoolLRU.removeAll { $0 == id }
-        nestedSpoolLRU.append(id)
-        if spoolSettingsConfigured {
-            let totalLimit = spoolSizeLimit
-            var otherUsed: Int64 = 0
-            for (otherID, other) in spooledNestedChildren where otherID != id {
-                otherUsed += other.usedSpoolBytes
-            }
-            if otherUsed > 0 {
-                let demand = await nested.spoolDemandBytes() ?? totalLimit
-                var remaining = max(0, totalLimit - otherUsed)
-                for candidateID in nestedSpoolLRU where candidateID != id {
-                    guard demand > max(0, remaining - nested.usedSpoolBytes) else { break }
-                    if let other = spooledNestedChildren[candidateID], !other.hasRunningSpool {
-                        let freed = other.usedSpoolBytes
-                        await other.discardSpool()
-                        spooledNestedChildren[candidateID] = nil
-                        otherUsed = max(0, otherUsed - freed)
-                        remaining = max(0, totalLimit - otherUsed)
-                    }
-                }
-                nestedSpoolLRU.removeAll { spooledNestedChildren[$0] == nil }
-                await nested.configureSpooling(sizeLimit: remaining)
-            }
-        }
-    }
-
     private func loadedImageData(for entry: PageEntry) async -> Data? {
         switch locations[entry.id] {
         case .child(let sourceIndex, let childEntry):
-            let child = children[sourceIndex]
-            await coordinateNestedDisplaySpool(for: child)
-            return await child.imageData(for: childEntry)
+            // ネスト子のスプールは子自身の表示経路に任せる。親が兄弟を窓取消しすると、子は .paused のまま
+            // 表示経路から再開されず、solid の主展開へ戻るため調停しない(cooViewer-9jsb)。
+            return await children[sourceIndex].imageData(for: childEntry)
         case .outer(let index):
             if let data = rememberedRawData(id: entry.id) { return data }
             do { if let data = try await spooledOrWaitingData(for: entry.id) { return data } }
@@ -1286,9 +1258,7 @@ actor ArchiveSource: BookSource {
         // KaitoKit の open が取消しを検査する前にも、不要な係の生成をここで抑える(設計書 §3.1)。
         try Task.checkCancellation()
         if case .child(let sourceIndex, let childEntry) = locations[entry.id] {
-            let child = children[sourceIndex]
-            await coordinateNestedDisplaySpool(for: child)
-            return .child(child, childEntry)
+            return .child(children[sourceIndex], childEntry)
         }
         if let data = try await spooledOrWaitingData(for: entry.id) { return .data(data) }
         try Task.checkCancellation()
@@ -1434,9 +1404,8 @@ actor ArchiveSource: BookSource {
     /// ルーペ用。ネストした PDF はベクトルから倍率連動で描き直せるよう子へ委譲する
     func loupeImage(for entry: PageEntry, pixelScale: CGFloat) async throws -> CGImage {
         if case .child(let sourceIndex, let childEntry) = locations[entry.id] {
-            let child = children[sourceIndex]
-            await coordinateNestedDisplaySpool(for: child)
-            return try await child.loupeImage(for: childEntry, pixelScale: pixelScale)
+            return try await children[sourceIndex].loupeImage(
+                for: childEntry, pixelScale: pixelScale)
         }
         return try await image(for: entry, maxPixelSize: nil)
     }
@@ -2014,6 +1983,8 @@ actor ArchiveSource: BookSource {
             if keepWorkerForResume, case .serial = parallelMode, spoolWorker != nil,
                spoolOrder.indices.contains(spoolOrderPosition) {
                 spoolWorkerCursor = spoolOrder[spoolOrderPosition]
+                // 表示されない合本の隣巻も、保持した復号器をアイドル冊数の追い出し対象に載せる。
+                touchDecodedState()
             } else {
                 spoolWorker = nil
                 spoolWorkerCursor = nil

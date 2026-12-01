@@ -203,12 +203,12 @@ actor PDFSource: BookSource {
         }
     }
 
+    /// 表示レンダラーは書庫のアイドル復号状態の冊数上限(ArchiveDecodedStateCache)に載せず、本の寿命まで保つ。
+    /// 上限は 8 GB 機で 1 冊のため、PDF が枠を占めると solid 書庫の復号状態を追い出し、PDF 同士も
+    /// 文書を作り直す。成長失敗後も既存のレンダラーを残す挙動も 2.0b57 と同じにする(cooViewer-9pf4)。
     private func releaseRenderer(_ index: Int) {
         if rendererBusyCounts.indices.contains(index) {
             rendererBusyCounts[index] -= 1
-        }
-        if !renderers.isEmpty {
-            ArchiveDecodedStateCache.shared.scheduleRecordUse(self)
         }
     }
 
@@ -384,21 +384,5 @@ actor PDFSource: BookSource {
             storedPassword = password  // プールのレンダラー作成時に引き継ぐ
         }
         return unlocked ? .accepted : .rejected
-    }
-}
-
-extension PDFSource: ArchiveDecodedStateOwner {
-    /// 合本で多数の PDF を巡回したときに待機中レンダラー文書を回収する(cooViewer-9pf4)。
-    func releaseIdleDecodedState() -> Bool {
-        guard rendererBusyCounts.allSatisfy({ $0 == 0 }),
-              pendingRendererGrowths == 0,
-              thumbnailBusyCount == 0,
-              !pendingThumbnailGrowth else { return false }
-        renderers.removeAll()
-        rendererBusyCounts.removeAll()
-        rendererPages.removeAll()
-        thumbnailRenderer = nil
-        updateParallelLoadsFlag()
-        return true
     }
 }
