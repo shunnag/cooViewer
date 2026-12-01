@@ -191,4 +191,126 @@ final class PasswordVaultTests: XCTestCase {
         let password = await reloaded.password(for: nested)
         XCTAssertEqual(password, "ネストパスワード")
     }
+
+    // MARK: - マスターキーの遅延作成(実 Keychain の代わりに FakeKeyStore を使う)
+
+    /// 実 Keychain に触れない鍵保管先。作成・読み取りの回数を数える
+    private final class FakeKeyStore: VaultKeyStoring, @unchecked Sendable {
+        private let lock = NSLock()
+        private var stored: SymmetricKey?
+        private var creations = 0
+
+        init(key: SymmetricKey? = nil) { stored = key }
+
+        var usesSystemKeychain: Bool { false }
+        var key: SymmetricKey? { lock.withLock { stored } }
+        var createCount: Int { lock.withLock { creations } }
+
+        func loadKey() -> SymmetricKey? { lock.withLock { stored } }
+
+        func loadOrCreateKey() -> SymmetricKey? {
+            lock.withLock {
+                if let stored { return stored }
+                let created = SymmetricKey(size: .bits256)
+                stored = created
+                creations += 1
+                return created
+            }
+        }
+    }
+
+    private var vaultFileURL: URL { directory.appendingPathComponent("vault.enc") }
+
+    /// vault.enc が未作成のうちは、照会・件数・設定確認で鍵を作らない
+    func testReadsWithoutVaultFileDoNotCreateKey() async {
+        let store = FakeKeyStore()
+        let vault = PasswordVault(keyStore: store, directory: directory)
+
+        let password = await vault.password(for: .file(path: "/tmp/a.zip"))
+        let count = await vault.count()
+        let available = await vault.isAvailable()
+
+        XCTAssertNil(password)
+        XCTAssertEqual(count, 0)
+        XCTAssertTrue(available, "未作成の保管庫は使える状態として示す")
+        XCTAssertEqual(store.createCount, 0, "照会や設定画面を開いただけで鍵を作らない")
+        XCTAssertNil(store.key)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: vaultFileURL.path))
+    }
+
+    /// 最初の保存で鍵を 1 回だけ作り、以後は同じ鍵で読み書きする
+    func testFirstSaveCreatesKeyOnce() async {
+        let store = FakeKeyStore()
+        let vault = PasswordVault(keyStore: store, directory: directory)
+        let bookKey = PasswordVault.Key.file(path: "/tmp/first.zip")
+
+        await vault.save("first", for: bookKey)
+        await vault.save("second", for: .file(path: "/tmp/second.zip"))
+
+        XCTAssertEqual(store.createCount, 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: vaultFileURL.path))
+        let reloaded = PasswordVault(keyStore: store, directory: directory)
+        let password = await reloaded.password(for: bookKey)
+        let count = await reloaded.count()
+        XCTAssertEqual(password, "first")
+        XCTAssertEqual(count, 2)
+        XCTAssertEqual(store.createCount, 1, "既存の鍵を読み直すだけで作り直さない")
+    }
+
+    /// vault.enc があるのに鍵が無いときは使えない状態にし、新しい鍵を作らない
+    /// (作ると既存のパスワードを二度と開けない別の鍵で上書きしてしまう)
+    func testExistingVaultWithMissingKeyIsUnavailableAndCreatesNoKey() async throws {
+        let original = SymmetricKey(size: .bits256)
+        await makeVault(key: original).save("kept", for: .file(path: "/tmp/kept.zip"))
+        let before = try Data(contentsOf: vaultFileURL)
+        let store = FakeKeyStore()
+        let vault = PasswordVault(keyStore: store, directory: directory)
+
+        let available = await vault.isAvailable()
+        let password = await vault.password(for: .file(path: "/tmp/kept.zip"))
+        let count = await vault.count()
+        await vault.save("new", for: .file(path: "/tmp/new.zip"))
+
+        XCTAssertFalse(available)
+        XCTAssertNil(password)
+        XCTAssertEqual(count, 0)
+        XCTAssertEqual(store.createCount, 0, "鍵を失った保管庫に新しい鍵を作らない")
+        XCTAssertNil(store.key)
+        XCTAssertEqual(try Data(contentsOf: vaultFileURL), before, "既存の保管庫を書き換えない")
+        let recovered = await makeVault(key: original).password(for: .file(path: "/tmp/kept.zip"))
+        XCTAssertEqual(recovered, "kept")
+    }
+
+    /// このセッションで何も読み込んでいなくても、全削除は保存済みのパスワードを消す
+    /// (2.0b57 と同じく vault.enc を削除する)
+    func testDeleteAllWithoutLoadingRemovesSavedPasswords() async {
+        let bookKey = PasswordVault.Key.file(path: "/tmp/delete.zip")
+        await makeVault().save("secret", for: bookKey)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: vaultFileURL.path))
+
+        await makeVault().deleteAll()  // 新しいインスタンス=未読み込み
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: vaultFileURL.path))
+        let reloaded = makeVault()
+        let password = await reloaded.password(for: bookKey)
+        let count = await reloaded.count()
+        XCTAssertNil(password)
+        XCTAssertEqual(count, 0)
+    }
+
+    /// 遅延作成の経路でも、未読み込みの全削除で保存済みのパスワードが消え、鍵は残す
+    func testDeleteAllWithoutLoadingRemovesVaultAndKeepsKey() async {
+        let store = FakeKeyStore()
+        let bookKey = PasswordVault.Key.file(path: "/tmp/delete-lazy.zip")
+        await PasswordVault(keyStore: store, directory: directory).save("secret", for: bookKey)
+
+        await PasswordVault(keyStore: store, directory: directory).deleteAll()
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: vaultFileURL.path))
+        let reloaded = PasswordVault(keyStore: store, directory: directory)
+        let password = await reloaded.password(for: bookKey)
+        XCTAssertNil(password)
+        XCTAssertNotNil(store.key, "マスターキーは残す(再保存時の Keychain プロンプト再発を防ぐ)")
+        XCTAssertEqual(store.createCount, 1)
+    }
 }

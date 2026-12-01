@@ -70,6 +70,8 @@ actor PasswordVault {
     private var backing: Backing = .uninitialized
     private let injectedKey: SymmetricKey?
     private let directory: URL
+    /// マスターキーの保管先(通常は Keychain)
+    private let keyStore: any VaultKeyStoring
 
     /// 通常運用: 遅延初期化でマスターキーを 1 回だけ取得する
     init() {
@@ -77,6 +79,7 @@ actor PasswordVault {
         // Release で環境変数を受けると、同一ユーザーの悪性プロセスが環境を
         // 仕込むだけで既知鍵での封緘に格下げできてしまう。実運用の vault.enc を
         // 誤って壊さないよう、鍵と保存先は必ずセットで要求する
+        keyStore = KeychainVaultKeyStore()
         #if DEBUG
         let env = ProcessInfo.processInfo.environment
         if let hex = env["COOVIEWER_TEST_VAULT_KEY"],
@@ -97,6 +100,15 @@ actor PasswordVault {
     init(key: SymmetricKey, directory: URL) {
         injectedKey = key
         self.directory = directory
+        keyStore = KeychainVaultKeyStore()
+    }
+
+    /// テスト用: 実 Keychain の代わりの鍵保管先で、鍵の遅延作成(未作成の保管庫では照会・
+    /// 設定確認で鍵を作らない、鍵を失った保管庫に新しい鍵を作らない)を検証する
+    init(keyStore: any VaultKeyStoring, directory: URL) {
+        injectedKey = nil
+        self.directory = directory
+        self.keyStore = keyStore
     }
 
     /// 自動解錠が有効なときだけ shared を返す(呼び出し側の配線を 1 行にする)
@@ -106,10 +118,11 @@ actor PasswordVault {
 
     // MARK: - 公開 API
 
-    /// 自動解錠トグルの即時反映: 注入鍵(テスト)以外は毎回 defaults を見る。
+    /// 自動解錠トグルの即時反映: 注入鍵・差し替えた鍵保管先(テスト)以外は毎回 defaults を見る。
     /// 準備済みソース等、構築時に配線された vault にも OFF が即座に効く
     private var isEnabledNow: Bool {
-        injectedKey != nil || UserDefaults.standard.bool(forKey: "PasswordVaultEnabled")
+        injectedKey != nil || !keyStore.usesSystemKeychain
+            || UserDefaults.standard.bool(forKey: "PasswordVaultEnabled")
     }
 
     /// 保存済みパスワード。ヒット時は lastUsedAt を更新する(書き戻しは保存時
@@ -156,7 +169,7 @@ actor PasswordVault {
 
     func count() -> Int {
         if case .uninitialized = backing, injectedKey == nil {
-            guard !Self.isKeychainDisabledForAutomation else { return 0 }
+            guard !isKeychainBlocked else { return 0 }
             if case .absent = PersistedFile.readBytes(at: vaultURL) { return 0 }
         }
         guard case .ready(_, let entries) = loadedBacking(creatingKeyIfNeeded: false)
@@ -168,7 +181,7 @@ actor PasswordVault {
     /// vault.enc が未作成の段階では設定を開いただけで Keychain 鍵を作らない。
     func isAvailable() -> Bool {
         if case .uninitialized = backing, injectedKey == nil {
-            guard !Self.isKeychainDisabledForAutomation else { return false }
+            guard !isKeychainBlocked else { return false }
             if case .absent = PersistedFile.readBytes(at: vaultURL) { return true }
         }
         if case .ready = loadedBacking(creatingKeyIfNeeded: false) { return true }
@@ -179,6 +192,12 @@ actor PasswordVault {
 
     private static var isKeychainDisabledForAutomation: Bool {
         AutomatedRun.isXCTest || AutomatedRun.isSnapshot || AutomatedRun.isArchiveAudit
+    }
+
+    /// テスト・スナップショット検証・書庫監査では実 Keychain に一切触れない
+    /// (差し替えた鍵保管先は実 Keychain に触れないので対象外)
+    private var isKeychainBlocked: Bool {
+        keyStore.usesSystemKeychain && Self.isKeychainDisabledForAutomation
     }
 
     private var vaultURL: URL { directory.appendingPathComponent("vault.enc") }
@@ -194,7 +213,7 @@ actor PasswordVault {
     }
 
     private func loadBacking(creatingKeyIfNeeded: Bool) -> Backing? {
-        if injectedKey == nil, Self.isKeychainDisabledForAutomation {
+        if injectedKey == nil, isKeychainBlocked {
             // テスト・スナップショット検証・書庫監査では Keychain に一切触れない
             // (検証は COOVIEWER_TEST_VAULT_KEY の注入鍵で行う)
             return .unavailable
@@ -207,7 +226,7 @@ actor PasswordVault {
                 return .ready(key: injectedKey, entries: [:])
             }
             guard creatingKeyIfNeeded else { return nil }
-            guard let key = VaultKeyStore.loadOrCreateKey() else { return .unavailable }
+            guard let key = keyStore.loadOrCreateKey() else { return .unavailable }
             return .ready(key: key, entries: [:])
         case .unreadable:
             // 在るのに読めない(I/O エラー)= 保存を止めて潰さない(次回照会で再読)
@@ -218,7 +237,7 @@ actor PasswordVault {
             let key: SymmetricKey
             if let injectedKey {
                 key = injectedKey
-            } else if let loaded = VaultKeyStore.loadKey() {
+            } else if let loaded = keyStore.loadKey() {
                 key = loaded
             } else {
                 return .unavailable
@@ -252,6 +271,23 @@ actor PasswordVault {
             try? manager.removeItem(at: tmpURL)
         }
     }
+}
+
+/// PasswordVault のマスターキーの保管先。XCTest は実 Keychain に触れずに鍵の遅延作成を
+/// 検証するため差し替える
+protocol VaultKeyStoring: Sendable {
+    /// 実 Keychain を使うか(自動実行中は使わない)
+    var usesSystemKeychain: Bool { get }
+    /// 既存の鍵だけを読む(無ければ作らない)
+    func loadKey() -> SymmetricKey?
+    func loadOrCreateKey() -> SymmetricKey?
+}
+
+/// 通常運用の保管先(ログインキーチェーン)
+struct KeychainVaultKeyStore: VaultKeyStoring {
+    var usesSystemKeychain: Bool { true }
+    func loadKey() -> SymmetricKey? { VaultKeyStore.loadKey() }
+    func loadOrCreateKey() -> SymmetricKey? { VaultKeyStore.loadOrCreateKey() }
 }
 
 /// PasswordVault のマスターキー保管庫(SuperResCacheKeyStore と同型。
