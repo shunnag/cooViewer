@@ -312,7 +312,8 @@ public enum PrintAppearanceError: Error, Sendable, Equatable {
     case gpuFailed(String)
     /// 作業域を確保できない
     case allocationFailed(String)
-    /// このページは処理できない(小さすぎる・ノッチの範囲が大きすぎるなど、同じ入力なら常に同じ結果)
+    /// このページは処理できない(小さすぎる・ノッチの範囲が大きすぎる・網点のピークが多すぎるなど、
+    /// 同じ入力なら常に同じ結果)
     case unsupportedPage(String)
     /// 入力の形が不正
     case invalidPage(String)
