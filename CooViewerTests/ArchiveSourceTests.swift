@@ -905,9 +905,10 @@ final class ArchiveSourceTests: XCTestCase {
         var acquired = 0
         while await gate.tryAcquire() { acquired += 1 }
         let held = acquired
-        defer {
+        addTeardownBlock {
             source.cancelSpoolingForWindow()
-            Task { for _ in 0..<held { await gate.release() } }
+            for _ in 0..<held { await gate.release() }
+            await source.waitForSpoolCompletion()
         }
         XCTAssertGreaterThan(held, 0)
         let started = await source.beginSpooling(sizeLimit: 1 << 30, interactive: false)
