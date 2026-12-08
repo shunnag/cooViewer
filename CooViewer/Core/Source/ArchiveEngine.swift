@@ -300,7 +300,7 @@ final class KaitoKitEngine: ArchiveEngine {
     /// 互換層と同じ確保上限・256 KiB 単位・宣言サイズ不足時の失敗を保つ。
     /// サイズ不明の場合も、上限を確かめてから結果バッファを増やす(設計書 §2.4)。
     private func readAll(_ entry: ArchiveEntry) throws -> Data {
-        let stream = try reader.stream(entry)
+        let stream = try reader.streamForRandomAccess(entry)
         if let declaredSize = entry.uncompressedSize {
             guard declaredSize <= limits.maxInMemorySize,
                   let size = Int(exactly: declaredSize) else {
