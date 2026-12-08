@@ -36,54 +36,64 @@ enum MediaSpeedProbe {
         }
     }
 
-    /// 完了した計測もセッション内で再利用する。再マウントはデバイス名と fsid で区別する。
-    private static let profiles = OSAllocatedUnfairLock(initialState: [String: Task<MediaProfile, Never>]())
-
-    static func profile(for url: URL) async -> MediaProfile {
-        let path = url.path
-        // statfs 自体も停止し得る。キューを選ぶときだけ字句上のパスを使い、
-        // 計測結果は symlink の参照先を含む実ボリュームが一致する要求だけで共有する。
-        guard let volume = await FileManagerProbe.queue(for: url).run({ Volume(path: path) }) else {
-            logger.info("statfs failed for \(path); using unknown profile")
-            return .unknown
-        }
-        let task = profiles.withLock { table -> Task<MediaProfile, Never> in
-            if let existing = table[volume.cacheKey] { return existing }
-            let task = Task(priority: .userInitiated) {
-                await FileManagerProbe.queue(forPath: volume.mountPoint).run {
-                    classifyVolume(path: path, volume: volume)
-                }
-            }
-            table[volume.cacheKey] = task
-            return task
-        }
-        return await task.value
+    struct Resolution: Sendable {
+        var profile: MediaProfile
+        var needsBenchmark = false
     }
 
-    private static func classifyVolume(path: String, volume: Volume) -> MediaProfile {
-        if !volume.isLocal {
-            let profile = MediaProfile.classify(
-                isLocalVolume: false, mediumType: .unknown, measuredMBPerSec: nil)
-            logger.info("media profile: network (\(volume.fileSystem, privacy: .public))")
-            return profile
-        }
+    private struct CacheEntry {
+        let hint: Task<MediaProfile?, Never>
+        var measurement: Task<MediaProfile, Never>?
+        var result: MediaProfile?
+    }
+    private static let profiles = OSAllocatedUnfairLock(initialState: [String: CacheEntry]())
 
-        let medium = mediumType(mountedFrom: volume.mountedFrom)
-        if medium == .unknown {
-            // USB エンクロージャ等は Medium Type が取れないことが多い → 実測
-            let measured = benchmark(path: path)
-            let profile = MediaProfile.classify(
-                isLocalVolume: true, mediumType: .unknown, measuredMBPerSec: measured)
-            logger.info("""
-                media profile: \(profile.mediaClass.rawValue, privacy: .public) \
-                (measured \(measured.map { String(format: "%.0f", $0) } ?? "n/a", privacy: .public) MB/s)
-                """)
-            return profile
+    static func profile(for url: URL) async -> MediaProfile {
+        await resolve(for: url, allowBenchmark: true).profile
+    }
+
+    static func resolve(for url: URL, allowBenchmark: Bool) async -> Resolution {
+        let path = url.path
+        guard let volume = await FileManagerProbe.queue(for: url).run({ Volume(path: path) }) else {
+            return Resolution(profile: .unknown)
         }
-        let profile = MediaProfile.classify(
-            isLocalVolume: true, mediumType: medium, measuredMBPerSec: nil)
-        logger.info("media profile: \(profile.mediaClass.rawValue, privacy: .public) (IOKit medium type)")
-        return profile
+        let queue = FileManagerProbe.queue(forPath: volume.mountPoint)
+        let cached = profiles.withLock { table in
+            if let existing = table[volume.cacheKey] { return existing }
+            let entry = CacheEntry(hint: Task {
+                guard volume.isLocal else {
+                    logger.info("Network media (\(volume.fileSystem, privacy: .public))")
+                    return MediaProfile(mediaClass: .network)
+                }
+                let medium = await queue.run { mediumType(mountedFrom: volume.mountedFrom) }
+                guard medium != .unknown else { return nil }
+                let result = MediaProfile.classify(isLocalVolume: true, mediumType: medium, measuredMBPerSec: nil)
+                logger.info("IOKit media type: \(result.mediaClass.rawValue, privacy: .public)")
+                return result
+            })
+            table[volume.cacheKey] = entry
+            return entry
+        }
+        if let result = cached.result { return Resolution(profile: result) }
+        if let hint = await cached.hint.value { return Resolution(profile: hint) }
+        // The open path can limit parallel I/O conservatively until the first
+        // page is visible. It never joins an in-flight benchmark here.
+        guard allowBenchmark else {
+            return Resolution(profile: MediaProfile(mediaClass: .slowLocal), needsBenchmark: true)
+        }
+        let task = profiles.withLock { table -> Task<MediaProfile, Never> in
+            if let existing = table[volume.cacheKey]?.measurement { return existing }
+            let task = Task {
+                let speed = await queue.run { benchmark(path: path) }
+                let result = MediaProfile.classify(isLocalVolume: true, mediumType: .unknown, measuredMBPerSec: speed)
+                logger.info("Measured media type: \(result.mediaClass.rawValue, privacy: .public)")
+                profiles.withLock { $0[volume.cacheKey]?.result = result }
+                return result
+            }
+            table[volume.cacheKey]?.measurement = task
+            return task
+        }
+        return Resolution(profile: await task.value)
     }
 
     private static func fsTypeName(_ fsInfo: statfs) -> String {

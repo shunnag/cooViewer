@@ -4,6 +4,34 @@ import XCTest
 
 @MainActor
 final class OpenFlowConcurrencyTests: XCTestCase {
+    func testUnknownMediaBenchmarkStartsAfterARealPageIsVisible() async throws {
+        let directory = try TestFixtures.makeTempDir()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let suite = "test.cooViewer.media-refinement.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: "AdaptiveMediaTuning")
+        let url = directory.appendingPathComponent("page.png")
+        try TestFixtures.pngData(width: 24, height: 32).write(to: url)
+        let controller = ReaderWindowController(window: nil,
+            history: BookHistoryStore(defaults: defaults, directory: directory.appendingPathComponent("history")),
+            settings: SettingsStore(defaults: defaults))
+        defer { controller.windowWillClose(Notification(name: NSWindow.willCloseNotification)) }
+        let refined = expectation(description: "Benchmark started after rendering")
+        controller.mediaProbe = { [weak controller] _, allowBenchmark in
+            if allowBenchmark {
+                XCTAssertFalse(controller?.readerViewForInput.images.isEmpty ?? true)
+                refined.fulfill()
+                return .init(profile: MediaProfile(mediaClass: .fastLocal))
+            }
+            return .init(profile: MediaProfile(mediaClass: .slowLocal), needsBenchmark: true)
+        }
+        await controller.openBook(at: url, atPage: 0).value
+        await fulfillment(of: [refined], timeout: 5)
+        await controller.backgroundPreparationTask?.value
+        XCTAssertEqual(controller.book?.mediaProfile.mediaClass, .fastLocal)
+    }
+
     func testBackgroundPreparationUsesSettingsAtBookAdoption() async throws {
         let directory = try TestFixtures.makeTempDir()
         let suite = "test.cooViewer.open-spool.\(UUID())"
