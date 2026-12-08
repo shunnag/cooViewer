@@ -218,15 +218,19 @@ final class KaitoKitEngine: ArchiveEngine {
     }
 
     /// 生成窓口は errno を保持する。protocol の旧 failable init は偽エンジン向けに残す。
-    static func open(file path: String, role: ArchiveReaderRole, password: String? = nil) throws -> KaitoKitEngine {
+    static func open(file path: String, role: ArchiveReaderRole, password: String? = nil,
+                     keyDerivationScope: ArchiveKeyDerivationScope? = nil) throws -> KaitoKitEngine {
         var opts = Self.options(role: role)
         opts.password = password
+        opts.keyDerivationScope = keyDerivationScope
         return try KaitoKitEngine(file: path, options: opts)
     }
 
-    static func open(data: Data, role: ArchiveReaderRole, password: String? = nil) throws -> KaitoKitEngine {
+    static func open(data: Data, role: ArchiveReaderRole, password: String? = nil,
+                     keyDerivationScope: ArchiveKeyDerivationScope? = nil) throws -> KaitoKitEngine {
         var opts = Self.options(role: role)
         opts.password = password
+        opts.keyDerivationScope = keyDerivationScope
         return try KaitoKitEngine(data: data, options: opts)
     }
 
@@ -368,6 +372,7 @@ final class KaitoKitEngine: ArchiveEngine {
         var executionOptions = Self.options(role: role)
         // KaitoKit の reopen(options:) は開いた時点と異なるパスワード指定を拒否し、
         // 元のパスワードを自動継承する。ヘッダ暗号化書庫で開いた時点の password だけ引き継ぐ。
+        executionOptions.keyDerivationScope = options.keyDerivationScope
         executionOptions.password = options.password
         // 設計書 §5 の展開係予算と open 時点の電力・入力遅延方針を適用する。
         // lazyLocalHeaders や rar5QuickOpenPolicy も設定変更で異なり得るが、reopen は変更を許さない。
@@ -425,18 +430,29 @@ struct ArchiveEngineFactory: Sendable {
         self.openDataWithPassword = openDataWithPassword
     }
 
-    static let live = ArchiveEngineFactory(
-        openFileWithPassword: { kind, path, role, password in
-            switch kind {
-            case .kaitokit: try KaitoKitEngine.open(file: path, role: role, password: password)
+    static let live = ArchiveEngineFactory(keyDerivationScope: nil)
+
+    /// A book's display, spool, nested and fallback readers share one memory-only budget.
+    static func forBook() -> ArchiveEngineFactory {
+        ArchiveEngineFactory(keyDerivationScope: ArchiveKeyDerivationScope())
+    }
+
+    private init(keyDerivationScope: ArchiveKeyDerivationScope?) {
+        self.init(
+            openFileWithPassword: { kind, path, role, password in
+                switch kind {
+                case .kaitokit:
+                    try KaitoKitEngine.open(file: path, role: role, password: password, keyDerivationScope: keyDerivationScope)
+                }
+            },
+            openDataWithPassword: { kind, data, role, password in
+                switch kind {
+                case .kaitokit:
+                    try KaitoKitEngine.open(data: data, role: role, password: password, keyDerivationScope: keyDerivationScope)
+                }
             }
-        },
-        openDataWithPassword: { kind, data, role, password in
-            switch kind {
-            case .kaitokit: try KaitoKitEngine.open(data: data, role: role, password: password)
-            }
-        }
-    )
+        )
+    }
 }
 
 /// mmap→file 再試行の回数と最後のエラーをプロセス内で保持する。

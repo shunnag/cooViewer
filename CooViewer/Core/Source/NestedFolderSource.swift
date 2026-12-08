@@ -131,7 +131,7 @@ actor NestedFolderSource: ArchiveThumbnailOrdering {
 
     init(folder: FolderSource, unlocker: NestedUnlocker? = nil,
          preferredEngine: ArchiveEngineKind = .kaitokit,
-         engineFactory: ArchiveEngineFactory = .live,
+         engineFactory: ArchiveEngineFactory = .forBook(),
          retryPolicy: AssemblyRetryPolicy = .default) {
         self.url = folder.url
         self.folder = folder
