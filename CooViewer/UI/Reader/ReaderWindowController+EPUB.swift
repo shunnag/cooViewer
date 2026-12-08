@@ -70,6 +70,7 @@ extension ReaderWindowController: EPUBReaderViewDelegate {
 
         unloadImageBookForEPUB(fromSlideshow: fromSlideshow)
         endEPUBSession()  // EPUB → EPUB でも旧本の保存と後片付けを同じ順で行う
+        if collectionContext == nil { applyBookWindowSize() }
         collectionNavigation.returnPending = false
         // 永続層は Washi 非依存のタプルを返すため、復元位置と同じく境界で
         // EPUBLocator を直接構築する(matchingLocator 経路は導入しない)

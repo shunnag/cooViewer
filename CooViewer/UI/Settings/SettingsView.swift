@@ -91,8 +91,11 @@ struct SettingsView: View {
 
     /// @AppStorage は private のため合成 memberwise init も private になり別ファイルから
     /// 呼べない。updater を注入できるよう明示的 init を用意する(他は宣言時の既定値)
-    init(updater: SPUUpdater? = nil) {
+    private let readerWindow: NSWindow?
+
+    init(updater: SPUUpdater? = nil, readerWindow: NSWindow? = nil) {
         self.updater = updater
+        self.readerWindow = readerWindow
     }
 
     @AppStorage("ReadMode") private var readMode = 0
@@ -108,6 +111,8 @@ struct SettingsView: View {
     @AppStorage("RememberBookSettings") private var rememberBookSettings = false
     @AppStorage("OpenLastFolder") private var openLastFolder = true
     @AppStorage("LaunchWindowMode") private var launchWindowMode = 0
+    @AppStorage(SettingsStore.bookWindowSizeKey) private var savedBookWindowSize: String?
+    @State private var showsWindowSizeHint = false
     @AppStorage("AlwaysRememberLastPage") private var alwaysRememberLastPage = false
     @AppStorage("OpenRecentLimit") private var openRecentLimit = 10
 
@@ -337,6 +342,9 @@ struct SettingsView: View {
             String(localized: "Always windowed"),
             String(localized: "Always full screen"),
             String(localized: "Restore last state"),
+            String(localized: "Window size when opening books"),
+            String(localized: "Save Current Reader Size"),
+            String(localized: "Clear Saved Size"),
             String(localized: "Recent books to keep: \(10)"),
             String(localized: "Restore last page:"),
             String(localized: "Always remember the last page"),
@@ -487,6 +495,31 @@ struct SettingsView: View {
                 }
                 Stepper(String(localized: "Recent books to keep: \(openRecentLimit)"),
                         value: $openRecentLimit, in: 0...50)
+            }
+            Section {
+                LabeledContent(String(localized: "Window size when opening books")) {
+                    if let size = SettingsStore.bookWindowSize(from: savedBookWindowSize) {
+                        Text("\(size.width, specifier: "%.0f") × \(size.height, specifier: "%.0f") pt")
+                    } else {
+                        Text(String(localized: "Keep current size"))
+                    }
+                }
+                HStack {
+                    Button(String(localized: "Save Current Reader Size")) {
+                        guard let readerWindow else { return }
+                        guard !readerWindow.styleMask.contains(.fullScreen) else {
+                            showsWindowSizeHint = true
+                            return
+                        }
+                        savedBookWindowSize = NSStringFromSize(readerWindow.frame.size)
+                    }
+                    .disabled(readerWindow == nil)
+                    Button(String(localized: "Clear Saved Size")) { savedBookWindowSize = nil }
+                        .disabled(savedBookWindowSize == nil)
+                }
+                .buttonStyle(.bordered)
+                .alert(String(localized: "Leave full screen to save the reader window size."),
+                       isPresented: $showsWindowSizeHint) {}
             }
             Section {
                 Picker(String(localized: "Restore last page:"), selection: $goToLastPage) {

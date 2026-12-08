@@ -204,7 +204,7 @@ final class ReaderWindowController: NSWindowController {
     private var openingProgressCounts: (done: Int, total: Int)?
     private var openingRetryName: String?
 
-    let settings = SettingsStore.shared
+    let settings: SettingsStore
     /// 網かけの表示の切 ↔ 入でエンジンを準備・解放する契機(設計書 §5)。テストは記録用に差し替える
     var printAppearanceLifecycle = PrintAppearanceLifecycle.shared
     /// 本の保存先を明示する。通常は共有ストア、検証時は隔離ストアを渡す。
@@ -459,15 +459,17 @@ final class ReaderWindowController: NSWindowController {
     /// ウインドウ移動による枠保存だけなら検索着地を維持する(cooViewer-oxr.83)。
     private var appliedEPUBSettingsFingerprint: EPUBSettingsFingerprint?
 
-    init(window: NSWindow?, history: BookHistoryStore = .shared,
+    init(window: NSWindow?, history: BookHistoryStore = .shared, settings: SettingsStore = .shared,
          thumbnailOverlayModel: ThumbnailOverlayModel = ThumbnailOverlayModel()) {
         self.history = history
+        self.settings = settings
         self.thumbnailOverlayModel = thumbnailOverlayModel
         super.init(window: window)
     }
 
     required init?(coder: NSCoder) {
         history = .shared
+        settings = .shared
         thumbnailOverlayModel = ThumbnailOverlayModel()
         super.init(coder: coder)
     }
@@ -1302,6 +1304,21 @@ final class ReaderWindowController: NSWindowController {
 
     // MARK: - 本を開く
 
+    /// 登録した枠の寸法を、現在の画面の利用可能領域内で左上を基準に適用する。
+    func applyBookWindowSize() {
+        guard let size = settings.bookWindowSize, let window,
+              !window.styleMask.contains(.fullScreen),
+              let visible = (window.screen ?? NSScreen.main)?.visibleFrame else { return }
+        let current = window.frame
+        let width = min(max(size.width, window.minSize.width), visible.width)
+        let height = min(max(size.height, window.minSize.height), visible.height)
+        guard current.size != NSSize(width: width, height: height) else { return }
+        let frame = NSRect(x: min(max(current.minX, visible.minX), visible.maxX - width),
+                           y: min(max(current.maxY - height, visible.minY), visible.maxY - height),
+                           width: width, height: height)
+        window.setFrame(frame, display: true)
+    }
+
     /// URL から本を開く。単一画像は親フォルダに読み替える(仕様書 §4.1.2 手順 2)。
     /// allowCollectionDrill: 画像ゼロのコレクションフォルダで中の本へ自動で
     /// 潜るか(設計書 §2.4)。Finder/ダイアログ等の明示オープンのみ true。
@@ -1489,6 +1506,7 @@ final class ReaderWindowController: NSWindowController {
         do {
             let source: any BookSource
             var reusingUnlockedSource = false
+            var returningToCollection = false
             if let retrying = matchingRetry, retrying.sourceReusable {
                 let allMissing = !retrying.failure.failures.isEmpty
                     && retrying.failure.failures.allSatisfy { $0.cause == .notFound }
@@ -1524,6 +1542,7 @@ final class ReaderWindowController: NSWindowController {
                 await context.source.attachNestedPasswordProvider(
                     nestedPasswordProvider())
                 source = context.source
+                returningToCollection = true
             } else if let prepared = preparedNextBook,
                       prepared.path == bookURL.path,
                       prepared.archiveEngine == requestedArchiveEngine {
@@ -1742,6 +1761,7 @@ final class ReaderWindowController: NSWindowController {
             endOpeningProgress(generation: generation)
             preparedNextEPUB = nil
             replaceBook(book, persistence: persistence)
+            if !returningToCollection { applyBookWindowSize() }
             // オープン前に実際に適用したスプール設定を刻印し、オープン中に設定が変わっていれば即座に追従する(cooViewer-lskj)。
             appliedSpoolSettings = (ObjectIdentifier(book), preOpenSpoolLimit, preOpenSpoolPolicy)
             applySpoolSettings(to: book)
@@ -4214,6 +4234,7 @@ extension ReaderWindowController {
         endOpeningProgress(generation: generation)
         preparedNextEPUB = nil
         replaceBook(next, persistence: persistence)
+        if !failed.isPartial { applyBookWindowSize() }
         appliedSpoolSettings = (ObjectIdentifier(next), preAdoptSpoolLimit, preAdoptSpoolPolicy)
         applySpoolSettings(to: next)
         loadedAnimationFrameCaps.removeAll()

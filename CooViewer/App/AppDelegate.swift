@@ -789,7 +789,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let settingsUpdater: SPUUpdater? =
                 (AutomatedRun.isSnapshot || AutomatedRun.isXCTest) ? nil : updaterController.updater
             let window = NSWindow(contentViewController: NSHostingController(
-                rootView: SettingsView(updater: settingsUpdater)))
+                rootView: SettingsView(updater: settingsUpdater, readerWindow: readerWindowController?.window)))
             window.title = String(localized: "Settings")
             // システム設定風のサイドバー+詳細構成のためリサイズ可
             window.styleMask = [.titled, .closable, .miniaturizable, .resizable]

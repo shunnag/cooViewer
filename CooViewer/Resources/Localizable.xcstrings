@@ -5331,6 +5331,66 @@
         }
       }
     },
+    "Window size when opening books": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本を開くときのウインドウサイズ"
+          }
+        }
+      }
+    },
+    "Save Current Reader Size": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "現在の読書ウインドウのサイズを保存"
+          }
+        }
+      }
+    },
+    "Clear Saved Size": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保存したサイズを解除"
+          }
+        }
+      }
+    },
+    "Leave full screen to save the reader window size.": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "読書ウインドウのサイズを保存するには、フルスクリーンを終了してください。"
+          }
+        }
+      }
+    },
+    "Keep current size": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "現在のサイズを維持"
+          }
+        }
+      }
+    },
+    "%.0f × %.0f pt": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$.0f × %2$.0f pt"
+          }
+        }
+      }
+    },
     "Window at launch:": {
       "localizations": {
         "ja": {
