@@ -482,6 +482,14 @@ final class SettingsStore {
         case automatic = 0
         case always = 1
         case never = 2
+
+        var override: Bool? {
+            switch self {
+            case .automatic: nil
+            case .always: true
+            case .never: false
+            }
+        }
     }
 
     var archiveSpoolPolicy: SpoolPolicy {

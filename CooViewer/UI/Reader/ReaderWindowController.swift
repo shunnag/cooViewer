@@ -264,8 +264,7 @@ final class ReaderWindowController: NSWindowController {
     }
     /// アプリと同寿命のため解除しない(Swift 6 の nonisolated deinit 制約)
     private var settingsObserver: (any NSObjectProtocol)?
-    private var spoolSettingsTask: Task<Void, Never>?
-    private var appliedSpoolSettings: (book: ObjectIdentifier, limit: Int64, policy: SettingsStore.SpoolPolicy)?
+    private var appliedSpoolSettings: (book: ObjectIdentifier, limit: Int64, spoolOverride: Bool?)?
     private var powerStateObserver: (any NSObjectProtocol)?
     private var memoryPressureObserver: (any NSObjectProtocol)?
     /// ウインドウの隠蔽・アプリの前面性(先読みの実行モードを変える)
@@ -713,15 +712,15 @@ final class ReaderWindowController: NSWindowController {
 
     private func applySpoolSettings(to book: Book) {
         let limit = settings.archiveSpoolSizeLimit
-        let policy = settings.archiveSpoolPolicy
+        let spoolOverride = settings.archiveSpoolPolicy.override
         let id = ObjectIdentifier(book)
         if let appliedSpoolSettings, appliedSpoolSettings.book == id,
-           appliedSpoolSettings.limit == limit, appliedSpoolSettings.policy == policy { return }
-        appliedSpoolSettings = (id, limit, policy)
+           appliedSpoolSettings.limit == limit, appliedSpoolSettings.spoolOverride == spoolOverride { return }
+        appliedSpoolSettings = (id, limit, spoolOverride)
         // 設定変更前に先読み準備済みの次巻書庫は古いスプール設定を抱えるため破棄する(cooViewer-lskj)。
         preparedNextBook = nil
-        spoolSettingsTask?.cancel()
-        spoolSettingsTask = Task { [weak self, weak book] in
+        backgroundPreparationTask?.cancel()
+        backgroundPreparationTask = Task { [weak self, weak book] in
             guard let self, let book, self.book === book, !Task.isCancelled else { return }
             let profile = await self.effectiveMediaProfile(for: book.source.url)
             guard self.book === book, !Task.isCancelled else { return }
@@ -989,11 +988,7 @@ final class ReaderWindowController: NSWindowController {
         var profile = settings.adaptiveMediaTuning
             ? await MediaSpeedProbe.profile(for: url)
             : MediaProfile.unknown
-        switch settings.archiveSpoolPolicy {
-        case .automatic: break
-        case .always: profile.spoolOverride = true
-        case .never: profile.spoolOverride = false
-        }
+        profile.spoolOverride = settings.archiveSpoolPolicy.override
         return profile
     }
 
@@ -1639,7 +1634,6 @@ final class ReaderWindowController: NSWindowController {
 
             // 初表示が準備を開始できるので、組み立て前に実プロファイルと設定を確定する(設計書 §5)。
             let preOpenSpoolLimit = settings.archiveSpoolSizeLimit
-            let preOpenSpoolPolicy = settings.archiveSpoolPolicy
             let realProfile = await effectiveMediaProfile(for: bookURL)
             await source.configureSpooling(sizeLimit: preOpenSpoolLimit)
             await source.applyMediaProfile(realProfile)
@@ -1763,7 +1757,7 @@ final class ReaderWindowController: NSWindowController {
             replaceBook(book, persistence: persistence)
             if !returningToCollection { applyBookWindowSize() }
             // オープン前に実際に適用したスプール設定を刻印し、オープン中に設定が変わっていれば即座に追従する(cooViewer-lskj)。
-            appliedSpoolSettings = (ObjectIdentifier(book), preOpenSpoolLimit, preOpenSpoolPolicy)
+            appliedSpoolSettings = (ObjectIdentifier(book), preOpenSpoolLimit, realProfile.spoolOverride)
             applySpoolSettings(to: book)
             if book.isPartial, var retained = returningPartial {
                 retained.placeholder = book
@@ -1785,12 +1779,7 @@ final class ReaderWindowController: NSWindowController {
             await refreshDisplay()
             guard generation == openGeneration else { return }  // refreshDisplay 後の UI 変異を守る
 
-            // [#1] メディア速度プローブが解決したらバックグラウンドで確定プロファイルを
-            // 適用する(描画はブロックしない)。確定後にスプール開始(正しいプロファイルで
-            // 判断=SSD の zip を無駄にスプールしない)と、新しい並列幅/深さでの先読み再
-            // スケジュールを行う。開き直しに追い越されていたら(世代・本の同一性で判定)何も
-            // しない。unknown のまま(適応チューニング OFF)なら再適用は不要でスプールのみ。
-            startBackgroundPreparation(for: book, generation: generation, resolvedProfile: realProfile)
+            startBackgroundPreparation(for: book, generation: generation)
             // サムネイル表示中に本が切り替わったら一覧も新しい本で組み直す。
             // 非表示中はスナップショットを空にして旧本のソース保持を解く
             // (書庫のスプール/ネスト展開の一時ファイル回収のため)
@@ -2548,7 +2537,7 @@ final class ReaderWindowController: NSWindowController {
             // 次の表示が中断されても空で閉じられない一覧を残さず、旧本の参照は非表示にしてから解放する(設計書 §5、§7.3)。
             let thumbnails = hideThumbnailOverlay()
             thumbnailOverlayModel.clear()
-            let tasks = [backgroundPreparationTask, spoolSettingsTask,
+            let tasks = [backgroundPreparationTask,
                          loupeImageTask, collectionOverlayTask, bubbleThumbnailTask?.task,
                          thumbnails].compactMap { $0 }
                 + Array(animationTasks.values)
@@ -2559,7 +2548,6 @@ final class ReaderWindowController: NSWindowController {
             bubbleThumbnailInFlight = false
             bubbleHoverIndex = -1
             pageBarBubble.isHidden = true
-            spoolSettingsTask = nil
             let pending = imageBookUnloadTask
             imageBookUnloadTask = Task(priority: .utility) {
                 await pending?.value
@@ -4124,40 +4112,15 @@ extension ReaderWindowController {
         }
     }
 
-    func startBackgroundPreparation(for book: Book, generation: Int,
-                                    resolvedProfile: MediaProfile) {
-        backgroundPreparationTask?.cancel()
-        let spoolLimit = settings.archiveSpoolSizeLimit
-        backgroundPreparationTask = Task { @MainActor [weak self, weak book] in
+    private func startBackgroundPreparation(for book: Book, generation: Int) {
+        // 初表示の待機中に方針や容量が変わっても、その変更を適用するタスクが準備まで担当する。
+        applySpoolSettings(to: book)
+        guard backgroundPreparationTask == nil else { return }
+        let limit = settings.archiveSpoolSizeLimit
+        backgroundPreparationTask = Task { [weak self, weak book] in
             guard let self, let book, !Task.isCancelled,
                   self.openGeneration == generation, self.book === book else { return }
-            if resolvedProfile != book.mediaProfile {
-                book.mediaProfile = resolvedProfile
-                await book.source.applyMediaProfile(resolvedProfile)
-                guard !Task.isCancelled, self.openGeneration == generation, self.book === book else { return }
-                self.applyAdvancedSettings(to: book)
-                book.reschedulePrefetch()
-            }
-            await book.source.beginBackgroundPreparation(spoolSizeLimit: spoolLimit)
-        }
-    }
-
-    func startBackgroundPreparation(for book: Book, generation: Int,
-                                    profile: Task<MediaProfile, Never>) {
-        backgroundPreparationTask?.cancel()
-        let spoolLimit = settings.archiveSpoolSizeLimit
-        backgroundPreparationTask = Task { @MainActor [weak self, weak book] in
-            let realProfile = await profile.value
-            guard let self, let book, !Task.isCancelled,
-                  self.openGeneration == generation, self.book === book else { return }
-            if realProfile != book.mediaProfile {
-                book.mediaProfile = realProfile
-                await book.source.applyMediaProfile(realProfile)
-                guard !Task.isCancelled, self.openGeneration == generation, self.book === book else { return }
-                self.applyAdvancedSettings(to: book)
-                book.reschedulePrefetch()
-            }
-            await book.source.beginBackgroundPreparation(spoolSizeLimit: spoolLimit)
+            await book.source.beginBackgroundPreparation(spoolSizeLimit: limit)
         }
     }
 
@@ -4178,7 +4141,6 @@ extension ReaderWindowController {
         next.isSyntheticPreview = failed.isSynthetic
         next.readMode = settings.readMode
         let preAdoptSpoolLimit = settings.archiveSpoolSizeLimit
-        let preAdoptSpoolPolicy = settings.archiveSpoolPolicy
         let realProfile = await effectiveMediaProfile(for: next.source.url)
         await next.source.configureSpooling(sizeLimit: preAdoptSpoolLimit)
         await next.source.applyMediaProfile(realProfile)
@@ -4235,7 +4197,7 @@ extension ReaderWindowController {
         preparedNextEPUB = nil
         replaceBook(next, persistence: persistence)
         if !failed.isPartial { applyBookWindowSize() }
-        appliedSpoolSettings = (ObjectIdentifier(next), preAdoptSpoolLimit, preAdoptSpoolPolicy)
+        appliedSpoolSettings = (ObjectIdentifier(next), preAdoptSpoolLimit, realProfile.spoolOverride)
         applySpoolSettings(to: next)
         loadedAnimationFrameCaps.removeAll()
         currentBookIsEncrypted = encrypted
@@ -4262,7 +4224,7 @@ extension ReaderWindowController {
         window?.makeFirstResponder(readerView)
         await refreshDisplay()
         guard generation == openGeneration, book === next else { return }
-        startBackgroundPreparation(for: next, generation: generation, resolvedProfile: realProfile)
+        startBackgroundPreparation(for: next, generation: generation)
         if isThumbnailOverlayVisible { presentThumbnailOverlay(for: next) }
         else { thumbnailOverlayModel.clear() }
     }
