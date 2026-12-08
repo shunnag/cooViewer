@@ -143,6 +143,36 @@ final class AssemblyRetryTests: XCTestCase {
         XCTAssertEqual(budget.remainingSleep, .zero)
     }
 
+    func testTwoChildrenWaitOutOneNetworkInterruptionUsingOneWallClockBudget() async throws {
+        let waiting = expectation(description: "both children wait for the network")
+        waiting.expectedFulfillmentCount = 2
+        let clock = AssemblyTestClock { _ in waiting.fulfill() }
+        var setup = AssemblyRetryPolicy.default
+        setup.delays = [.seconds(1)]
+        setup.maxTotalSleep = .seconds(1)
+        setup.now = { clock.now }
+        setup.sleep = { try await clock.sleep($0) }
+        setup.releaseIdleHandles = {}
+        let policy = setup
+        let budget = AssemblyRetryBudget(policy: policy)
+        func startChild() -> Task<Int, any Error> {
+            Task {
+                let attempts = OSAllocatedUnfairLock(initialState: 0)
+                return try await AssemblyRetry.run(policy: policy, budget: budget) {
+                    let count = attempts.withLock { $0 += 1; return $0 }
+                    if count == 1 { throw KaitoError.io(ETIMEDOUT) }
+                    return count
+                }
+            }
+        }
+        let first = startChild(), second = startChild()
+        await fulfillment(of: [waiting], timeout: 2)
+        clock.advance(.seconds(1))
+        let values = try await [first.value, second.value]
+        XCTAssertEqual(values, [2, 2])
+        XCTAssertEqual(budget.remainingSleep, .zero)
+    }
+
     func testAssemblyFailureIsPreservedAndNeverRetriedEvenWhenWrapped() async throws {
         let original = KaitoError.io(ESTALE)
         let failure = AssemblyFailure(failures: [.init(relativePath: "inner.zip", url: url, error: original)],
