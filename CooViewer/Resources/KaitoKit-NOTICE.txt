@@ -1,6 +1,15 @@
+対象ファイル: Sources/KaitoKit/Text/ThaiAnnotationPairs.swift
+生成元: Unicode CLDR 48 common/annotations/th.xml (https://github.com/unicode-org/cldr/blob/release-48/common/annotations/th.xml)
+Copyright © 1991–2025 Unicode, Inc. 隣接するタイ文字対の有無を集計。適用ライセンス: 下記 Unicode License v3。
+
 対象ファイル: Sources/KaitoKit/Text/LanguageExemplars.swift
 生成元: Unicode CLDR (https://github.com/unicode-org/cldr/tree/main/common/main)、取得日 2026-09-14
 主・補助文字集合を加工したデータ。適用ライセンス: Unicode License v3。
+Sources/KaitoKit/Text/NameEncodingScorer.swift のキリル文字の語頭表には、
+Unicode CLDR 48 の common/annotations (https://github.com/unicode-org/cldr/tree/release-48/common/annotations) と、
+国連『世界人権宣言』の翻訳 (https://www.ohchr.org/en/human-rights/universal-declaration/translations)、
+NLTK udhr2 公開資料 (https://github.com/nltk/nltk_data/blob/gh-pages/DATASET-LICENSES.md) の語頭の集計を使用した。
+NameEncodingHebrewLanguageModelData.swift のヘブライ語とキリル文字25言語の集計も同じ udhr2 に基づく。
 以下は配布元 inbox/cldr/LICENSE の全文です。
 
 COPYRIGHT AND PERMISSION NOTICE
