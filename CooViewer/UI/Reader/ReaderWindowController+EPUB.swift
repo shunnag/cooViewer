@@ -940,25 +940,20 @@ extension ReaderWindowController: EPUBReaderViewDelegate {
     private func handleEPUBKeyEvent(_ event: NSEvent) -> Bool {
         // ⌘付きはメニューのキーイクイバレントに任せる(+Input.swift と同じ)
         guard !event.modifierFlags.contains(.command) else { return false }
-        guard let character = event.charactersIgnoringModifiers?.first else {
-            return false
-        }
         // サムネイルオーバーレイ表示中の Esc は一覧を閉じる(画像本の
         // handleKeyEvent と同じ特例。Esc は未割当で resolveKey には載らないため
         // ここで先取りしないと WKWebView へ抜けてビープする。監査 #3)
-        if isThumbnailOverlayVisible, character == "\u{1B}" {
+        if isThumbnailOverlayVisible, event.charactersIgnoringModifiers == "\u{1B}" {
             hideThumbnailOverlay()
             return true
         }
-        let modifiers = LegacyModifier.encode(keyEvent: event)
         // EPUB にフィットモードの概念はない。探索順は [keyMode2, keyNormal]
         // (fitMode 1 と同じ): PageUp/PageDown/Home/End/↑↓ の既定バインドは
         // Mode2 側にしか無く、keyNormal だけでは一切届かない。スクロール
         // 閲覧系(Mode2)の割当がリフローの操作感に最も近い。
         // readsFromLeft は実効綴じ方向(コレクション文脈ではコレクション設定)
         guard let binding = bindings.resolveKey(
-            character: character, modifiers: modifiers,
-            fitMode: 1, readsFromLeft: epubInputReadsFromLeft),
+            event: event, fitMode: 1, readsFromLeft: epubInputReadsFromLeft),
             let action = binding.action else { return false }
         if performEPUB(action, value: binding.value, leftHalf: nil) { return true }
         // 割当はあるが EPUB では非対応: フォーカス位置(WKWebView か

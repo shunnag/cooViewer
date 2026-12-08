@@ -35,15 +35,12 @@ extension ReaderWindowController {
         let preview = openingVolumeView.flatMap { $0.ownsPageInput ? $0 : nil }
         guard book != nil || preview != nil else { return false }
         guard !event.modifierFlags.contains(.command) else { return false }
-        guard let character = event.charactersIgnoringModifiers?.first else { return false }
-        let modifiers = LegacyModifier.encode(keyEvent: event)
-        if isThumbnailOverlayVisible, character == "\u{1B}" {
+        if isThumbnailOverlayVisible, event.charactersIgnoringModifiers == "\u{1B}" {
             hideThumbnailOverlay()  // Esc で閉じる
             return true
         }
         guard let binding = bindings.resolveKey(
-            character: character, modifiers: modifiers,
-            fitMode: fitModeNumber, readsFromLeft: preview?.readsFromLeft ?? readsFromLeft),
+            event: event, fitMode: fitModeNumber, readsFromLeft: preview?.readsFromLeft ?? readsFromLeft),
             let action = binding.action else { return false }
         if let preview {
             switch action {

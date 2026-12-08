@@ -6,6 +6,28 @@ final class BindingTests: XCTestCase {
     private let bindings = BindingConfiguration.builtInDefaults
     private let leftArrow = Character(UnicodeScalar(NSLeftArrowFunctionKey)!)
 
+    @MainActor
+    func testKanaTypingResolvesLetterKeysAfterExplicitCharacterBindings() throws {
+        func event(_ characters: String, _ code: UInt16, flags: NSEvent.ModifierFlags = []) throws -> NSEvent {
+            try XCTUnwrap(.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
+                timestamp: 0, windowNumber: 0, context: nil, characters: characters,
+                charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code))
+        }
+        for (kana, code, roman) in [("つ", UInt16(6), "z"), ("さ", 7, "x"), ("そ", 8, "c"), ("し", 2, "d")] {
+            let key = try event(kana, code)
+            let expected = bindings.resolveKey(character: Character(roman), modifiers: 0, fitMode: 0, readsFromLeft: false)
+            XCTAssertEqual(bindings.resolveKey(event: key, fitMode: 0, readsFromLeft: false, kanaTyping: { true }), expected)
+            XCTAssertNil(bindings.resolveKey(event: key, fitMode: 0, readsFromLeft: false, kanaTyping: { false }))
+        }
+        let shifted = try event("っ", 6, flags: .shift)
+        XCTAssertEqual(bindings.resolveKey(event: shifted, fitMode: 0, readsFromLeft: false, kanaTyping: { true })?.action, .halfNextPage)
+        var custom = bindings
+        let explicit = KeyBinding(legacyActionNumber: 3, key: "つ", modifiers: 0, value: nil, switchAction: false)
+        custom.keyNormal.insert(explicit, at: 0)
+        XCTAssertEqual(custom.resolveKey(event: try event("つ", 6), fitMode: 0, readsFromLeft: false,
+                                        kanaTyping: { XCTFail("explicit binding must win"); return false }), explicit)
+    }
+
     /// 微動でクリックを失わない救済は中・サイドボタンだけに適用する(設計書 §2.4)。
     func testDragFallsBackToClickOnlyForMiddleAndSideButtons() {
         for button in [0, 1] {

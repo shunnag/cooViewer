@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 
 /// 修飾キーの符号化(仕様書 §5.2)。旧実装の整数加算方式と互換。
 enum LegacyModifier {
@@ -111,6 +112,35 @@ struct BindingConfiguration: Sendable {
             }
         }
         return nil
+    }
+
+    // The letter legends on a Japanese JIS keyboard use these macOS virtual key codes.
+    private static let romanLetters: [UInt16: Character] = [
+        12: "q", 13: "w", 14: "e", 15: "r", 17: "t", 16: "y", 32: "u", 34: "i", 31: "o", 35: "p",
+        0: "a", 1: "s", 2: "d", 3: "f", 5: "g", 4: "h", 38: "j", 40: "k", 37: "l",
+        6: "z", 7: "x", 8: "c", 9: "v", 11: "b", 45: "n", 46: "m"
+    ]
+
+    @MainActor
+    static func usesKanaTyping() -> Bool {
+        guard let source = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
+              let property = TISGetInputSourceProperty(source, kTISPropertyInputSourceID) else { return false }
+        let identifier = Unmanaged<CFString>.fromOpaque(property).takeUnretainedValue() as String
+        return identifier.hasPrefix("com.apple.inputmethod.Kotoeri.KanaTyping.")
+    }
+
+    @MainActor
+    func resolveKey(event: NSEvent, fitMode: Int, readsFromLeft: Bool,
+                    kanaTyping: @MainActor () -> Bool = BindingConfiguration.usesKanaTyping) -> KeyBinding? {
+        let character = event.charactersIgnoringModifiers?.first
+        let modifiers = LegacyModifier.encode(keyEvent: event)
+        if let character, let binding = resolveKey(character: character, modifiers: modifiers,
+                                                  fitMode: fitMode, readsFromLeft: readsFromLeft) {
+            return binding
+        }
+        guard character?.isASCII != true, let letter = Self.romanLetters[event.keyCode], kanaTyping() else { return nil }
+        let roman = event.modifierFlags.contains(.shift) ? Character(letter.uppercased()) : letter
+        return resolveKey(character: roman, modifiers: modifiers, fitMode: fitMode, readsFromLeft: readsFromLeft)
     }
 
     func resolveMouse(button: Int, modifiers: Int,
