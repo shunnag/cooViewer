@@ -21,7 +21,7 @@ import PrintAppearanceKit
 ///   表示のページ(券が表示か、券のないルーペ)は、1 の前にヘッダだけを読み、そのページの作業域をエンジンの
 ///   キューで予約する。確保をデコードの裏で済ませ、ページが待たずに処理を始められるようにする。
 ///
-/// 未処理の画素を返すのは決定的な素通し(prepare の判定と、CPU の経路でも断られたページ)だけ。
+/// 未処理の画素を返すのは決定的な素通し(prepare の判定と、網点の処理予算を超えたページ)だけ。
 /// GPU の失敗・作業域の不足・取り消し・間引き・辞退は例外のまま返す(キャッシュのタグの下に未処理の画素を
 /// 入れないため。超解像のディスクキャッシュのキーにもタグが入る)。
 ///
@@ -136,7 +136,7 @@ enum PageImageDecoding {
         do {
             gray = try await service.process(page, request: request)
         } catch PrintAppearanceError.unsupportedPage {
-            // CPU の厳密な経路でも断られたページ(同じ入力なら常に断られる)は決定的な素通し: 切ったときと同じ画素
+            // 網点の処理予算などで断られたページ(同じ入力なら常に断られる)は決定的な素通し: 切ったときと同じ画素
             return .unchanged(try await PrefetchDecodeGate.run {
                 try ImageDecoding.decode(data, maxPixelSize: maxPixelSize,
                                         displayTarget: PageRequestIntent.displayColorTarget)

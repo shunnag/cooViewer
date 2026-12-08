@@ -103,32 +103,24 @@ actor ImageResampler {
     private let upscaleOverride: (@Sendable (CGImage, CGSize) -> CGImage?)?
     private let superResolver: MLSuperResolver
 
-    /// GPU/CPU の重い画像処理は actor の外で実行し、前景の cached / displayImage / stats /
-    /// メモリ圧迫処理が背景の先行リサンプルで詰まらないようにする。
-    /// 表示・ルーペの要求は userInitiated のキューで実行する
-    private static let workQueue = DispatchQueue(
-        label: "jp.coo.cooViewer.imageResampler.work",
-        qos: .userInitiated,
-        attributes: .concurrent
-    )
-    /// 先読み(.prefetch)の要求は utility のキューで実行する。省エネを前提にした先行リサンプル
-    /// (設計書 §5)を、表示と同じ優先度で性能コアへ載せないため。処理の開始時点で表示要求が
-    /// 合流済み(昇格済み)なら表示側のキューを使う
-    private static let prefetchWorkQueue = DispatchQueue(
-        label: "jp.coo.cooViewer.imageResampler.prefetch",
-        qos: .utility,
-        attributes: .concurrent
-    )
+    /// 同期の Metal/CG 待ちは協調スレッドの外へ置く。QoS は各要求の処理単位で指定し、
+    /// 先読みへ表示が合流しても、同じ処理を一度だけ続ける。
+    private static let workQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "jp.coo.cooViewer.imageResampler.work"
+        return queue
+    }()
 
     private nonisolated static func runOffActor<T: Sendable>(
-        priority: SRJobPriority,
+        request: SRJobRequest,
         _ work: @escaping @Sendable () -> T
     ) async -> T {
-        let queue = priority == .prefetch ? prefetchWorkQueue : workQueue
+        let operation = BlockOperation()
+        request.bind(operation)
+        defer { request.unbind(operation) }
         return await withCheckedContinuation { continuation in
-            queue.async {
-                continuation.resume(returning: work())
-            }
+            operation.addExecutionBlock { continuation.resume(returning: work()) }
+            workQueue.addOperation(operation)
         }
     }
 
@@ -330,7 +322,7 @@ actor ImageResampler {
         if target.matches(image) { return image }
         let key = "\(cacheKey)|\(image.width)x\(image.height)|display|src-cs:\(image.colorSpace.map(DisplayColorTarget.identity) ?? "none")|cs:\(target.identity)"
         if let hit = touch(key) { return hit }
-        guard let result = await Self.runOffActor(priority: .display, { target.converted(image) })
+        guard let result = await Self.runOffActor(request: SRJobRequest(priority: .display), { target.converted(image) })
         else { return nil }
         if let hit = touch(key) { return hit }
         insert(result, for: key)
@@ -399,7 +391,7 @@ actor ImageResampler {
         let lanczosInstance = !isUpscale && (width != source.width || height != source.height) ? ensureLanczos() : nil
         let upscaleOverride = self.upscaleOverride
 
-        let (result, resizeCacheable): (CGImage?, Bool) = await Self.runOffActor(priority: request.priority) {
+        let (result, resizeCacheable): (CGImage?, Bool) = await Self.runOffActor(request: request) {
             var rendered: CGImage?
             var cacheable = true
             if width == source.width, height == source.height {
@@ -625,7 +617,7 @@ actor ImageResampler {
         let requestedML = level == .strong || level == .maximum
         let noiseOverride = self.noiseReductionOverride
         let reducerInstance = noiseOverride == nil ? ensureNoiseReducer() : nil
-        let reduced: CGImage? = await Self.runOffActor(priority: request.priority) {
+        let reduced: CGImage? = await Self.runOffActor(request: request) {
             if let noiseOverride { return noiseOverride(image, level) }
             return reducerInstance?.reduce(image, level: level)
         }

@@ -31,17 +31,38 @@ struct DescreenResult {
     var q3Touched = 0
 }
 
-/// パス 1 のピークの総数がページの予算(タイル数 × DetectorA.maxMeanPeaksPerTile)を超えた
-/// (cooViewer-yu91。設計書 §5)。検出は CPU と GPU の経路で同じなので、どちらの経路でも同じページで起きる。
-/// PrintAppearanceEngine が unsupportedPage(決定的な素通し)に直して投げ、GPU の失敗には数えず、
-/// CPU の経路でも処理し直さない
-struct PeakBudgetExceeded: Error {
-    /// 断った時点までに書いたピークの数(予算を超えたチャンクまでの分)
-    let peaks: Int
-    let budget: Int
+/// 各タイルのピーク数 n の二乗和は、隣接タイル同士の総当たりの上限にもなる
+/// (2ab ≤ a²+b²、隣接は最大8枚)。ピーク表の大きさと照合の仕事量を別々に制限する。
+struct PagePeakBudget {
+    static let maximumPeaks = 1_048_576
+    static let maximumSquaredPeaks = 33_554_432
+    let peakLimit: Int
+    let matchingLimit: Int
+    private(set) var squaredPeaks = 0
+
+    init(tiles: Int) {
+        peakLimit = min(tiles * DetectorA.maxMeanPeaksPerTile, Self.maximumPeaks)
+        // 小さな画像では既存の境界付近の網点、大きな画像では通常の 16 MP の全面網点を通す。
+        matchingLimit = min(Self.maximumSquaredPeaks, max(8_388_608, tiles * 64 * 64))
+    }
+
+    mutating func record(count: Int) { squaredPeaks += count * count }
+
+    func check(total: Int) throws {
+        if total > peakLimit { throw PeakBudgetExceeded.count(total, peakLimit) }
+        if squaredPeaks > matchingLimit { throw PeakBudgetExceeded.matchingWork }
+    }
+}
+
+enum PeakBudgetExceeded: Error {
+    case count(Int, Int)
+    case matchingWork
 
     var declined: PrintAppearanceError {
-        .unsupportedPage("網点のピークが多すぎる(\(peaks) 個、上限 \(budget) 個)")
+        switch self {
+        case let .count(peaks, limit): .unsupportedPage("網点のピークが多すぎる(\(peaks) 個、上限 \(limit) 個)")
+        case .matchingWork: .unsupportedPage("網点の照合量がページの上限を超えた")
+        }
     }
 }
 
@@ -436,10 +457,10 @@ final class Descreener {
         // ページ全体のピークの予算(cooViewer-yu91。設計書 §5)。両方の経路がチャンクの検出を書き終えるたびに
         // 確かめるので、断るまでに表へ書くピークは予算 + 1 チャンク分(K × DetectorA.maxPeaksPerTile)に収まる。
         // 総数は増えるだけなので、途中で断っても最後に確かめるのと同じページを断る
-        let budget = T * DetectorA.maxMeanPeaksPerTile
-        func checkPeakBudget() throws {
-            let peaks = table.count
-            if peaks > budget { throw PeakBudgetExceeded(peaks: peaks, budget: budget) }
+        var budget = PagePeakBudget(tiles: T)
+        func checkPeakBudget(_ chunk: Range<Int>) throws {
+            for tile in chunk { budget.record(count: table.count(in: tile)) }
+            try budget.check(total: table.count)
         }
         if !opts.prefilter {
             // CPU のみ: 各作業者がタイルを解析してその場で検出する(スペクトルを保持しない)。
@@ -458,7 +479,7 @@ final class Descreener {
                         table.put(tile: ti, w.peakList)
                     }
                 }
-                try checkPeakBudget()
+                try checkPeakBudget(first..<(first + n))
                 start += n
             }
             return try table.finishPass1()
@@ -489,7 +510,7 @@ final class Descreener {
                 throw PrintAppearanceError.gpuFailed("候補の絞り込みが顕著さの条件を満たさないビンを通した")
             }
             // 断ったタイルがあると数が CPU の判定と合わないので、予算は GPU の結果を確かめた後に見る
-            try checkPeakBudget()
+            try checkPeakBudget(c.start..<(c.start + c.n))
         }
         // チャンクごとに CPU がスペクトルを書き、GPU が絞り込む。2 面を交互に使い、次のチャンクの解析と
         // 前のチャンクの検出を重ねる

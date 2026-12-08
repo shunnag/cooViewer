@@ -105,6 +105,9 @@ final class FlatLists<Element: BitwiseCopyable> {
         return true
     }
 
+    /// この slot を書く作業者が完了した後に読む。
+    func count(in slot: Int) -> Int { counts.pointer[slot] }
+
     /// 全部の put の後に呼ぶ。put が確保に失敗していたら投げる
     func finish() throws -> FlatListsView<Element> {
         if failed { throw PrintAppearanceError.allocationFailed("作業域(列)") }
@@ -138,10 +141,11 @@ final class PeakTable {
 
     /// この回に書いたピークの数(ページ全体の予算の判定用。put の並列の呼び出しが終わってから読む)
     var count: Int { lists.total }
+    func count(in tile: Int) -> Int { lists.count(in: tile) }
 
     /// tiles 個の空の列から始める(仮想の大きさだけ取る。1 タイルあたり 48 個を見込み、足りなければ伸ばす)
     func begin(tiles: Int) throws {
-        try lists.begin(slots: tiles, expected: tiles * 48)
+        try lists.begin(slots: tiles, expected: min(tiles * 48, PagePeakBudget.maximumPeaks))
     }
 
     /// タイルの検出の列を書く。並列に呼べる

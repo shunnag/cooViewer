@@ -8,17 +8,39 @@ enum SRJobPriority: Sendable {
 /// 合流した表示要求は、進行中の先読みを同じ計算のまま昇格させる(設計書 §5、§7.3)。
 final class SRJobRequest: Sendable {
     let id = UUID()
-    private let intent: OSAllocatedUnfairLock<SRJobPriority>
+    private struct State {
+        var priority: SRJobPriority
+        var operation: BlockOperation?
+    }
+    private let state: OSAllocatedUnfairLock<State>
 
     init(priority: SRJobPriority = .display) {
-        intent = OSAllocatedUnfairLock(initialState: priority)
+        state = OSAllocatedUnfairLock(initialState: State(priority: priority))
     }
 
-    var priority: SRJobPriority { intent.withLock { $0 } }
+    var priority: SRJobPriority { state.withLock { $0.priority } }
 
-    func promote() { intent.withLock { $0 = .display } }
+    func promote() { setPriority(.display) }
 
-    func setPriority(_ priority: SRJobPriority) { intent.withLock { $0 = priority } }
+    func setPriority(_ priority: SRJobPriority) {
+        state.withLock {
+            $0.priority = priority
+            $0.operation?.qualityOfService = priority == .display ? .userInitiated : .utility
+        }
+    }
+
+    // Foundation は待機中・実行中の Operation の QoS 変更を実行スレッドにも反映する。
+    func bind(_ operation: BlockOperation) {
+        state.withLock {
+            operation.qualityOfService = $0.priority == .display ? .userInitiated : .utility
+            $0.operation = operation
+        }
+    }
+
+    func unbind(_ operation: BlockOperation) {
+        state.withLock { if $0.operation === operation { $0.operation = nil } }
+    }
+
 }
 
 /// タイル境界だけで実行権を渡し、表示の全タイルが終わるまで先読みを待たせる(設計書 §5)。
