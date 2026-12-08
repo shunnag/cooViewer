@@ -8,7 +8,7 @@ import Washi
 /// 画像だけのフォルダは従来どおり FolderSource が担い(並列ロード維持)、
 /// 書庫/PDF を含むフォルダのみ本 actor が包む(BookSourceFactory が振り分け)。
 /// 旧仕様どおり、ネスト書庫を含む本は日付ソート不可(canSortByDate 規則)。
-actor NestedFolderSource: BookSource {
+actor NestedFolderSource: ArchiveThumbnailOrdering {
     nonisolated let url: URL
     private let folder: FolderSource
     nonisolated let unlocker: NestedUnlocker
@@ -18,6 +18,13 @@ actor NestedFolderSource: BookSource {
     private let retryPolicy: AssemblyRetryPolicy
 
     nonisolated func prefetchVolumeKey(for entry: PageEntry) -> Int { entry.id / Self.nestedIDStride }
+
+    /// 一覧の id は候補の序数を保持する。不変の候補列だけを読み、表示 actor は待たない。
+    nonisolated func isArchivePage(_ entry: PageEntry) -> Bool {
+        let index = prefetchVolumeKey(for: entry) - 1
+        guard entry.unreadableVolume == nil, folder.nestedBookCandidates.indices.contains(index) else { return false }
+        return SupportedTypes.isArchive(folder.nestedBookCandidates[index].fileURL)
+    }
 
     nonisolated var supportsDateSort: Bool { false }
     /// フォルダ画像はゲート制御下で並列。子(書庫/PDF)が全員「いまの状態で
@@ -29,6 +36,20 @@ actor NestedFolderSource: BookSource {
             }
         }
         return true
+    }
+
+    func serialThumbnailOrder(for ids: [Int]) async -> [Int]? {
+        var buckets: [Int: [Int]] = [:]
+        for id in ids {
+            if case .child(let index, let entry) = locations[id] { buckets[index, default: []].append(entry.id) }
+        }
+        let targets = buckets.compactMap { index, pageIDs in
+            (children[index] as? any ArchiveThumbnailOrdering).map { ($0, pageIDs) }
+        }
+        for (child, pageIDs) in targets where await child.serialThumbnailOrder(for: pageIDs) != nil {
+            return ids.sorted()
+        }
+        return nil
     }
 
     func currentlySupportsParallelPageLoads(forEntryIDs ids: [Int]) async -> Bool {

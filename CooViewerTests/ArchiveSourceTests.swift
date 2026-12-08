@@ -1585,6 +1585,35 @@ final class ArchiveSourceTests: XCTestCase {
         XCTAssertNil(demand)
     }
 
+    func testCollectionDemandIsCachedAndTracksStoredUnknownSizes() async throws {
+        let known = SpoolEngineProbe(declaredSizes: [8, 16, 24])
+        let knownSource = try Self.spoolSource(groups: [0, 0, 0], probe: known)
+        let declared = await knownSource.totalSpoolDemand()
+        XCTAssertEqual(declared, 48)
+        let initialLookups = known.state.withLock { $0.sizeLookups }
+        XCTAssertGreaterThanOrEqual(initialLookups, 3)
+        for _ in 0..<20 { _ = await knownSource.totalSpoolDemand() }
+        XCTAssertEqual(known.state.withLock { $0.sizeLookups }, initialLookups)
+
+        let probe = SpoolEngineProbe(declaredSizes: [nil, 8, 8])
+        let source = try Self.spoolSource(groups: [0, 0, 0], probe: probe)
+        let unknown = await source.totalSpoolDemand()
+        XCTAssertNil(unknown)
+        let lookups = probe.state.withLock { $0.sizeLookups }
+        for _ in 0..<20 { _ = await source.totalSpoolDemand() }
+        XCTAssertEqual(probe.state.withLock { $0.sizeLookups }, lookups)
+        await source.beginSpooling(sizeLimit: 64 << 20)
+        await source.waitForSpoolCompletion()
+        let actual = await source.totalSpoolDemand()
+        XCTAssertEqual(actual, Int64(probe.data.count * 3))
+        let completeLookups = probe.state.withLock { $0.sizeLookups }
+        for _ in 0..<20 { _ = await source.totalSpoolDemand() }
+        XCTAssertEqual(probe.state.withLock { $0.sizeLookups }, completeLookups)
+        await source.discardSpool()
+        let discarded = await source.totalSpoolDemand()
+        XCTAssertNil(discarded)
+    }
+
     func testTinyBudgetDoesNotStartPrefixSpool() async throws {
         for sizes: [Int64?] in [[1024, 1024], [nil, nil]] {
             let probe = SpoolEngineProbe(declaredSizes: sizes)
@@ -2388,6 +2417,7 @@ final class NestedArchiveTests: XCTestCase {
 final class SpoolEngineProbe: Sendable {
     struct State: Sendable {
         var reopenCalls = 0
+        var sizeLookups = 0
         var primaryReads: [Int32] = []
         var primaryReadSpoolCounts: [Int] = []
         var spoolReads: [Int32] = []
@@ -2470,7 +2500,8 @@ final class SpoolTestArchiveEngine: ArchiveEngine {
     func numberOfEntries() -> Int32 { Int32(groups.count) }
     func name(ofEntry index: Int32) -> String? { "page-\(index).\(probe.fileExtension)" }
     func uncompressedSize(ofEntry index: Int32) -> Int64 {
-        probe.declaredSizes?[Int(index)] ?? Int64(probe.data.count)
+        probe.state.withLock { $0.sizeLookups += 1 }
+        return probe.declaredSizes?[Int(index)] ?? Int64(probe.data.count)
     }
     func entryHasSize(_ index: Int32) -> Bool {
         guard let sizes = probe.declaredSizes else { return true }

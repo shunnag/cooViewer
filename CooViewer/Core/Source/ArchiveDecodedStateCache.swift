@@ -32,35 +32,38 @@ actor ArchiveDecodedStateCache {
 
     /// 呼び出し側の所有寿命を延ばさずに利用を記録する。
     /// utility タスクが actor 待機中に強参照を握って deinit を遅延させるレースを防ぐ。
-    nonisolated func scheduleRecordUse(_ owner: any ArchiveDecodedStateOwner) {
+    nonisolated func scheduleRecordUse(_ owner: any ArchiveDecodedStateOwner, background: Bool = false) {
         let reference = Reference(owner)
         let key = ObjectIdentifier(owner)
         Task.detached(priority: .utility) {
-            await self.recordUse(reference: reference, key: key)
+            await self.recordUse(reference: reference, key: key, background: background)
         }
     }
 
-    func recordUse(_ owner: any ArchiveDecodedStateOwner) async {
-        await recordUse(reference: Reference(owner), key: ObjectIdentifier(owner))
+    func recordUse(_ owner: any ArchiveDecodedStateOwner, background: Bool = false) async {
+        await recordUse(reference: Reference(owner), key: ObjectIdentifier(owner), background: background)
     }
 
-    private func recordUse(reference: Reference, key: ObjectIdentifier) async {
+    private func recordUse(reference: Reference, key: ObjectIdentifier, background: Bool) async {
         guard reference.owner != nil else { return }
         order.removeAll { key in
             guard owners[key]?.owner == nil else { return false }
             owners[key] = nil
             return true
         }
+        // 隣巻の準備は既存の読書順を変えない。空きがなければ、読書中の巻より先に隣の復号器を手放す。
+        if background, owners[key] != nil { return }
         order.removeAll { $0 == key }
         owners[key] = reference
-        order.append(key)
+        if background { order.insert(key, at: 0) }
+        else { order.append(key) }
         // 忙しい本しかないときも一巡で戻る。次の利用完了で再び解放を試す。
         var attempts = order.count
         while order.count > limit, attempts > 0 {
             attempts -= 1
             let candidate = order.removeFirst()
             // 古い本が全て使用中でも、今読んだ本の solid 状態を捨てない。
-            if candidate == key {
+            if candidate == key, !background {
                 order.append(candidate)
                 continue
             }
@@ -71,6 +74,8 @@ actor ArchiveDecodedStateCache {
                 owners[candidate] = reference
                 order.append(candidate)
             }
+            // いま再び使われ始めた隣巻は次の完了時に見直す。代わりに表示巻を追い出さない。
+            if background { break }
         }
     }
 }

@@ -18,7 +18,7 @@ import Washi
 /// (ArchiveSource/PDFSource/EPUBSource)を生成し、そのページを同じ本に取り込む
 /// (仕様書 §2.4 のネスト COImageLoader 相当)。ページの相対パスは
 /// 「書庫内パス/子の相対パス」になる。
-actor ArchiveSource: BookSource {
+actor ArchiveSource: ArchiveThumbnailOrdering {
     nonisolated let url: URL
     /// ヘッダ暗号化書庫(RAR5 -hp / 7z -mhe / StuffIt X 等)では解除前のみ nil(cooViewer-p2r1)。
     private var archive: (any ArchiveEngine)?
@@ -325,6 +325,10 @@ actor ArchiveSource: BookSource {
 
     /// 先読み窓に含まれるページだけの並列可否(cooViewer-3ntn)。
     /// solid 書庫でも該当ページがスプール済み、または並列可能なネスト子に属するなら並列ロードを許可する。
+    func serialThumbnailOrder(for ids: [Int]) async -> [Int]? {
+        await currentlySupportsParallelPageLoads(forEntryIDs: ids) ? nil : ids.sorted()
+    }
+
     func currentlySupportsParallelPageLoads(forEntryIDs ids: [Int]) async -> Bool {
         guard !ids.isEmpty else { return await currentlySupportsParallelPageLoads() }
         var childBuckets: [Int: [Int]] = [:]
@@ -1078,13 +1082,13 @@ actor ArchiveSource: BookSource {
         return archive.contents(ofEntry: index)
     }
 
-    private func touchDecodedState() {
+    private func touchDecodedState(background: Bool = false) {
         // スプール済みの子も生データを持つ間は解放対象にし、最大 64 MiB を寿命まで保持しない(cooViewer-wlwp)。
         // 予算停止で保持した位置付きのスプール復号器も同じ冊数上限に数え、本の寿命まで残さない(cooViewer-puk8、設計書 §5)。
         guard primaryHasDecodedState || !extractors.isEmpty || !recentRawData.isEmpty
                 || spoolWorker != nil else { return }
         // 解放候補の別の子が同期展開中でも表示完了を並べず、強参照で deinit も遅らせない。
-        ArchiveDecodedStateCache.shared.scheduleRecordUse(self)
+        ArchiveDecodedStateCache.shared.scheduleRecordUse(self, background: background)
     }
 
     // solid の巻き戻しを避けるため、表示後のアニメ判定へ渡す生データを短期間保持する(cooViewer-wlwp)。
@@ -1588,6 +1592,7 @@ actor ArchiveSource: BookSource {
             self.parallelMode = Self.computeParallelMode(
                 archive: opened.archive, images: opened.enumerated.images,
                 fileExtension: hasSyntheticURL ? (url.path as NSString).pathExtension : url.pathExtension)
+            collectionDemand = nil
             self.password = password
             self.primaryHasDecodedState = probe != nil
             self.primaryCursor = probe.map { Int($0) + 1 }
@@ -1620,6 +1625,7 @@ actor ArchiveSource: BookSource {
         } catch {
             return PasswordCheck.classifyProbeFailure(error)
         }
+        collectionDemand = nil
         self.password = password
         recentRawData.removeAll()
         // ネストした子の解除でも再利用できるよう記録する
@@ -1809,7 +1815,7 @@ actor ArchiveSource: BookSource {
                 // 予算停止の後に上限がその場で上がっていれば、同じ復号器のまま続きを走査する。
                 order = await self?.continueOrFinishSpooling(generation, budgetStopped: budgetStopped)
             }
-            await self?.touchDecodedState()
+            await self?.touchDecodedState(background: !interactive)
             await gate.release()
             writerPool?.releaseWriter(generation)
         }
@@ -1984,7 +1990,10 @@ actor ArchiveSource: BookSource {
         // discard 後の古い結果だけは、新しいスプールへ書き戻さない(設計書 §5)。
         guard directory == spoolDirectory else { return false }
         let active = generation == spoolGeneration && spoolIsActive && !Task.isCancelled
-        if case .stored(_, let bytes) = outcome, spooledIDs.insert(id).inserted { spooledBytes += bytes }
+        if case .stored(_, let bytes) = outcome, spooledIDs.insert(id).inserted {
+            spooledBytes += bytes
+            recordSpoolDemand(id, actual: bytes)
+        }
         let storedBytes = spooledBytes
         spoolReservation.withLock { $0.bytes = storedBytes; $0.inFlight = 0 }
         guard active else { return false }
@@ -1997,7 +2006,7 @@ actor ArchiveSource: BookSource {
         case .stored(let data, _):
             spoolWaiters.resume(id, data: data)
         case .skipped:
-            skippedSpoolIDs.insert(id)
+            if skippedSpoolIDs.insert(id).inserted { recordSpoolDemand(id, actual: 0) }
             spoolWaiters.resume(id)
         case .failed:
             spoolWaiters.resume(id)
@@ -2053,6 +2062,7 @@ actor ArchiveSource: BookSource {
         spoolDirectory = nil
         spooledIDs.removeAll()
         skippedSpoolIDs.removeAll()
+        collectionDemand = nil
         spooledBytes = 0
         spoolReservation.withLock { $0.bytes = 0; $0.finished = false }
         recentRawData.removeAll()
@@ -2090,8 +2100,7 @@ actor ArchiveSource: BookSource {
             if keepWorkerForResume, case .serial = parallelMode, spoolWorker != nil,
                spoolOrder.indices.contains(spoolOrderPosition) {
                 spoolWorkerCursor = spoolOrder[spoolOrderPosition]
-                // 表示されない合本の隣巻も、保持した復号器をアイドル冊数の追い出し対象に載せる。
-                touchDecodedState()
+                // ゲート解放前に読書中/背景を区別してアイドル冊数の追い出し対象に載せる。
             } else {
                 spoolWorker = nil
                 spoolWorkerCursor = nil
@@ -2168,25 +2177,44 @@ actor ArchiveSource: BookSource {
         return cost <= remaining
     }
 
-    func spoolDemandBytes() -> Int64? {
-        guard let archive else { return 0 }
-        let overhead: Int64 = spoolEncrypted || headerLocked || archive.isEncrypted() || password != nil || contentIsSensitive ? 28 : 0
-        var result: Int64 = 0
-        for entry in outerImages where !spooledIDs.contains(entry.id) && !skippedSpoolIDs.contains(entry.id) {
-            let index = Int32(entry.id)
-            guard archive.entryHasSize(index) else { return nil }
-            let size = archive.uncompressedSize(ofEntry: index)
-            if size > Self.perPageDecodeSizeLimit { continue }
-            guard size >= 0, size + overhead <= Int64.max - result else { return nil }
-            result += size + overhead
-        }
-        return result
+    private struct SpoolDemand {
+        var knownBytes: Int64 = 0
+        var unknownEntries = 0
+        var total: Int64? { unknownEntries == 0 ? knownBytes : nil }
+    }
+    private var collectionDemand: SpoolDemand?
+
+    private func declaredSpoolBytes(_ id: Int, encrypted: Bool) -> Int64? {
+        let index = Int32(id)
+        guard let archive, archive.entryHasSize(index) else { return nil }
+        let size = archive.uncompressedSize(ofEntry: index)
+        guard size >= 0 else { return nil }
+        // 1冊のエントリ数は nestedIDStride 未満、各ページは perPageDecodeSizeLimit 以下。
+        return size > Self.perPageDecodeSizeLimit ? 0 : size + (encrypted ? 28 : 0)
     }
 
-    /// 書庫全体に実際に必要な容量。サイズ不明なら窓の残予算まで許す。
+    private func recordSpoolDemand(_ id: Int, actual: Int64) {
+        guard var demand = collectionDemand else { return }
+        if let declared = declaredSpoolBytes(id, encrypted: spoolEncrypted) { demand.knownBytes -= declared }
+        else { demand.unknownEntries -= 1 }
+        demand.knownBytes += actual
+        collectionDemand = demand
+    }
+
+    func spoolDemandBytes() -> Int64? { totalSpoolDemand().map { $0 - spooledBytes } }
+
+    /// 初回だけ全件を数え、保存や除外のたびに実サイズで更新する。表示通知からは定数時間で参照する。
     func totalSpoolDemand() -> Int64? {
-        guard let remaining = spoolDemandBytes(), remaining <= Int64.max - spooledBytes else { return nil }
-        return spooledBytes + remaining
+        if let collectionDemand { return collectionDemand.total }
+        guard let archive else { return 0 }
+        let encrypted = spoolEncrypted || headerLocked || archive.isEncrypted() || password != nil || contentIsSensitive
+        var demand = SpoolDemand(knownBytes: spooledBytes)
+        for entry in outerImages where !spooledIDs.contains(entry.id) && !skippedSpoolIDs.contains(entry.id) {
+            if let size = declaredSpoolBytes(entry.id, encrypted: encrypted) { demand.knownBytes += size }
+            else { demand.unknownEntries += 1 }
+        }
+        collectionDemand = demand
+        return demand.total
     }
 
     /// スプール完了を待つ(テスト・診断用)。一時停止時も取消し中の復号器の終了まで待つ。

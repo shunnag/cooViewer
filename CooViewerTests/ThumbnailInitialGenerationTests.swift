@@ -59,6 +59,40 @@ final class ThumbnailInitialGenerationTests: XCTestCase {
         await pending?.value
     }
 
+    func testSolidArchiveFillsVisibleCellsFirstAndRewindsAtMostOnce() async throws {
+        let root = try TestFixtures.makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let suite = "SolidThumbnailOrder-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let cache = ThumbnailCache(diskRoot: root, pressure: FixedMemoryPressure())
+        let model = ThumbnailOverlayModel(defaults: defaults, thumbnailCache: cache)
+        model.setCellSize(80, commit: false)
+        let probe = SpoolEngineProbe()
+        let groups = Array(repeating: Int32(0), count: 90)
+        let factory = ArchiveEngineFactory(openFile: { _, _, _ in nil }, openData: { _, _, _ in
+            SpoolTestArchiveEngine(groups: groups, probe: probe)
+        })
+        let source = try ArchiveSource(data: Data([0]), name: "solid.7z", nestingDepth: 0,
+            unlocker: NestedUnlocker(), persistenceKey: .file(path: "/solid-thumbnails.7z"), engineFactory: factory)
+        var snapshot = ThumbnailOverlayModel.Snapshot()
+        snapshot.entries = Array(try await source.entries().reversed())
+        snapshot.source = source
+        snapshot.bookKey = UUID().uuidString
+        snapshot.currentIndex = 44
+        snapshot.prefetchConcurrency = 3
+        model.updateViewport(CGSize(width: 300, height: 300))
+        model.present(snapshot: snapshot)
+        let visible = model.layout.groups(onScreen: model.screen).flatMap { $0 }.map { Int32(snapshot.entries[$0].id) }
+        await model.waitForPrefetch()
+        let reads = probe.state.withLock { $0.primaryReads }
+        XCTAssertGreaterThan(visible.count, 1)
+        XCTAssertGreaterThan(reads.count, visible.count)
+        XCTAssertEqual(Array(reads.prefix(visible.count)), visible.sorted())
+        XCTAssertEqual(Set(reads).count, reads.count)
+        XCTAssertLessThanOrEqual(zip(reads, reads.dropFirst()).filter { $1 < $0 }.count, 1)
+    }
+
     private func checkInitialGeneration(epub: Bool, anchor: Int) async throws {
         let root = try TestFixtures.makeTempDir()
         defer { try? FileManager.default.removeItem(at: root) }

@@ -102,7 +102,7 @@ final class Book {
     private var decodeTasks: [Int: Task<ImageLoadResult, Never>] = [:]
     private var isClosed = false
     private var lastDisplayCount = 1
-    private var lastReadingPosition: (volume: Int, forward: Bool, generation: Int)?
+    private var lastReadingPosition: (range: Range<Int>, forward: Bool, generation: Int, lookahead: Int)?
     // 復旧後の別 Book も同じソースを使うため、通知の連番はプロセス全体で共有する。
     private static var readingPositionSequence: UInt64 = 0
     /// 別 Book の表示更新も含め、遅着した保持要求で現在見開きを追い出さない(設計書 §7.3)。
@@ -827,16 +827,28 @@ final class Book {
         guard entries.indices.contains(currentIndex) else { return }
         let current = entries[currentIndex]
         let volume = source.prefetchVolumeKey(for: current)
-        if let lastReadingPosition, lastReadingPosition.volume == volume,
-           lastReadingPosition.forward == lastMoveForward, lastReadingPosition.generation == entriesGeneration { return }
-        lastReadingPosition = (volume, lastMoveForward, entriesGeneration)
+        let lookahead = max(1, lastMoveForward ? prefetchAhead : prefetchBehind)
+        if let lastReadingPosition, lastReadingPosition.range.contains(currentIndex),
+           lastReadingPosition.forward == lastMoveForward, lastReadingPosition.generation == entriesGeneration,
+           lastReadingPosition.lookahead == lookahead { return }
         // 今の巻だけを走査し、合本 actor や別の子を表示経路で待たない(cooViewer-tg48、設計書 §5)。
         var first = currentIndex
         var end = currentIndex + 1
         while first > 0, source.prefetchVolumeKey(for: entries[first - 1]) == volume { first -= 1 }
         while end < entries.count, source.prefetchVolumeKey(for: entries[end]) == volume { end += 1 }
-        let previous = first > 0 ? entries[first - 1] : nil
-        let next = end < entries.count ? entries[end] : nil
+        lastReadingPosition = (first..<end, lastMoveForward, entriesGeneration, lookahead)
+        var previous = first > 0 ? entries[first - 1] : nil
+        var next = end < entries.count ? entries[end] : nil
+        if let collection = source as? NestedFolderSource {
+            // ソート後の巻境界から設定ページ数だけを調べる。PDF 等を挟んでも列挙順へ戻さない。
+            if lastMoveForward {
+                let pages = entries[end...].prefix(lookahead)
+                next = pages.first(where: collection.isArchivePage)
+            } else {
+                let pages = entries[..<first].suffix(lookahead)
+                previous = pages.last(where: collection.isArchivePage)
+            }
+        }
         let source = source
         let forward = lastMoveForward
         Self.readingPositionSequence += 1

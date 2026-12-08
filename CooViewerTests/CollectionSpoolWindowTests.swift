@@ -773,6 +773,33 @@ final class CollectionSpoolWindowTests: XCTestCase {
     }
 
     /// 並び順(日付・シャッフル等)が子配列順と異なるときも、Book が渡す読書順の次巻をスプールする(cooViewer-fyn2)
+    func testBookLooksPastPDFsBySortedPageDistanceInBothDirections() async throws {
+        for forward in [true, false] {
+            let c = try await collection(6, pdfNeighbors: 3)
+            let sorted = [c.page(2), try pdfPage(c, "a"), try pdfPage(c, "b"), try pdfPage(c, "c"), c.page(5)]
+            let book = await MainActor.run {
+                let entries = forward ? sorted : Array(sorted.reversed()) + [c.page(1)]
+                let book = Book(source: c.source, prepared: .init(sortedEntries: entries, cacheKey: UUID().uuidString))
+                book.readMode = .rightToLeftSingle
+                book.prefetchAhead = 4
+                book.prefetchBehind = 4
+                if !forward {
+                    book.goTo(index: entries.count - 1)
+                    _ = book.moveHalfPrevious()
+                }
+                return book
+            }
+            _ = await book.currentSpread()
+            await c.source.beginBackgroundPreparation(spoolSizeLimit: 4 << 20)
+            let expected = await c.source.archiveChild(for: c.page(5))!
+            let deadline = ContinuousClock.now + .seconds(3)
+            while !expected.hasFinishedSpool && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+            let stats = await expected.spoolStats()
+            XCTAssertEqual(stats.spooled, 2)
+            await book.close().value
+        }
+    }
+
     func testNoteReadingPositionFollowsSortedReadingOrderNeighbor() async throws {
         let c = try await collection(5)
         // 巻 1 を読んでいるが、シャッフル等の読書順では次巻が巻 4(子配列順の巻 2 ではない)

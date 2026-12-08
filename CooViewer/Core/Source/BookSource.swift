@@ -189,3 +189,8 @@ extension BookSource {
     func layoutSinglePageIndices() async -> Set<Int> { [] }
     func archiveEngineKind(for entry: PageEntry) async -> ArchiveEngineKind? { nil }
 }
+
+/// solid 書庫のサムネイルを同じストリームの物理順に生成できるソース。並列読みが可能な窓は nil。
+protocol ArchiveThumbnailOrdering: BookSource {
+    func serialThumbnailOrder(for ids: [Int]) async -> [Int]?
+}
