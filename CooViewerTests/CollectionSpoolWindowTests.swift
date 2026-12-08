@@ -249,6 +249,47 @@ final class CollectionSpoolWindowTests: XCTestCase {
         XCTAssertEqual(c.probes[2].state.withLock { $0.primaryReads }, [0])
     }
 
+    func testLandingOnNeighborsActiveEntryKeepsItsSolidWorker() async throws {
+        let extracting = expectation(description: "the neighbor is decoding its first image")
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let once = OSAllocatedUnfairLock(initialState: false)
+        let c = try await collection(2) { child, entry in
+            if child == 1, entry == 0, once.withLock({ seen in
+                guard !seen else { return false }
+                seen = true
+                return true
+            }) {
+                extracting.fulfill()
+                _ = release.wait(timeout: .now() + 10)
+            }
+        }
+        await c.note(0)
+        await c.source.beginBackgroundPreparation(spoolSizeLimit: 4 << 20)
+        await fulfillment(of: [extracting], timeout: 3)
+        let next = await c.source.archiveChild(for: c.page(1))
+        let child = try XCTUnwrap(next)
+        await c.note(1)
+        let display = Task {
+            try await PageRequestIntent.$isDisplay.withValue(true) {
+                try await c.source.image(for: c.page(1), maxPixelSize: nil)
+            }
+        }
+        for _ in 0..<1_000 {
+            if await child.spoolWaiterCount == 1 { break }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        let waiters = await child.spoolWaiterCount
+        XCTAssertEqual(waiters, 1)
+        release.signal()
+        let image = try await display.value
+        XCTAssertEqual(image.width, 4)
+        _ = await c.source.waitForSpoolCompletion()
+        XCTAssertEqual(c.probes[1].state.withLock { $0.reopenCalls }, 1)
+        XCTAssertEqual(c.probes[1].state.withLock { $0.spoolReads }, [0, 1])
+        XCTAssertEqual(c.probes[1].state.withLock { $0.primaryReads }, [])
+    }
+
     func testWindowSweepsAreSequentialCurrentFirst() async throws {
         let started = expectation(description: "現在の子を停止")
         let release = DispatchSemaphore(value: 0)

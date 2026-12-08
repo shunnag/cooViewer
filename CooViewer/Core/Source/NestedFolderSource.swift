@@ -533,7 +533,7 @@ actor NestedFolderSource: ArchiveThumbnailOrdering {
         switch location(for: entry.id) {
         case .child(let sourceIndex, let childEntry):
             let child = children[sourceIndex]
-            await prepareDisplayChild(at: sourceIndex)
+            await prepareDisplayChild(at: sourceIndex, entry: childEntry)
             // 合本の開始・登録を通さず子だけが表示スプールを始めることを防ぐ。
             return try await PageRequestIntent.$isDisplay.withValue(false) {
                 try await child.image(for: childEntry, maxPixelSize: maxPixelSize)
@@ -548,7 +548,7 @@ actor NestedFolderSource: ArchiveThumbnailOrdering {
     func loupeImage(for entry: PageEntry, pixelScale: CGFloat) async throws -> CGImage {
         if case .child(let sourceIndex, let childEntry) = location(for: entry.id) {
             let child = children[sourceIndex]
-            await prepareDisplayChild(at: sourceIndex)
+            await prepareDisplayChild(at: sourceIndex, entry: childEntry)
             return try await PageRequestIntent.$isDisplay.withValue(false) {
                 try await child.loupeImage(for: childEntry, pixelScale: pixelScale)
             }
@@ -572,7 +572,7 @@ actor NestedFolderSource: ArchiveThumbnailOrdering {
         switch location(for: entry.id) {
         case .child(let sourceIndex, let childEntry):
             let child = children[sourceIndex]
-            await prepareDisplayChild(at: sourceIndex)
+            await prepareDisplayChild(at: sourceIndex, entry: childEntry)
             return await PageRequestIntent.$isDisplay.withValue(false) {
                 await child.imageData(for: childEntry)
             }
@@ -642,7 +642,13 @@ actor NestedFolderSource: ArchiveThumbnailOrdering {
         }
         let targets = [readingArchive, neighborArchive].compactMap { $0 }
         if preparationStarted, mediaProfileApplied, let first = targets.first {
-            _ = await startDisplaySpool(first, generation: windowGeneration)
+            let entry: PageEntry?
+            if readingArchive === first, case .child(_, let currentEntry) = location(for: current.id) {
+                entry = currentEntry
+            } else {
+                entry = nil
+            }
+            _ = await startDisplaySpool(first, generation: windowGeneration, entry: entry)
         }
         guard sequence == readingPositionSequence else { return }
         moveWindow(to: targets)
@@ -666,19 +672,19 @@ actor NestedFolderSource: ArchiveThumbnailOrdering {
         if preparationStarted, spoolLimit != nil { scheduleWindow(interactive: true) }
     }
 
-    private func prepareDisplayChild(at index: Int) async {
+    private func prepareDisplayChild(at index: Int, entry: PageEntry) async {
         guard PageRequestIntent.isDisplay, mediaProfileApplied, spoolLimit != nil,
               let child = children[index] as? ArchiveSource else { return }
         let generation = windowGeneration
         let wasPreparing = preparationStarted
-        guard await startDisplaySpool(child, generation: generation), generation == windowGeneration else { return }
+        guard await startDisplaySpool(child, generation: generation, entry: entry), generation == windowGeneration else { return }
         preparationStarted = true
         // Only Book knows which volume follows the landing page in the active sort order.
         if !windowChildren.contains(where: { $0 === child }) || !positionKnown { moveWindow(to: [child]) }
         if !wasPreparing, windowTask == nil { scheduleWindow(interactive: true) }
     }
 
-    private func startDisplaySpool(_ child: ArchiveSource, generation: UUID) async -> Bool {
+    private func startDisplaySpool(_ child: ArchiveSource, generation: UUID, entry: PageEntry? = nil) async -> Bool {
         guard generation == windowGeneration, spoolLimit != nil, mediaProfileApplied else { return false }
         let demand = await child.totalSpoolDemand()
         guard generation == windowGeneration, !Task.isCancelled else { return false }
@@ -705,7 +711,8 @@ actor NestedFolderSource: ArchiveThumbnailOrdering {
         }
         // 開始できた場合だけ旧窓を取り消す。取消し中の書き込みは予算に残す。
         let epoch = windowEpoch
-        let started = await child.beginSpoolingForDisplay(sizeLimit: min(budget, demand ?? budget)) {
+        let joiningEntry = mediaProfile.mediaClass == .network ? entry?.id : nil
+        let started = await child.beginSpoolingForDisplay(sizeLimit: min(budget, demand ?? budget), joiningEntry: joiningEntry) {
             epoch.withLock {
                 guard $0 == generation else { return false }
                 for source in others { source.cancelSpoolingForWindow() }

@@ -110,6 +110,9 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
     static let backgroundSpoolGate = SourceReadGate(limit: ProcessInfo.processInfo.physicalMemory < 12 << 30 ? 1 : 2)
     private var spoolIsActive = false
     private var spoolInteractive = false
+    // A collection display can use an already running background extraction.
+    // Keep the original gate owner until that task releases its own slot.
+    private var displayJoinedSpool: UUID?
     private var spoolLimitRevision: UInt64 = 0
     private var spoolSizeLimit = ArchiveSource.defaultSpoolSizeLimit
     /// ゲート取得中のスプールが所有する独立した復号器(設計書 §5、cooViewer-r1t2)。
@@ -1723,8 +1726,26 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
     }
 
     /// 対話枠を先に所有し、開始が確定してから合本の旧窓を取り消す。
-    func beginSpoolingForDisplay(sizeLimit: Int64, onStart: @Sendable () -> Bool = { true }) async -> Bool {
+    func beginSpoolingForDisplay(sizeLimit: Int64, joiningEntry: Int? = nil, onStart: @Sendable () -> Bool = { true }) async -> Bool {
         guard mediaProfileApplied, spoolSettingsConfigured, !Task.isCancelled else { return false }
+        if case .running(let task) = spoolState, !task.isCancelled, !spoolInteractive,
+           nestedSpoolPool == nil, spoolIsActive, spoolWorker != nil,
+           !assemblyLifetime.withLock({ $0.abandoned }) {
+            // Only adopt the exact entry already being extracted. A queued
+            // background task or a seek to a different entry still takes the display path.
+            let alreadyJoined = displayJoinedSpool == spoolGeneration
+            let keepWorker = alreadyJoined && (joiningEntry.map(spooledIDs.contains) ?? true)
+            let readingEntry = joiningEntry.map {
+                spoolOrder.indices.contains(spoolOrderPosition) && spoolOrder[spoolOrderPosition] == $0 && spoolWillReach($0)
+            } ?? false
+            if (keepWorker || readingEntry), usedSpoolBytes <= SpoolSpacePolicy.totalBudget(sizeLimit: sizeLimit),
+               spoolReservation.withLock({ !$0.cancelled && $0.hasGate && (keepWorker || $0.inFlight > 0) }) {
+                guard onStart() else { return false }
+                displayJoinedSpool = spoolGeneration
+                updateSpoolLimit(sizeLimit)
+                return true
+            }
+        }
         if case .running(let task) = spoolState, !task.isCancelled, spoolInteractive,
            spoolIsActive || spoolReservation.withLock({ $0.hasGate }) {
             guard onStart() else { return false }
@@ -1777,7 +1798,7 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         updateSpoolLimit(sizeLimit)
         switch spoolState {
         case .running(let task):
-            guard task.isCancelled || interactive && !spoolInteractive else { return true }
+            guard task.isCancelled || interactive && !spoolInteractive && (acquiredInteractiveSlot || displayJoinedSpool != spoolGeneration) else { return true }
             pauseSpooling()
         case .finished: return false
         case .idle, .paused: break

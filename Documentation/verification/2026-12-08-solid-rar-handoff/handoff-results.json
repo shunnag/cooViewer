@@ -1,0 +1,654 @@
+[
+  {
+    "test": "source",
+    "result": {
+      "a": {
+        "firstReads": 1,
+        "prefix": 0,
+        "reopens": 1,
+        "wire": 440
+      },
+      "complete": {
+        "firstReads": 1,
+        "prefix": 42926080,
+        "reopens": 1,
+        "wire": 43098973
+      },
+      "image": {
+        "firstReads": 1,
+        "prefix": 42926080,
+        "reopens": 1,
+        "wire": 43098973
+      },
+      "landing": {
+        "firstReads": 1,
+        "prefix": 16777216,
+        "reopens": 1,
+        "wire": 16884573
+      },
+      "rgb": [
+        87,
+        61,
+        79,
+        255
+      ],
+      "scenario": "candidate-5-cache-1",
+      "seconds": 6.243430416667252
+    }
+  },
+  {
+    "test": "source",
+    "result": {
+      "a": {
+        "firstReads": 1,
+        "prefix": 0,
+        "reopens": 1,
+        "wire": 1811
+      },
+      "complete": {
+        "firstReads": 1,
+        "prefix": 42926080,
+        "reopens": 1,
+        "wire": 43117416
+      },
+      "image": {
+        "firstReads": 1,
+        "prefix": 42926080,
+        "reopens": 1,
+        "wire": 43116559
+      },
+      "landing": {
+        "firstReads": 1,
+        "prefix": 16777216,
+        "reopens": 1,
+        "wire": 16862613
+      },
+      "rgb": [
+        87,
+        61,
+        79,
+        255
+      ],
+      "scenario": "candidate-5-fresh-1",
+      "seconds": 6.29164645833589
+    }
+  },
+  {
+    "test": "source",
+    "result": {
+      "a": {
+        "firstReads": 1,
+        "prefix": 0,
+        "reopens": 1,
+        "wire": 440
+      },
+      "complete": {
+        "firstReads": 1,
+        "prefix": 42926080,
+        "reopens": 1,
+        "wire": 43098973
+      },
+      "image": {
+        "firstReads": 1,
+        "prefix": 42926080,
+        "reopens": 1,
+        "wire": 43098973
+      },
+      "landing": {
+        "firstReads": 1,
+        "prefix": 16777216,
+        "reopens": 1,
+        "wire": 16884573
+      },
+      "rgb": [
+        87,
+        61,
+        79,
+        255
+      ],
+      "scenario": "candidate-8-cache-1",
+      "seconds": 3.9933338333357824
+    }
+  },
+  {
+    "test": "source",
+    "result": {
+      "a": {
+        "firstReads": 1,
+        "prefix": 0,
+        "reopens": 1,
+        "wire": 1811
+      },
+      "complete": {
+        "firstReads": 1,
+        "prefix": 42926080,
+        "reopens": 1,
+        "wire": 43117416
+      },
+      "image": {
+        "firstReads": 1,
+        "prefix": 42926080,
+        "reopens": 1,
+        "wire": 43116559
+      },
+      "landing": {
+        "firstReads": 1,
+        "prefix": 16777216,
+        "reopens": 1,
+        "wire": 16862613
+      },
+      "rgb": [
+        87,
+        61,
+        79,
+        255
+      ],
+      "scenario": "candidate-8-fresh-1",
+      "seconds": 3.989603124999121
+    }
+  },
+  {
+    "test": "source",
+    "result": {
+      "a": {
+        "firstReads": 1,
+        "prefix": 0,
+        "reopens": 1,
+        "wire": 1811
+      },
+      "complete": {
+        "firstReads": 1,
+        "prefix": 42926080,
+        "reopens": 1,
+        "wire": 43117416
+      },
+      "image": {
+        "firstReads": 1,
+        "prefix": 42926080,
+        "reopens": 1,
+        "wire": 43116559
+      },
+      "landing": {
+        "firstReads": 1,
+        "prefix": 16777216,
+        "reopens": 1,
+        "wire": 16862613
+      },
+      "rgb": [
+        87,
+        61,
+        79,
+        255
+      ],
+      "scenario": "candidate-8-fresh-2",
+      "seconds": 4.01572749999832
+    }
+  },
+  {
+    "test": "source",
+    "result": {
+      "a": {
+        "firstReads": 1,
+        "prefix": 0,
+        "reopens": 1,
+        "wire": 440
+      },
+      "complete": {
+        "firstReads": 1,
+        "prefix": 42926080,
+        "reopens": 1,
+        "wire": 43098973
+      },
+      "image": {
+        "firstReads": 1,
+        "prefix": 42926080,
+        "reopens": 1,
+        "wire": 43098973
+      },
+      "landing": {
+        "firstReads": 1,
+        "prefix": 16777216,
+        "reopens": 1,
+        "wire": 16884573
+      },
+      "rgb": [
+        87,
+        61,
+        79,
+        255
+      ],
+      "scenario": "final-8-cache-1",
+      "seconds": 3.9972742083336925
+    }
+  },
+  {
+    "test": "source",
+    "result": {
+      "a": {
+        "firstReads": 1,
+        "prefix": 0,
+        "reopens": 1,
+        "wire": 1811
+      },
+      "complete": {
+        "firstReads": 1,
+        "prefix": 42926080,
+        "reopens": 1,
+        "wire": 43117416
+      },
+      "image": {
+        "firstReads": 1,
+        "prefix": 42926080,
+        "reopens": 1,
+        "wire": 43116559
+      },
+      "landing": {
+        "firstReads": 1,
+        "prefix": 16777216,
+        "reopens": 1,
+        "wire": 16862613
+      },
+      "rgb": [
+        87,
+        61,
+        79,
+        255
+      ],
+      "scenario": "final-8-fresh-1",
+      "seconds": 4.004924916665914
+    }
+  },
+  {
+    "test": "source",
+    "result": {
+      "a": {
+        "firstReads": 1,
+        "prefix": 0,
+        "reopens": 1,
+        "wire": 440
+      },
+      "complete": {
+        "firstReads": 2,
+        "prefix": 85852160,
+        "reopens": 2,
+        "wire": 43098973
+      },
+      "image": {
+        "firstReads": 2,
+        "prefix": 85852160,
+        "reopens": 2,
+        "wire": 43098973
+      },
+      "landing": {
+        "firstReads": 1,
+        "prefix": 16777216,
+        "reopens": 1,
+        "wire": 16884573
+      },
+      "rgb": [
+        87,
+        61,
+        79,
+        255
+      ],
+      "scenario": "livebase-5-cache-1",
+      "seconds": 6.279598375000205
+    }
+  },
+  {
+    "test": "source",
+    "result": {
+      "a": {
+        "firstReads": 1,
+        "prefix": 0,
+        "reopens": 1,
+        "wire": 1811
+      },
+      "complete": {
+        "firstReads": 2,
+        "prefix": 85852160,
+        "reopens": 2,
+        "wire": 86213936
+      },
+      "image": {
+        "firstReads": 2,
+        "prefix": 85852160,
+        "reopens": 2,
+        "wire": 86213079
+      },
+      "landing": {
+        "firstReads": 1,
+        "prefix": 16777216,
+        "reopens": 1,
+        "wire": 16862613
+      },
+      "rgb": [
+        87,
+        61,
+        79,
+        255
+      ],
+      "scenario": "livebase-5-fresh-1",
+      "seconds": 16.466447250000783
+    }
+  },
+  {
+    "test": "source",
+    "result": {
+      "a": {
+        "firstReads": 1,
+        "prefix": 0,
+        "reopens": 1,
+        "wire": 440
+      },
+      "complete": {
+        "firstReads": 2,
+        "prefix": 85852160,
+        "reopens": 2,
+        "wire": 43098973
+      },
+      "image": {
+        "firstReads": 2,
+        "prefix": 85852160,
+        "reopens": 2,
+        "wire": 43098973
+      },
+      "landing": {
+        "firstReads": 1,
+        "prefix": 16777216,
+        "reopens": 1,
+        "wire": 16884573
+      },
+      "rgb": [
+        87,
+        61,
+        79,
+        255
+      ],
+      "scenario": "livebase-8-cache-1",
+      "seconds": 4.049287583333353
+    }
+  },
+  {
+    "test": "source",
+    "result": {
+      "a": {
+        "firstReads": 1,
+        "prefix": 0,
+        "reopens": 1,
+        "wire": 440
+      },
+      "complete": {
+        "firstReads": 2,
+        "prefix": 85852160,
+        "reopens": 2,
+        "wire": 43098973
+      },
+      "image": {
+        "firstReads": 2,
+        "prefix": 85852160,
+        "reopens": 2,
+        "wire": 43098973
+      },
+      "landing": {
+        "firstReads": 1,
+        "prefix": 16777216,
+        "reopens": 1,
+        "wire": 16884573
+      },
+      "rgb": [
+        87,
+        61,
+        79,
+        255
+      ],
+      "scenario": "livebase-8-cache-2",
+      "seconds": 4.028595916664926
+    }
+  },
+  {
+    "test": "source",
+    "result": {
+      "a": {
+        "firstReads": 1,
+        "prefix": 0,
+        "reopens": 1,
+        "wire": 1811
+      },
+      "complete": {
+        "firstReads": 2,
+        "prefix": 85852160,
+        "reopens": 2,
+        "wire": 86213936
+      },
+      "image": {
+        "firstReads": 2,
+        "prefix": 85852160,
+        "reopens": 2,
+        "wire": 86213079
+      },
+      "landing": {
+        "firstReads": 1,
+        "prefix": 16842752,
+        "reopens": 1,
+        "wire": 16928149
+      },
+      "rgb": [
+        87,
+        61,
+        79,
+        255
+      ],
+      "scenario": "livebase-8-fresh-1",
+      "seconds": 10.487905375000992
+    }
+  },
+  {
+    "test": "window",
+    "result": {
+      "first": 0.03487795833643759,
+      "image": {
+        "firstReads": 1,
+        "prefix": 42926080,
+        "reopens": 1,
+        "wire": 43098973
+      },
+      "landing": {
+        "firstReads": 1,
+        "prefix": 16777216,
+        "reopens": 1,
+        "wire": 16884573
+      },
+      "rgb": [
+        87,
+        61,
+        79,
+        255
+      ],
+      "scenario": "final-5-cache-1",
+      "seconds": 6.21179570833192
+    }
+  },
+  {
+    "test": "window",
+    "result": {
+      "first": 0.016271083335595904,
+      "image": {
+        "firstReads": 1,
+        "prefix": 42926080,
+        "reopens": 1,
+        "wire": 43117047
+      },
+      "landing": {
+        "firstReads": 1,
+        "prefix": 16777216,
+        "reopens": 1,
+        "wire": 16862613
+      },
+      "rgb": [
+        87,
+        61,
+        79,
+        255
+      ],
+      "scenario": "final-5-fresh-1",
+      "seconds": 6.261113708333141
+    }
+  },
+  {
+    "test": "window",
+    "result": {
+      "first": 0.029610458335810108,
+      "image": {
+        "firstReads": 1,
+        "prefix": 42926080,
+        "reopens": 1,
+        "wire": 43098973
+      },
+      "landing": {
+        "firstReads": 1,
+        "prefix": 16777216,
+        "reopens": 1,
+        "wire": 16884573
+      },
+      "rgb": [
+        87,
+        61,
+        79,
+        255
+      ],
+      "scenario": "final-8-cache-1",
+      "seconds": 3.9822370000001683
+    }
+  },
+  {
+    "test": "window",
+    "result": {
+      "first": 0.017425416666810634,
+      "image": {
+        "firstReads": 1,
+        "prefix": 42926080,
+        "reopens": 1,
+        "wire": 43117416
+      },
+      "landing": {
+        "firstReads": 1,
+        "prefix": 16777216,
+        "reopens": 1,
+        "wire": 16862613
+      },
+      "rgb": [
+        87,
+        61,
+        79,
+        255
+      ],
+      "scenario": "final-8-fresh-1",
+      "seconds": 3.994349083335692
+    }
+  },
+  {
+    "test": "window",
+    "result": {
+      "first": 0.03945716666567023,
+      "image": {
+        "firstReads": 2,
+        "prefix": 85852160,
+        "reopens": 2,
+        "wire": 43098973
+      },
+      "landing": {
+        "firstReads": 1,
+        "prefix": 16777216,
+        "reopens": 1,
+        "wire": 16884573
+      },
+      "rgb": [
+        87,
+        61,
+        79,
+        255
+      ],
+      "scenario": "livebase-5-cache-1",
+      "seconds": 6.263883625000744
+    }
+  },
+  {
+    "test": "window",
+    "result": {
+      "first": 0.02203320833359612,
+      "image": {
+        "firstReads": 2,
+        "prefix": 85852160,
+        "reopens": 2,
+        "wire": 86213265
+      },
+      "landing": {
+        "firstReads": 1,
+        "prefix": 16777216,
+        "reopens": 1,
+        "wire": 16862613
+      },
+      "rgb": [
+        87,
+        61,
+        79,
+        255
+      ],
+      "scenario": "livebase-5-fresh-1",
+      "seconds": 16.376816791667807
+    }
+  },
+  {
+    "test": "window",
+    "result": {
+      "first": 0.02656349999961094,
+      "image": {
+        "firstReads": 2,
+        "prefix": 85852160,
+        "reopens": 2,
+        "wire": 43098973
+      },
+      "landing": {
+        "firstReads": 1,
+        "prefix": 16777216,
+        "reopens": 1,
+        "wire": 16884573
+      },
+      "rgb": [
+        87,
+        61,
+        79,
+        255
+      ],
+      "scenario": "livebase-8-cache-1",
+      "seconds": 3.9998217499996827
+    }
+  },
+  {
+    "test": "window",
+    "result": {
+      "first": 0.02375979166754405,
+      "image": {
+        "firstReads": 2,
+        "prefix": 85852160,
+        "reopens": 2,
+        "wire": 86213936
+      },
+      "landing": {
+        "firstReads": 1,
+        "prefix": 16777216,
+        "reopens": 1,
+        "wire": 16862613
+      },
+      "rgb": [
+        87,
+        61,
+        79,
+        255
+      ],
+      "scenario": "livebase-8-fresh-1",
+      "seconds": 10.442982500000653
+    }
+  }
+]
