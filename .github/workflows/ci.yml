@@ -198,7 +198,7 @@ jobs:
     timeout-minutes: 30
     env:
       # 通常は次に出荷する版のタグに固定する。未リリースの兄弟変更が要る PR だけ完全なコミット SHA を指定する。
-      KAITOKIT_REF: e58f4aee5ab7e16b8947d63c14ac8a4ec05f981e
+      KAITOKIT_REF: 43ac1ff6a403600580a706b7408b8ded0a93e6e4
       WASHI_REF: 06e8f6e5eeee2c94e4b09395327b226743a2b8e4 # stable table pagination (Washi #42)
     strategy:
       fail-fast: false
