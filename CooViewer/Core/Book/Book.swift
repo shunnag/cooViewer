@@ -719,33 +719,6 @@ final class Book {
         }
     }
 
-    /// 設計書 §5、§7.3: actor 照会後に再検査し、表示中・隣接・実行中・先読み予定の入力を守る。
-    func evictDecodedOriginals(_ readyIndices: Set<Int>, candidate: DisplayCandidate,
-                               pages: [ResampledPage], protectedPageKeys: Set<String>) {
-        guard !isClosed, !Task.isCancelled, candidate.revision == stateRevision,
-              pages.count == candidate.indices.count else { return }
-        let adjacent = strongIntermediateRetentionIndices()
-        let targets = Set(Self.prefetchTargets(currentIndex: currentIndex, displayCount: lastDisplayCount,
-            ahead: prefetchAhead, behind: prefetchBehind, forward: lastMoveForward, count: entries.count,
-            volumeKey: { source.prefetchVolumeKey(for: entries[$0]) }))
-        for index in readyIndices where entries.indices.contains(index) {
-            let id = entries[index].id
-            let protected = targets.contains(index) || inFlightLoads[id] != nil
-                || protectedPageKeys.contains(pageKey(forEntryID: id))
-            if DecodedOriginalRetentionPolicy.canEvict(index: index, currentIndex: currentIndex,
-                decodeBehind: prefetchBehind, adjacentIndices: adjacent,
-                protected: protected, displayReady: true),
-               cache.contains(id, colorSpaceIdentity: decodeColorIdentity),
-               let position = candidate.indices.firstIndex(of: index),
-               let key = ImageResampler.cacheIdentity(source: candidate.sources[position], to: pages[position].size,
-                   cacheKey: pageKey(forEntryID: id), processing: pages[position].processing,
-                   displayTarget: pages[position].colorTarget), resampler.cacheResidency.contains(key) {
-                cache.remove(id, colorSpaceIdentity: decodeColorIdentity)
-                evictedResampleKeys[id] = key
-            }
-        }
-    }
-
     /// 設計書 §5: 常駐索引だけで完成画像の有無を同期確認し、ImageResampler の LRU を温めずに入力を解放する。
     func evictDecodedOriginalsUsingResidency(candidate: DisplayCandidate, sizes: [CGSize],
                                              processing: ImageProcessingSettings,

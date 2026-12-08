@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 
 @testable import cooViewer
@@ -87,9 +88,16 @@ final class ThumbnailOverlayModelTests: XCTestCase {
         // 先読み(縦横比の計測)はビューポート確定後のみ走る
         model.updateViewport(CGSize(width: 1000, height: 600))
         model.present(book: book)
+        XCTAssertEqual(model.layout.cellGroups, [[0, 1], [2, 3]])
+        var measuredCounts: [Int] = []
+        let subscription = model.objectWillChange.sink { _ in
+            measuredCounts.append(model.measuredAspects.count)
+        }
         await model.waitForPrefetch()
         XCTAssertEqual(model.knownLargePages, [1])
         XCTAssertEqual(model.layout.cellGroups, [[0], [1], [2, 3]])
+        XCTAssertTrue(Set(0..<4).isSubset(of: measuredCounts), "初期表示では各コマの寸法が判明する前に通知する")
+        subscription.cancel()
     }
 
     /// marks の強制ペア指定は縦横比に優先し、強制単ページは計測前でも単独になる
