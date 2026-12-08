@@ -1945,6 +1945,16 @@
         }
       }
     },
+    "If macOS uses three-finger swipes for Mission Control or App Exposé, choose a different gesture for Previous Book and Next Book here.": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "macOS の Mission Control やアプリケーション Exposé に3本指スワイプを使っている場合は、ここで「前の本」「次の本」に別のジェスチャを割り当ててください。"
+          }
+        }
+      }
+    },
     "Image": {
       "localizations": {
         "ja": {

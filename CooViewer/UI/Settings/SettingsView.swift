@@ -436,6 +436,7 @@ struct SettingsView: View {
             String(localized: "Tools"),
             String(localized: "Side Button (Back)"),
             String(localized: "Swipe Left"),
+            MouseBindingsPane.bookSwipeHelp,
             String(localized: "Per-view-mode overrides (advanced)"),
             String(localized: "Reset base settings…"),
         ]

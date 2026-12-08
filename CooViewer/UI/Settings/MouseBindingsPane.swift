@@ -8,6 +8,8 @@ import SwiftUI
 /// 永続スキーマ(§13.2)と解決順(§5.3 モード固有→基本)は不変で、
 /// UI の写像(MouseBindingCatalog)だけがトリガ⇄アクションを行き来する。
 struct MouseBindingsPane: View {
+    static let bookSwipeHelp = String(localized: "If macOS uses three-finger swipes for Mission Control or App Exposé, choose a different gesture for Previous Book and Next Book here.")
+
     /// 編集対象の配列(defaults キーと対応)
     private enum Slot: Int, CaseIterable {
         case normal, mode2, mode3
@@ -46,6 +48,10 @@ struct MouseBindingsPane: View {
                 } footer: {
                     if index == 0 {
                         Text(String(localized: "Actions marked “(by side)” decide forward/back by which half of the view you use. “+” adds an input; choosing one that’s in use moves it here."))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else if category.numbers.contains(14) { // 次の本
+                        Text(Self.bookSwipeHelp)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
