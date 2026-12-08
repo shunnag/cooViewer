@@ -28,14 +28,14 @@ actor ArchiveSpoolWorker {
     init(adopting handoff: ArchiveEngineHandoff) { archive = handoff.take() }
 
     func extract(_ index: Int32, key: SymmetricKey?, to fileURL: URL,
-                 byteLimit: Int64 = .max) -> SpoolOutcome {
+                 byteLimit: Int64 = .max, pool: NestedArchiveSpoolPool? = nil) -> SpoolOutcome {
         guard !Task.isCancelled else { return .failed }
         guard let plain = archive.contents(ofEntry: index) else { return .skipped }
-        return Self.store(plain, key: key, to: fileURL, byteLimit: byteLimit)
+        return Self.store(plain, key: key, to: fileURL, byteLimit: byteLimit, pool: pool)
     }
 
     nonisolated static func store(_ plain: Data, key: SymmetricKey?, to fileURL: URL,
-                                 byteLimit: Int64) -> SpoolOutcome {
+                                 byteLimit: Int64, pool: NestedArchiveSpoolPool? = nil) -> SpoolOutcome {
         guard !Task.isCancelled else { return .failed }
         let data: Data
         if let key {
@@ -43,7 +43,10 @@ actor ArchiveSpoolWorker {
             guard let sealed = SuperResCacheCrypto.seal(plain, using: key) else { return .failed }
             data = sealed
         } else { data = plain }
-        guard Int64(data.count) <= byteLimit else { return .failed }
+        let size = Int64(data.count)
+        let directory = fileURL.deletingLastPathComponent()
+        guard size <= byteLimit else { return .failed }
+        guard pool?.reserve(size, in: directory) != false else { return .sharedBudget(size) }
         do {
             try Task.checkCancellation()
             try data.write(to: fileURL, options: .atomic)
@@ -51,6 +54,7 @@ actor ArchiveSpoolWorker {
             return .stored(plain: plain, bytesOnDisk: Int64(data.count))
         } catch {
             try? FileManager.default.removeItem(at: fileURL)
+            pool?.refund(size, in: directory)
             return .failed
         }
     }
@@ -58,6 +62,7 @@ actor ArchiveSpoolWorker {
 
 enum SpoolOutcome: Sendable {
     case stored(plain: Data, bytesOnDisk: Int64)
+    case sharedBudget(Int64)
     case skipped
     case failed
 }
@@ -109,5 +114,136 @@ enum SpoolSpacePolicy {
               let capacity = (attributes[.systemFreeSize] as? NSNumber)?.int64Value else { return 0 }
         let policy = EPUBStagingArea.SpacePolicy.standard
         return max(0, min(sizeLimit, policy.totalBudget(availableCapacity: capacity), capacity - policy.headroom))
+    }
+}
+
+/// 親から孫まで、封印後の実書き込み量と対話スプール 1 枠を共有する(cooViewer-9jsb)。
+/// 表示側は別の子の復号や一時ファイルの削除を待たない。
+final class NestedArchiveSpoolPool: Sendable {
+    private struct Directory {
+        weak var source: ArchiveSource?
+        var bytes: Int64 = 0
+        var lastDisplay: UInt64 = 0
+    }
+
+    private struct State {
+        var limit = SpoolSpacePolicy.totalBudget(sizeLimit: ArchiveSource.defaultSpoolSizeLimit)
+        var used: Int64 = 0
+        var directories: [URL: Directory] = [:]
+        weak var displayed: ArchiveSource?
+        var displaySequence: UInt64 = 0
+        var writer: (source: ObjectIdentifier, generation: UUID)?
+        var waitingForWriter = false
+        var reclaiming = false
+
+        mutating func deferToWriter(for source: ArchiveSource) -> Bool {
+            guard let writer, writer.source != ObjectIdentifier(source) else { return false }
+            if displayed === source { waitingForWriter = true }
+            return true
+        }
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    func configure(limit: Int64) { state.withLock { $0.limit = limit } }
+    var available: Int64 { state.withLock { max(0, $0.limit - $0.used) } }
+
+    func register(_ directory: URL, source: ArchiveSource) {
+        state.withLock {
+            $0.directories[directory] = Directory(source: source, lastDisplay: $0.displaySequence)
+        }
+    }
+
+    func reserve(_ size: Int64, in directory: URL) -> Bool {
+        state.withLock {
+            guard $0.directories[directory] != nil, size <= $0.limit - $0.used else { return false }
+            $0.used += size
+            $0.directories[directory]!.bytes += size
+            return true
+        }
+    }
+
+    func refund(_ size: Int64, in directory: URL) {
+        state.withLock {
+            $0.directories[directory]!.bytes -= size
+            $0.used -= size
+        }
+    }
+
+    func retire(_ directory: URL) {
+        state.withLock { $0.directories[directory]?.source = nil }
+    }
+
+    func removed(_ directory: URL) {
+        state.withLock {
+            if let entry = $0.directories.removeValue(forKey: directory) { $0.used -= entry.bytes }
+        }
+    }
+
+    func noteDisplay(_ source: ArchiveSource, directory: URL?) {
+        state.withLock {
+            if $0.displayed !== source {
+                $0.displaySequence &+= 1
+                $0.displayed = source
+                $0.waitingForWriter = false
+            }
+            if let directory { $0.directories[directory]?.lastDisplay = $0.displaySequence }
+        }
+    }
+
+    func resumeDisplayed() async {
+        let (source, sequence) = state.withLock { ($0.displayed, $0.displaySequence) }
+        await source?.resumeNestedDisplay(sequence: sequence)
+    }
+
+    func isDisplayed(_ source: ArchiveSource, sequence: UInt64) -> Bool {
+        state.withLock { $0.displayed === source && $0.displaySequence == sequence }
+    }
+
+    func writerIsBusy(for source: ArchiveSource) -> Bool {
+        state.withLock { $0.deferToWriter(for: source) }
+    }
+
+    func acquireWriter(_ source: ArchiveSource, generation: UUID) -> Bool {
+        state.withLock {
+            guard !$0.deferToWriter(for: source) else { return false }
+            $0.writer = (ObjectIdentifier(source), generation)
+            return true
+        }
+    }
+
+    func releaseWriter(_ generation: UUID) {
+        let next: (ArchiveSource, UInt64)? = state.withLock {
+            guard $0.writer?.generation == generation else { return nil }
+            $0.writer = nil
+            guard $0.waitingForWriter, let source = $0.displayed else { return nil }
+            $0.waitingForWriter = false
+            return (source, $0.displaySequence)
+        }
+        if let (source, sequence) = next {
+            Task { await source.resumeNestedDisplay(sequence: sequence) }
+        }
+    }
+
+    /// 現在の巻の保存済み部分を残し、最も長く表示していない停止済みの巻から領域を回収する。
+    func reclaim(for source: ArchiveSource, minimum: Int64) {
+        let work: (ArchiveSource, URL, UInt64)? = state.withLock { state in
+            guard state.displayed === source, !state.reclaiming, minimum <= state.limit,
+                  minimum > state.limit - state.used else { return nil }
+            guard !state.deferToWriter(for: source) else { return nil }
+            let candidates = state.directories.filter {
+                $0.value.bytes > 0 && $0.value.source !== source && $0.value.source?.hasRunningSpool == false
+            }
+            guard let victim = candidates.min(by: { $0.value.lastDisplay < $1.value.lastDisplay }),
+                  let archive = victim.value.source else { return nil }
+            state.reclaiming = true
+            return (archive, victim.key, state.displaySequence)
+        }
+        guard let (victim, directory, sequence) = work else { return }
+        Task(priority: .utility) {
+            await victim.discardNestedSpool(directory, requester: source, sequence: sequence)
+            state.withLock { $0.reclaiming = false }
+            await resumeDisplayed()
+        }
     }
 }

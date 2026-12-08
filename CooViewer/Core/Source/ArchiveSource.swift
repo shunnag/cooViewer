@@ -81,6 +81,8 @@ actor ArchiveSource: BookSource {
     private var mediaProfileApplied = false
     private var spoolSettingsConfigured = false
 
+    private let nestedSpoolPool: NestedArchiveSpoolPool?
+    private let ownsNestedSpoolPool: Bool
     private var spoolDirectory: URL?
     private var spooledIDs: Set<Int> = []
     /// 暗号化書庫のスプールを暗号化するか(beginSpooling 時に確定)
@@ -106,6 +108,7 @@ actor ArchiveSource: BookSource {
     static let backgroundSpoolGate = SourceReadGate(limit: ProcessInfo.processInfo.physicalMemory < 12 << 30 ? 1 : 2)
     private var spoolIsActive = false
     private var spoolInteractive = false
+    private var spoolLimitRevision: UInt64 = 0
     private var spoolSizeLimit = ArchiveSource.defaultSpoolSizeLimit
     /// ゲート取得中のスプールが所有する独立した復号器(設計書 §5、cooViewer-r1t2)。
     private var spoolWorker: ArchiveSpoolWorker?
@@ -120,6 +123,8 @@ actor ArchiveSource: BookSource {
     private var spoolOrderPosition = 0
     private var spoolTailCount = 0
     private var spoolBudget: Int64 = 0
+    private var refusedSharedWrite: (id: Int, bytes: Int64)?
+    private var pausedForBudget = false
     private struct SpoolReservation {
         var generation: UUID?
         var task: Task<Void, Never>?
@@ -379,6 +384,7 @@ actor ArchiveSource: BookSource {
          engineFactory: ArchiveEngineFactory = .live,
          retryPolicy: AssemblyRetryPolicy = .default,
          powerState: any PowerStateProviding = PowerStateMonitor.shared,
+         nestedSpoolPool: NestedArchiveSpoolPool? = nil,
          extractorPoolSizing: @escaping @Sendable (Bool) -> Int = {
              ArchiveSource.extractorPoolSize(conserveEnergy: $0)
          }) throws {
@@ -426,6 +432,9 @@ actor ArchiveSource: BookSource {
             self.comicInfoEntryIndex = nil
             self.parallelMode = .serial
         }
+        self.ownsNestedSpoolPool = nestedSpoolPool == nil
+        let needsPool = headerLocked ? true : !nestedCandidates.isEmpty
+        self.nestedSpoolPool = nestedSpoolPool ?? (needsPool ? NestedArchiveSpoolPool() : nil)
     }
 
     /// mmap で開いてよい書庫か(cooViewer-01h)。条件は保守的に:
@@ -458,6 +467,7 @@ actor ArchiveSource: BookSource {
          engineFactory: ArchiveEngineFactory = .live,
          retryPolicy: AssemblyRetryPolicy = .default,
          powerState: any PowerStateProviding = PowerStateMonitor.shared,
+         nestedSpoolPool: NestedArchiveSpoolPool? = nil,
          extractorPoolSizing: @escaping @Sendable (Bool) -> Int = {
              ArchiveSource.extractorPoolSize(conserveEnergy: $0)
          }) throws {
@@ -495,6 +505,9 @@ actor ArchiveSource: BookSource {
             self.comicInfoEntryIndex = nil
             self.parallelMode = .serial
         }
+        self.ownsNestedSpoolPool = nestedSpoolPool == nil
+        let needsPool = headerLocked ? true : !nestedCandidates.isEmpty
+        self.nestedSpoolPool = nestedSpoolPool ?? (needsPool ? NestedArchiveSpoolPool() : nil)
     }
 
     private typealias EnumeratedEntries = (
@@ -747,12 +760,16 @@ actor ArchiveSource: BookSource {
         for task in pendingTasks { task.cancel() }
         spoolWaiters.resume()
         // スプール Task の進行中書き込みが終わってから一時ディレクトリを削除する(cooViewer-aedu、設計書 §5)。
-        let directories = [spoolDirectory].compactMap(\.self) + nestedRoots
+        let spool = spoolDirectory
+        let pool = nestedSpoolPool
+        let directories = [spool].compactMap(\.self) + nestedRoots
         if !directories.isEmpty {
             Task.detached(priority: .utility) {
                 for task in pendingTasks { await task.value }
                 for directory in directories {
-                    try? FileManager.default.removeItem(at: directory)
+                    if (try? FileManager.default.removeItem(at: directory)) != nil, directory == spool {
+                        pool?.removed(directory)
+                    }
                 }
             }
         }
@@ -822,7 +839,7 @@ actor ArchiveSource: BookSource {
         let context = NestedPreparationContext(
             depth: nestingDepth, sensitive: contentIsSensitive || headerLocked || archive.isEncrypted(),
             unlocker: unlocker, persistenceKey: persistenceKey, engine: preferredEngine,
-            factory: engineFactory, policy: retryPolicy, powerState: powerState,
+            factory: engineFactory, policy: retryPolicy, powerState: powerState, spoolPool: nestedSpoolPool,
             poolSizing: extractorPoolSizing, writeTemp: { candidate, data in
                 try await self.writeNestedTemp(candidate, data: data, root: root, availableCapacity: availableCapacity)
             })
@@ -906,6 +923,7 @@ actor ArchiveSource: BookSource {
         let factory: ArchiveEngineFactory
         let policy: AssemblyRetryPolicy
         let powerState: any PowerStateProviding
+        let spoolPool: NestedArchiveSpoolPool?
         let poolSizing: @Sendable (Bool) -> Int
         let writeTemp: @Sendable ((index: Int32, path: String), Data) async throws -> URL?
     }
@@ -1012,7 +1030,7 @@ actor ArchiveSource: BookSource {
                 data: data, name: candidate.path, nestingDepth: nestingDepth + 1,
                 unlocker: unlocker, persistenceKey: childKey, sensitive: true,
                 preferredEngine: preferredEngine, engineFactory: engineFactory, retryPolicy: retryPolicy, powerState: powerState,
-                extractorPoolSizing: extractorPoolSizing)
+                nestedSpoolPool: context.spoolPool, extractorPoolSizing: extractorPoolSizing)
             child = nested
         } else {
             guard let fileURL = try await context.writeTemp(candidate, data) else { return .skipped }
@@ -1021,7 +1039,7 @@ actor ArchiveSource: BookSource {
                     url: fileURL, nestingDepth: nestingDepth + 1,
                     unlocker: unlocker, persistenceKey: childKey, sensitive: sensitive,
                     preferredEngine: preferredEngine, engineFactory: engineFactory, retryPolicy: retryPolicy, powerState: powerState,
-                    extractorPoolSizing: extractorPoolSizing)
+                    nestedSpoolPool: context.spoolPool, extractorPoolSizing: extractorPoolSizing)
             } catch {
                 try? FileManager.default.removeItem(at: fileURL)
                 throw error
@@ -1082,6 +1100,7 @@ actor ArchiveSource: BookSource {
 
     private func rememberedRawData(id: Int) -> Data? {
         guard let index = recentRawData.firstIndex(where: { $0.id == id }) else { return nil }
+        if PageRequestIntent.isDisplay { nestedSpoolPool?.noteDisplay(self, directory: spoolDirectory) }
         let value = recentRawData.remove(at: index)
         recentRawData.insert(value, at: 0)
         return value.data
@@ -1150,8 +1169,6 @@ actor ArchiveSource: BookSource {
     private func loadedImageData(for entry: PageEntry) async -> Data? {
         switch locations[entry.id] {
         case .child(let sourceIndex, let childEntry):
-            // ネスト子のスプールは子自身の表示経路に任せる。親が兄弟を窓取消しすると、子は .paused のまま
-            // 表示経路から再開されず、solid の主展開へ戻るため調停しない(cooViewer-9jsb)。
             return await children[sourceIndex].imageData(for: childEntry)
         case .outer(let index):
             if let data = rememberedRawData(id: entry.id) { return data }
@@ -1475,11 +1492,15 @@ actor ArchiveSource: BookSource {
     /// 合本の子は合本が子ごとの予算を配るため、設定の総上限を稼働中のスプールへ入れない(CV3-1)。
     func configureSpooling(sizeLimit: Int64, adjustsRunningSpool: Bool) async {
         spoolSettingsConfigured = true
+        let increased = sizeLimit > spoolSizeLimit
         let keepsRunningBudget = if !adjustsRunningSpool, case .running = spoolState { true } else { false }
         if !keepsRunningBudget { updateSpoolLimit(sizeLimit) }
         for child in children {
             guard keepsRunningBudget || spoolSizeLimit == sizeLimit, !Task.isCancelled else { return }
             await child.configureSpooling(sizeLimit: sizeLimit)
+        }
+        if increased, ownsNestedSpoolPool, spoolSizeLimit == sizeLimit, !Task.isCancelled {
+            await nestedSpoolPool?.resumeDisplayed()
         }
     }
 
@@ -1491,6 +1512,8 @@ actor ArchiveSource: BookSource {
 
     private func updateSpoolLimit(_ sizeLimit: Int64) {
         guard spoolSizeLimit != sizeLimit else { return }
+        spoolLimitRevision &+= 1
+        if ownsNestedSpoolPool { nestedSpoolPool?.configure(limit: SpoolSpacePolicy.totalBudget(sizeLimit: sizeLimit)) }
         spoolSizeLimit = sizeLimit
         if case .running = spoolState {
             spoolBudget = SpoolSpacePolicy.totalBudget(sizeLimit: sizeLimit)
@@ -1595,6 +1618,7 @@ actor ArchiveSource: BookSource {
     func beginBackgroundPreparation(spoolSizeLimit: Int64) async {
         guard (try? await buildIfNeeded()) != nil else { return }
         await configureSpooling(sizeLimit: spoolSizeLimit)
+        guard self.spoolSizeLimit == spoolSizeLimit, !Task.isCancelled else { return }
         beginSpooling(sizeLimit: spoolSizeLimit, interactive: Task.currentPriority >= .userInitiated)
     }
 
@@ -1605,7 +1629,7 @@ actor ArchiveSource: BookSource {
         return budgetForSpoolStart(sizeLimit: sizeLimit) != nil
     }
 
-    private func budgetForSpoolStart(sizeLimit: Int64) -> Int64? {
+    private func budgetForSpoolStart(sizeLimit: Int64, reclaimForDisplay: Bool = false) -> Int64? {
         guard let archive else { return nil }
         let independent = if case .perEntry = parallelMode { true } else { false }
         guard mediaProfile.shouldSpoolArchive(fileExtension: url.pathExtension, independentEntries: independent) else { return nil }
@@ -1614,11 +1638,18 @@ actor ArchiveSource: BookSource {
         guard let first = pending.first(where: { $0.id >= cursor }) ?? pending.first else { return nil }
         let index = Int32(first.id)
         let encrypted = spoolEncrypted || headerLocked || archive.isEncrypted() || password != nil || contentIsSensitive
-        let minimum = archive.entryHasSize(index)
+        let declaredMinimum: Int64 = archive.entryHasSize(index)
             ? max(0, archive.uncompressedSize(ofEntry: index)) + (encrypted ? 28 : 0) : 64 << 20
+        let minimum = if let refusedSharedWrite, refusedSharedWrite.id == first.id {
+            max(declaredMinimum, refusedSharedWrite.bytes)
+        } else { declaredMinimum }
         let budget = SpoolSpacePolicy.totalBudget(sizeLimit: sizeLimit)
         // マイクロスプールでゲートと回線を奪わない(cooViewer-tg48、設計書 §5)。
         guard budget >= spooledBytes, minimum <= budget - spooledBytes else { return nil }
+        if let pool = nestedSpoolPool, minimum > pool.available {
+            if reclaimForDisplay { pool.reclaim(for: self, minimum: minimum) }
+            return nil
+        }
         return budget
     }
 
@@ -1631,15 +1662,18 @@ actor ArchiveSource: BookSource {
             updateSpoolLimit(sizeLimit)
             return true
         }
+        guard nestedSpoolPool?.writerIsBusy(for: self) != true else { return false }
         let generation = spoolGeneration
+        let limitRevision = spoolLimitRevision
         let gate = Self.testingInteractiveSpoolGate ?? Self.interactiveSpoolGate
         guard await gate.tryAcquire() else {
             // 対話枠が埋まった場合は背景走査を止め、表示の主展開と二重に走らせない。
-            if case .running = spoolState, !spoolInteractive { pauseSpooling() }
+            if generation == spoolGeneration, limitRevision == spoolLimitRevision,
+               case .running = spoolState, !spoolInteractive { pauseSpooling() }
             return false
         }
         // 枠取得の await 中に別の表示が開始・破棄した場合は、その所有権に触れない。
-        guard generation == spoolGeneration else {
+        guard generation == spoolGeneration, limitRevision == spoolLimitRevision else {
             await gate.release()
             return false
         }
@@ -1647,7 +1681,8 @@ actor ArchiveSource: BookSource {
             let ownsGate = spoolReservation.withLock { $0.generation == generation && $0.hasGate }
             if ownsGate {
                 await gate.release()
-                guard onStart() else { return false }
+                guard generation == spoolGeneration, limitRevision == spoolLimitRevision,
+                      hasRunningSpool, onStart() else { return false }
                 updateSpoolLimit(sizeLimit)
                 return true
             }
@@ -1678,7 +1713,7 @@ actor ArchiveSource: BookSource {
         case .finished: return false
         case .idle, .paused: break
         }
-        guard let limit = budgetForSpoolStart(sizeLimit: sizeLimit) else { return false }
+        guard let limit = budgetForSpoolStart(sizeLimit: sizeLimit, reclaimForDisplay: interactive) else { return false }
         if spoolDirectory == nil { spoolEncrypted = headerLocked || archive.isEncrypted() || password != nil || contentIsSensitive }
         if spoolDirectory == nil {
             let directory = Self.spoolRoot().appendingPathComponent(
@@ -1686,9 +1721,16 @@ actor ArchiveSource: BookSource {
             guard (try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                 attributes: [.posixPermissions: 0o700])) != nil else { return false }
             spoolDirectory = directory
+            nestedSpoolPool?.register(directory, source: self)
         }
-        guard onStart() else { return false }
         let generation = UUID()
+        let pool = nestedSpoolPool
+        let writerPool = interactive ? pool : nil
+        guard writerPool?.acquireWriter(self, generation: generation) != false else { return false }
+        guard onStart() else {
+            writerPool?.releaseWriter(generation)
+            return false
+        }
         // 窓移動の cancelSpoolingForWindow() が直前に割り込んでいれば開始しない(cooViewer-d4zx)。
         let accepted = spoolReservation.withLock { state -> Bool in
             if let expectedCancelEpoch, state.cancelEpoch != expectedCancelEpoch { return false }
@@ -1700,7 +1742,10 @@ actor ArchiveSource: BookSource {
             state.cancelled = false
             return true
         }
-        guard accepted else { return false }
+        guard accepted else {
+            writerPool?.releaseWriter(generation)
+            return false
+        }
         diskSpoolLimit = nil
         lastSpaceCheckBytes = spooledBytes
         spoolGeneration = generation
@@ -1717,6 +1762,7 @@ actor ArchiveSource: BookSource {
             let acquired = if acquiredInteractiveSlot { true } else { await gate.acquire(interactive: interactive) }
             guard acquired else {
                 await self?.finishSpooling(generation)
+                writerPool?.releaseWriter(generation)
                 return
             }
             reservation.withLock { if $0.generation == generation { $0.hasGate = true } }
@@ -1734,7 +1780,7 @@ actor ArchiveSource: BookSource {
                         budgetStopped = true
                         break spoolLoop
                     case .extract(let worker, let key, let file, let remaining):
-                        let outcome = await worker.extract(Int32(id), key: key, to: file, byteLimit: remaining)
+                        let outcome = await worker.extract(Int32(id), key: key, to: file, byteLimit: remaining, pool: pool)
                         guard await self?.didSpool(id, outcome: outcome, generation: generation, directory: file.deletingLastPathComponent()) == true else { break spoolLoop }
                     case .primary:
                         guard await self?.spoolPrimary(id, generation: generation) == true else { break spoolLoop }
@@ -1747,6 +1793,7 @@ actor ArchiveSource: BookSource {
             }
             await self?.touchDecodedState()
             await gate.release()
+            writerPool?.releaseWriter(generation)
         }
         spoolState = .running(task)
         latestSpoolTask = task
@@ -1852,6 +1899,9 @@ actor ArchiveSource: BookSource {
         let remaining = max(0, min(spoolBudget, diskSpoolLimit ?? spoolBudget) - spooledBytes)
         let overhead: Int64 = spoolEncrypted ? 28 : 0
         guard spoolEntryFits(id, remaining: remaining) else { return .budget }
+        if let pool = nestedSpoolPool, !spoolEntryFits(id, remaining: pool.available) {
+            return .budget
+        }
         let reservation = (archive?.entryHasSize(Int32(id)) ?? false)
             ? (archive?.uncompressedSize(ofEntry: Int32(id)) ?? 0) + overhead : remaining
         let reserved = spoolReservation.withLock { state in
@@ -1872,6 +1922,7 @@ actor ArchiveSource: BookSource {
 
     /// 宣言サイズのあるエントリが残予算に収まるか。未知サイズは書き込み時の上限で止める。
     private func spoolEntryFits(_ id: Int, remaining: Int64) -> Bool {
+        if let refusedSharedWrite, refusedSharedWrite.id == id, refusedSharedWrite.bytes > remaining { return false }
         guard let archive, archive.entryHasSize(Int32(id)) else { return true }
         let size = archive.uncompressedSize(ofEntry: Int32(id))
         let overhead: Int64 = spoolEncrypted ? 28 : 0
@@ -1881,14 +1932,21 @@ actor ArchiveSource: BookSource {
     /// 予算停止から終了処理までの間に上限がその場で上がった場合は、終了せずに続きの順序を返す。
     /// 判定と終了を同じ actor 区間で行い、上限の引き上げを読み落として停止したままにしない(CV3-4)。
     private func continueOrFinishSpooling(_ generation: UUID, budgetStopped: Bool) -> [Int]? {
+        let refusedCurrent = spoolOrder.indices.contains(spoolOrderPosition) &&
+            refusedSharedWrite?.id == spoolOrder[spoolOrderPosition]
+        let budgetStopped = budgetStopped || refusedCurrent
         if budgetStopped, generation == spoolGeneration, spoolIsActive, !Task.isCancelled,
            !assemblyLifetime.withLock({ $0.abandoned }), spoolDirectory != nil,
            spoolOrder.indices.contains(spoolOrderPosition) {
             let id = spoolOrder[spoolOrderPosition]
             let remaining = max(0, min(spoolBudget, diskSpoolLimit ?? spoolBudget) - spooledBytes)
-            if spoolEntryFits(id, remaining: remaining) { return Array(spoolOrder[spoolOrderPosition...]) }
+            let available = min(remaining, nestedSpoolPool?.available ?? .max)
+            if spoolEntryFits(id, remaining: available) { return Array(spoolOrder[spoolOrderPosition...]) }
         }
         finishSpooling(generation, keepWorkerForResume: budgetStopped)
+        if budgetStopped, generation == spoolGeneration, spoolInteractive, nestedSpoolPool != nil {
+            _ = budgetForSpoolStart(sizeLimit: spoolSizeLimit, reclaimForDisplay: true)
+        }
         return nil
     }
 
@@ -1898,7 +1956,7 @@ actor ArchiveSource: BookSource {
         if let data = primaryContents(ofEntry: Int32(id)) {
             outcome = ArchiveSpoolWorker.store(data, key: spoolEncrypted ? spoolKey : nil,
                 to: directory.appendingPathComponent(String(id), isDirectory: false),
-                byteLimit: max(0, min(spoolBudget, diskSpoolLimit ?? spoolBudget) - spooledBytes))
+                byteLimit: max(0, min(spoolBudget, diskSpoolLimit ?? spoolBudget) - spooledBytes), pool: nestedSpoolPool)
         } else { outcome = .skipped }
         return didSpool(id, outcome: outcome, generation: generation, directory: directory)
     }
@@ -1912,7 +1970,12 @@ actor ArchiveSource: BookSource {
         let storedBytes = spooledBytes
         spoolReservation.withLock { $0.bytes = storedBytes; $0.inFlight = 0 }
         guard active else { return false }
+        if refusedSharedWrite?.id == id { refusedSharedWrite = nil }
         switch outcome {
+        case .sharedBudget(let bytes):
+            refusedSharedWrite = (id, bytes)
+            spoolWaiters.resume(id)
+            return false
         case .stored(let data, _):
             spoolWaiters.resume(id, data: data)
         case .skipped:
@@ -1933,6 +1996,7 @@ actor ArchiveSource: BookSource {
             return
         }
         task.cancel()
+        pausedForBudget = false
         retiredSpoolTask = task
         spoolGeneration = UUID()
         spoolIsActive = false
@@ -1942,10 +2006,32 @@ actor ArchiveSource: BookSource {
         spoolWaiters.resume()
     }
 
-    func discardSpool() async {
+    func discardNestedSpool(_ expected: URL, requester: ArchiveSource, sequence: UInt64) async {
+        guard spoolDirectory == expected, !hasRunningSpool,
+              nestedSpoolPool?.isDisplayed(requester, sequence: sequence) == true else { return }
+        await startDiscardingSpool().value
+    }
+
+    func resumeNestedDisplay(sequence: UInt64) async {
+        guard let pool = nestedSpoolPool, pool.isDisplayed(self, sequence: sequence) else { return }
+        switch spoolState {
+        case .finished, .running: return
+        case .paused where !pausedForBudget: return
+        case .paused, .idle: break
+        }
+        _ = await beginSpoolingForDisplay(sizeLimit: spoolSizeLimit) {
+            pool.isDisplayed(self, sequence: sequence)
+        }
+    }
+
+    func discardSpool() async { await startDiscardingSpool().value }
+
+    private func startDiscardingSpool() -> Task<Void, Never> {
         pauseSpooling()
         let retired = retiredSpoolTask
         let directory = spoolDirectory
+        if let directory { nestedSpoolPool?.retire(directory) }
+        refusedSharedWrite = nil
         spoolDirectory = nil
         spooledIDs.removeAll()
         skippedSpoolIDs.removeAll()
@@ -1954,12 +2040,15 @@ actor ArchiveSource: BookSource {
         recentRawData.removeAll()
         spoolState = .idle
         // 取消し直前の atomic write も終わってからディレクトリを消す(設計書 §5)。
+        let pool = nestedSpoolPool
         let cleanup = Task.detached(priority: .utility) {
             await retired?.value
-            if let directory { try? FileManager.default.removeItem(at: directory) }
+            if let directory, (try? FileManager.default.removeItem(at: directory)) != nil {
+                pool?.removed(directory)
+            }
         }
         retiredSpoolTask = cleanup
-        await cleanup.value
+        return cleanup
     }
 
     private func finishSpooling(_ generation: UUID, keepWorkerForResume: Bool = false) {
@@ -1989,16 +2078,20 @@ actor ArchiveSource: BookSource {
                 spoolWorker = nil
                 spoolWorkerCursor = nil
             }
+            pausedForBudget = keepWorkerForResume
             spoolState = .paused
         }
         spoolWaiters.resume()
     }
 
     private func spooledOrWaitingData(for id: Int) async throws -> Data? {
+        if PageRequestIntent.isDisplay { nestedSpoolPool?.noteDisplay(self, directory: spoolDirectory) }
         if let data = spooledData(for: id) { return data }
         guard !spooledIDs.contains(id) else { return nil }
         if PageRequestIntent.isDisplay, case .serial = parallelMode {
-            if case .idle = spoolState {
+            if case .paused = spoolState, pausedForBudget, nestedSpoolPool != nil {
+                _ = await beginSpoolingForDisplay(sizeLimit: spoolSizeLimit)
+            } else if case .idle = spoolState {
                 _ = await beginSpoolingForDisplay(sizeLimit: spoolSizeLimit)
             } else if case .running = spoolState, !spoolInteractive {
                 guard await beginSpoolingForDisplay(sizeLimit: spoolSizeLimit) else { return nil }
