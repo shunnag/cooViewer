@@ -100,7 +100,6 @@ actor NestedFolderSource: ArchiveThumbnailOrdering {
     private var windowChildren: [ArchiveSource] = []
     private var positionKnown = false
     private var readingPositionSequence: UInt64 = 0
-    private var readingForward = true
     private var windowGeneration = UUID()
     private nonisolated let windowEpoch = OSAllocatedUnfairLock(initialState: UUID())
     private var activeWindowChild: ArchiveSource?
@@ -606,7 +605,6 @@ actor NestedFolderSource: ArchiveThumbnailOrdering {
         // 通知 Task の配送順が前後しても、新しい窓を古い位置で上書きしない。
         guard sequence > readingPositionSequence else { return }
         readingPositionSequence = sequence
-        readingForward = forward
         let readingIndex = childIndex(for: current)
         let readingArchive = readingIndex.flatMap { children[$0] as? ArchiveSource }
         let neighborEntry = forward ? next : previous
@@ -652,12 +650,12 @@ actor NestedFolderSource: ArchiveThumbnailOrdering {
     private func prepareDisplayChild(at index: Int) async {
         guard PageRequestIntent.isDisplay, mediaProfileApplied, spoolLimit != nil,
               let child = children[index] as? ArchiveSource else { return }
-        let targets = windowTargets(reading: index, forward: readingForward)
         let generation = windowGeneration
         let wasPreparing = preparationStarted
         guard await startDisplaySpool(child, generation: generation), generation == windowGeneration else { return }
         preparationStarted = true
-        if !windowChildren.contains(where: { $0 === child }) || !positionKnown { moveWindow(to: targets) }
+        // Only Book knows which volume follows the landing page in the active sort order.
+        if !windowChildren.contains(where: { $0 === child }) || !positionKnown { moveWindow(to: [child]) }
         if !wasPreparing, windowTask == nil { scheduleWindow(interactive: true) }
     }
 
@@ -732,14 +730,6 @@ actor NestedFolderSource: ArchiveThumbnailOrdering {
     private func childIndex(for entry: PageEntry?) -> Int? {
         guard let entry, case .child(let index, _) = locations[entry.id] else { return nil }
         return index
-    }
-
-    /// 読書中の子(書庫なら)と、読む向きで最も近い書庫の子。ページではなく子の順で数え、
-    /// PDF の子を読んでいる間も次の書庫のスプールを先に始める(CV4-1、cooViewer-kjw7)。
-    private func windowTargets(reading index: Int, forward: Bool) -> [ArchiveSource] {
-        let reading = children.indices.contains(index) ? children[index] as? ArchiveSource : nil
-        let neighbor = nearestArchiveChild(from: index + (forward ? 1 : -1), forward: forward)
-        return [reading, neighbor].compactMap { $0 }
     }
 
     /// 起点を含む 2 つの子だけを探し、PDF が続いても遠い子を窓へ引き込まない(CV4-1)。

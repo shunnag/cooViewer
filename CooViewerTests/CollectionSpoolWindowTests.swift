@@ -200,7 +200,13 @@ final class CollectionSpoolWindowTests: XCTestCase {
         oldRelease.signal()
         _ = await busy.value
         _ = await c.source.waitForSpoolCompletion()
-        XCTAssertEqual(c.order.withLock { $0.map(\.0) }, [2, 2, 3, 3])
+        XCTAssertEqual(c.order.withLock { $0.map(\.0) }, [2, 2])
+        // The sorted book places 5 after 2. Landing before its position notification
+        // must never reserve the physically adjacent volume 3.
+        await c.source.noteReadingPosition(current: c.page(2), next: c.page(5), previous: nil,
+                                           forward: true, sequence: 1)
+        _ = await c.source.waitForSpoolCompletion()
+        XCTAssertEqual(c.order.withLock { $0.map(\.0) }, [2, 2, 5, 5])
     }
 
     func testCurrentChildPromotesBackgroundSpoolAndKeepsPrefix() async throws {
