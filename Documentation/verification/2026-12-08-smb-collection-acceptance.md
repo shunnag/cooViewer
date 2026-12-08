@@ -36,3 +36,8 @@ S-7の初回には共有・プロセスの初回コストが重なる。これ�
 4回の巻移動に対応するタスク終了時にアプリのphys_footprintを取得した。10G共有は28,279,888 Bから最大28,394,576 B、HDD共有は28,427,344 Bから最大28,443,728 B。測定区間のサンプル値で、プロセス全体の最大瞬間値や大規模コーパスの上限を表さない。
 
 専用実機試験4件は両共有を通して失敗0。統合ホストの全体回帰は1,672件、スキップ3件、失敗0。これはKaitoKit 342d91c、cooViewer 660f214を基点に当日統合分を含めた実行。旧SwiftPM環境で成立しなかったPNG/JPEGのUTIを通る、実際のArchiveSource・アプリ表示テストを含む。実際のCPU・ストレージのコストには既存の2k RAR4／24万ページ、SMB一括読み69回・シーク24件、一部solid 7z直接アクセス試験の記録もある。
+
+
+## 再現方法
+
+[生成コード・範囲トレース・照合結果](smb-batch-acceptance-reproduction.tar.gz)の生成・測定コードを `/private/tmp/cooviewer-smb-batch` に置く。RAR 6.24、7zz、Python 3とzipを使用し、`generate.py`、`unique-reader.py`、`more-rar.py`、`prepare-mixed.py` の順に実行する。生成された `local` の内容を、検証用に新設した両共有の `cooViewer-synthetic-collection/batch-acceptance-v1` に配置する。実アプリは独立したbundle IDのチェックアウトを用い、同じ一時領域に置いた `cooViewer` に `setup.py` の観測点を追加する。`BatchSMBAcceptance.swift` を専用チェックアウトの `CooViewerTests` に加え、同ファイルにある4テストだけを並列無効で実行する。各テストは一時領域に媒体、保存バイト数、順序、計時結果のJSONを出力する。
