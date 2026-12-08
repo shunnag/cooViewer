@@ -32,7 +32,8 @@ extension ReaderWindowController {
 
     /// 処理したら true。未割り当てなら false(ビープへ)。
     func handleKeyEvent(_ event: NSEvent) -> Bool {
-        guard book != nil else { return false }
+        let preview = openingVolumeView.flatMap { $0.ownsPageInput ? $0 : nil }
+        guard book != nil || preview != nil else { return false }
         guard !event.modifierFlags.contains(.command) else { return false }
         guard let character = event.charactersIgnoringModifiers?.first else { return false }
         let modifiers = LegacyModifier.encode(keyEvent: event)
@@ -42,8 +43,16 @@ extension ReaderWindowController {
         }
         guard let binding = bindings.resolveKey(
             character: character, modifiers: modifiers,
-            fitMode: fitModeNumber, readsFromLeft: readsFromLeft),
+            fitMode: fitModeNumber, readsFromLeft: preview?.readsFromLeft ?? readsFromLeft),
             let action = binding.action else { return false }
+        if let preview {
+            switch action {
+            case .nextPage, .halfNextPage, .pageDownOrNextPage: preview.turn(forward: true)
+            case .previousPage, .halfPreviousPage, .pageUpOrPreviousPage: preview.turn(forward: false)
+            default: return false
+            }
+            return true
+        }
         perform(action, value: binding.value, leftHalf: nil)
         return true
     }

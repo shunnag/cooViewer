@@ -27,10 +27,13 @@ private enum EPUBRouting {
 /// 旧 Controller の表示/ナビゲーション部分に相当する(仕様書 §4.1-4.3)。
 @MainActor
 final class ReaderWindowController: NSWindowController {
-    private(set) var book: Book? {
+    // 先行表示を操作中も、旧本の画像とモデルは正式な採用まで残す。
+    // 通常のページ操作・編集・保存には、いま表示している完全な本だけを渡す。
+    var book: Book? { openingVolumeView?.ownsPageInput == true ? nil : adoptedBook }
+    private var adoptedBook: Book? {
         didSet {
             // 本の切替後に旧世代の保存を公開しない(設計書 §5、§7.3)。
-            if oldValue !== book { DeferredImageWriter.shared.cancelAll() }
+            if oldValue !== adoptedBook { DeferredImageWriter.shared.cancelAll() }
         }
     }
     /// 同期保存で不完全な一覧を確定位置と誤認しないため、復元時の観測を保持する(設計書 §7.4)。
@@ -198,6 +201,8 @@ final class ReaderWindowController: NSWindowController {
     private let openingProgressLabel = NSTextField(labelWithString: "")
     /// ドラッグジェスチャの方向 HUD(+Input から駆動。設計書 §2.4 の新規機能)
     let gestureHUD = GestureHUDView()
+    private var pendingOpeningVolume: (volume: NestedFolderSource.OpeningVolume, readsFromLeft: Bool)?
+    private(set) var openingVolumeView: OpeningVolumeView?
     /// 進捗表示を所有しているオープン処理の世代(nil = 進行中なし)
     private var openingFlowGeneration: Int?
     private var openingProgressName = ""
@@ -1327,6 +1332,7 @@ final class ReaderWindowController: NSWindowController {
         // Task の実行前に閉窓/次の要求が来ても、古い要求を開始しない。
         openGeneration &+= 1
         let generation = openGeneration
+        discardOpeningVolume()
         beginOpeningFromFailure(generation: generation, name: url.lastPathComponent)
         openBookTask?.cancel()
         let task = Task {
@@ -1638,6 +1644,13 @@ final class ReaderWindowController: NSWindowController {
             await source.configureSpooling(sizeLimit: preOpenSpoolLimit)
             await source.applyMediaProfile(realProfile)
             guard generation == openGeneration, !Task.isCancelled else { return }
+            if let collection = source as? NestedFolderSource,
+               !isThumbnailOverlayVisible, failedOpen == nil, window?.attachedSheet == nil,
+               !returningToCollection, retrying == nil, !fromSlideshow, !isSynthetic {
+                await requestOpeningVolume(from: collection, initialPageURL: initialPageURL, atPage: atPage,
+                                           atLastPage: atLastPage, generation: generation)
+                guard generation == openGeneration, !Task.isCancelled else { return }
+            }
             let book: Book
             if let returningPartial, let previous = returningPartial.partialState,
                returningPartial.source.url == source.url {
@@ -1752,7 +1765,17 @@ final class ReaderWindowController: NSWindowController {
             guard await waitForRetryFeedback(generation: generation) else { return }
             // 準備中の Book は閉窓時の保存対象にしない。保護状態・保存設定・
             // 初期位置・タイトルが揃い、最後の世代照合を通った後に同期で採用する。
-            endOpeningProgress(generation: generation)
+            // プレビューで実際に表示できた移動先だけを完全な合本へ引き継ぐ。
+            if let path = openingVolumeView?.navigatedPath,
+               let index = book.entries.firstIndex(where: { $0.pathInBook == path }) {
+                book.goTo(index: index)
+            }
+            let handoff = openingVolumeView
+            handoff?.freeze()
+            endOpeningProgress(generation: generation, keepingVolume: handoff != nil)
+            defer {
+                if let handoff, openingVolumeView === handoff { discardOpeningVolume() }
+            }
             preparedNextEPUB = nil
             replaceBook(book, persistence: persistence)
             if !returningToCollection { applyBookWindowSize() }
@@ -2531,7 +2554,7 @@ final class ReaderWindowController: NSWindowController {
     func replaceBook(_ book: Book?, persistence: ImageBookPersistence? = nil,
                      preservingPartialRecovery: Bool = false) {
         let preresampleDrain = cancelPreresampling()
-        if self.book !== book, let previous = self.book {
+        if adoptedBook !== book, let previous = adoptedBook {
             // 画像本を降ろす入口を集約し、先読み以外の長寿命処理も取り消して解放完了を待てるようにする(設計書 §5、§7.3)。
             let drain = previous.close()
             // 次の表示が中断されても空で閉じられない一覧を残さず、旧本の参照は非表示にしてから解放する(設計書 §5、§7.3)。
@@ -2563,7 +2586,7 @@ final class ReaderWindowController: NSWindowController {
         readerNotice.isHidden = true
         lastReaderNotice = nil
         resetInteractiveCurl()
-        self.book = book
+        adoptedBook = book
         // 本と同時に採用し、破棄された準備結果で現在の保存判断を変えない(設計書 §7.4)。
         imageBookPersistence = book.flatMap { current in
             persistence.flatMap { $0.bookID == ObjectIdentifier(current) ? $0 : nil }
@@ -3355,6 +3378,53 @@ final class ReaderWindowController: NSWindowController {
 
     // MARK: - オープン進捗 HUD
 
+    private func requestOpeningVolume(from source: NestedFolderSource, initialPageURL: URL?, atPage: Int?,
+                                      atLastPage: Bool, generation: Int) async {
+        let path = source.url.path
+        let saved = history.settings(displayName: source.displayName, path: path)
+        let sort = saved?.sortMode ?? settings.sortMode
+        let readsFromLeft = (saved?.readMode ?? settings.readMode).readsFromLeft
+        var landing: NestedFolderSource.OpeningLanding = .index(0)
+        if let initialPageURL { landing = .file(initialPageURL) }
+        else if let atPage { landing = .index(atPage) }
+        else if atLastPage { landing = .last }
+        else if settings.goToLastPageMode < 2, history.savedPage(forPath: path, inRecents: true) != nil {
+            let inRecents = await history.isWithinRecentLimit(path: path)
+            if let saved = history.savedPage(forPath: path, inRecents: inRecents) {
+                // 確認前に一方のページへ着地しない。自動復元の旧番号は先行巻の合計で解決する。
+                guard settings.goToLastPageMode == 1 else { return }
+                landing = saved.pagePath.map(NestedFolderSource.OpeningLanding.path) ?? .index(saved.page)
+            }
+        }
+        guard generation == openGeneration, !Task.isCancelled else { return }
+        await source.requestOpeningVolume(landing: landing, sort: sort) { [weak self] volume in
+            Task { @MainActor [weak self] in
+                guard let self, self.openGeneration == generation, self.openingFlowGeneration == generation else { return }
+                self.pendingOpeningVolume = (volume, readsFromLeft)
+                self.showOpeningVolumeIfReady()
+            }
+        }
+    }
+
+    private func showOpeningVolumeIfReady() {
+        guard !openingProgressBox.isHidden, openingFlowGeneration == openGeneration,
+              let pending = pendingOpeningVolume, let content = window?.contentView else { return }
+        pendingOpeningVolume = nil
+        let preview = OpeningVolumeView(volume: pending.volume, readsFromLeft: pending.readsFromLeft)
+        preview.frame = content.bounds
+        preview.autoresizingMask = [.width, .height]
+        preview.progress.stringValue = openingProgressLabel.stringValue
+        content.addSubview(preview)
+        openingVolumeView = preview
+        preview.start()
+    }
+
+    private func discardOpeningVolume() {
+        pendingOpeningVolume = nil
+        openingVolumeView?.discard()
+        openingVolumeView = nil
+    }
+
     /// オープン処理の開始を記録し、0.35 秒経っても終わらなければ HUD を出す
     /// (即終わる本でのちらつき防止)。大書庫入りフォルダの統合は全書庫の
     /// 一覧取得を伴い数十秒かかり得るため、無反応に見えるのを防ぐ
@@ -3392,13 +3462,14 @@ final class ReaderWindowController: NSWindowController {
     }
 
     /// オープン処理の終了(成功・失敗・ドリル前とも)。HUD を畳む
-    func endOpeningProgress(generation: Int) {
+    func endOpeningProgress(generation: Int, keepingVolume: Bool = false) {
         guard openingFlowGeneration == generation else { return }
-        endAnyOpeningProgress()
+        endAnyOpeningProgress(keepingVolume: keepingVolume)
     }
 
     /// 世代を問わず HUD を畳む(ドリル先の消失など、引き継ぎ先のない失敗用)
-    private func endAnyOpeningProgress() {
+    private func endAnyOpeningProgress(keepingVolume: Bool = false) {
+        if !keepingVolume { discardOpeningVolume() }
         minimumRetryFeedback?.task?.cancel()
         minimumRetryFeedback = nil
         openingFlowGeneration = nil
@@ -3411,9 +3482,11 @@ final class ReaderWindowController: NSWindowController {
         updateOpeningProgressText()
         openingProgressBox.isHidden = false
         openingProgressSpinner.startAnimation(nil)
+        showOpeningVolumeIfReady()
     }
 
     private func updateOpeningProgressText() {
+        defer { openingVolumeView?.progress.stringValue = openingProgressLabel.stringValue }
         let name = openingProgressName
         if let counts = openingProgressCounts, counts.total > 0 {
             openingProgressLabel.stringValue = String(
