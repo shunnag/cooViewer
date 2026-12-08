@@ -55,7 +55,7 @@ final class EPUBAtlasStore {
     /// 空セル+オフスクリーン蘇りを招かないよう、使っている間は退避しない)
     private var inUse: [String: Int] = [:]
     private let configuredLimit = 8
-    /// メモリ圧迫段階に応じた実効保持上限(normal=8, warning=4, critical=0)
+    /// メモリ圧迫段階に応じた実効保持上限(normal=8, warning=4, critical=1)
     private var limit: Int
     private let pressureObservation: MemoryPressureObservation
 
@@ -89,15 +89,20 @@ final class EPUBAtlasStore {
     /// 圧迫段階の変化: 保持上限を下げて未使用のアトラス(不可視ウインドウ/WebContent)を即退避する。
     /// normal 復帰時は上限だけ戻す(設計書 §5)
     func applyMemoryPressure(_ level: MemoryPressureLevel) {
+        let previousLimit = limit
         limit = Self.effectiveLimit(configured: configuredLimit, level: level)
-        if level != .normal { evictIfNeeded() }
+        if level != .normal {
+            // critical への移行時は以前のアイドル分を解放する。その後は直近の 1 冊を
+            // 共有し、連続するサムネイルごとに WebKit を起動し直さない。
+            evictIfNeeded(keepingAtMost: level == .critical && previousLimit > limit ? 0 : limit)
+        }
     }
 
     private static func effectiveLimit(configured: Int, level: MemoryPressureLevel) -> Int {
         switch level {
         case .normal: configured
         case .warning: max(1, configured / 2)
-        case .critical: 0
+        case .critical: 1
         }
     }
 
@@ -203,7 +208,7 @@ final class EPUBAtlasStore {
                 return nil
             }
             // 公開と同時に生成者と合流者の分の参照を積む(設計書 §5)。公開から各継続の
-            // 再開までに別の要求の evictIfNeeded(critical では上限 0)が走っても、
+            // 再開までに別の要求の evictIfNeededが走っても、
             // まだ受け取っていない新しいアトラスを退避して呼び出し元へ nil を返さない
             self.loading[key] = nil
             self.atlases[key] = created
@@ -253,9 +258,10 @@ final class EPUBAtlasStore {
         order.append(key)
     }
 
-    private func evictIfNeeded() {
+    private func evictIfNeeded(keepingAtMost maximum: Int? = nil) {
+        let maximum = maximum ?? limit
         var i = 0
-        while order.count > limit && i < order.count {
+        while order.count > maximum && i < order.count {
             let key = order[i]
             // 使用中のアトラスは退避しない(一時的な上限超過は許容)。await 中の
             // screenPlan/thumbnail が nil を掴む・オフスクリーンが蘇るのを防ぐ

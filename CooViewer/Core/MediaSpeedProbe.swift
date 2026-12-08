@@ -16,66 +16,59 @@ enum MediaSpeedProbe {
     private static let benchmarkBudget: TimeInterval = 0.25
     private static let benchmarkChunkBytes = 1 << 20
 
-    /// ボリューム(マウントポイント)単位の判定結果キャッシュと進行中プローブの合流表。
-    /// ベンチを同じボリュームで何度も走らせない(セッション内有効)
-    private static let cache = OSAllocatedUnfairLock(initialState: [String: MediaProfile]())
-    private static let inFlight = OSAllocatedUnfairLock(initialState: [String: Task<MediaProfile, Never>]())
+    private struct Volume: Sendable {
+        let mountPoint: String
+        let mountedFrom: String
+        let fileSystem: String
+        let isLocal: Bool
+        let cacheKey: String
 
-    /// url(本のファイル/フォルダ)が載るボリュームのプロファイルを返す。
-    /// 死んだ SMB マウントで Swift 協調スレッドプールを枯渇させないようボリューム別プローブキューで
-    /// 実行し、同一マウントへの並行要求も合流する(設計書 §7.3)。
-    static func profile(for url: URL) async -> MediaProfile {
-        let path = url.path
-        let mountKey = MountTableCache.live.current().mountPoint(forPath: path)
-        let task = inFlight.withLock { table -> Task<MediaProfile, Never> in
-            if let existing = table[mountKey] { return existing }
-            let created = Task<MediaProfile, Never>(priority: .userInitiated) {
-                await FileManagerProbe.queue(for: url).run {
-                    profileSync(path: path)
-                }
+        init?(path: String) {
+            var info = statfs()
+            guard statfs(path, &info) == 0 else { return nil }
+            mountPoint = withUnsafeBytes(of: info.f_mntonname) { raw in
+                String(decoding: raw.prefix(while: { $0 != 0 }), as: UTF8.self)
             }
-            table[mountKey] = created
-            return created
+            mountedFrom = mountedFromName(info)
+            fileSystem = fsTypeName(info)
+            isLocal = (info.f_flags & UInt32(MNT_LOCAL)) != 0
+            cacheKey = "\(mountPoint)|\(mountedFrom)|\(info.f_fsid.val.0):\(info.f_fsid.val.1)"
         }
-        let result = await task.value
-        inFlight.withLock { table in
-            if table[mountKey] == task { table[mountKey] = nil }
-        }
-        return result
     }
 
-    private static func profileSync(path: String) -> MediaProfile {
-        var fsInfo = statfs()
-        guard statfs(path, &fsInfo) == 0 else {
+    /// 完了した計測もセッション内で再利用する。再マウントはデバイス名と fsid で区別する。
+    private static let profiles = OSAllocatedUnfairLock(initialState: [String: Task<MediaProfile, Never>]())
+
+    static func profile(for url: URL) async -> MediaProfile {
+        let path = url.path
+        // statfs 自体も停止し得る。キューを選ぶときだけ字句上のパスを使い、
+        // 計測結果は symlink の参照先を含む実ボリュームが一致する要求だけで共有する。
+        guard let volume = await FileManagerProbe.queue(for: url).run({ Volume(path: path) }) else {
             logger.info("statfs failed for \(path); using unknown profile")
             return .unknown
         }
-        let mountPoint = withUnsafeBytes(of: fsInfo.f_mntonname) { raw in
-            String(decoding: raw.prefix(while: { $0 != 0 }), as: UTF8.self)
+        let task = profiles.withLock { table -> Task<MediaProfile, Never> in
+            if let existing = table[volume.cacheKey] { return existing }
+            let task = Task(priority: .userInitiated) {
+                await FileManagerProbe.queue(forPath: volume.mountPoint).run {
+                    classifyVolume(path: path, volume: volume)
+                }
+            }
+            table[volume.cacheKey] = task
+            return task
         }
-        // キーはマウントポイントだけでなくデバイス名と fsid も含める:
-        // 同じ /Volumes/名前 に別の物理デバイスがマウントし直されても
-        // 古い判定を使い回さないように(レビュー指摘)
-        let cacheKey = "\(mountPoint)|\(mountedFromName(fsInfo))|" +
-            "\(fsInfo.f_fsid.val.0):\(fsInfo.f_fsid.val.1)"
-        if let cached = cache.withLock({ $0[cacheKey] }) {
-            return cached
-        }
-        let profile = classifyVolume(path: path, fsInfo: fsInfo)
-        cache.withLock { $0[cacheKey] = profile }
-        return profile
+        return await task.value
     }
 
-    private static func classifyVolume(path: String, fsInfo: statfs) -> MediaProfile {
-        let isLocal = (fsInfo.f_flags & UInt32(MNT_LOCAL)) != 0
-        if !isLocal {
+    private static func classifyVolume(path: String, volume: Volume) -> MediaProfile {
+        if !volume.isLocal {
             let profile = MediaProfile.classify(
                 isLocalVolume: false, mediumType: .unknown, measuredMBPerSec: nil)
-            logger.info("media profile: network (\(fsTypeName(fsInfo), privacy: .public))")
+            logger.info("media profile: network (\(volume.fileSystem, privacy: .public))")
             return profile
         }
 
-        let medium = mediumType(mountedFrom: mountedFromName(fsInfo))
+        let medium = mediumType(mountedFrom: volume.mountedFrom)
         if medium == .unknown {
             // USB エンクロージャ等は Medium Type が取れないことが多い → 実測
             let measured = benchmark(path: path)

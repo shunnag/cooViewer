@@ -210,7 +210,11 @@ actor ImageResampler {
     /// normal への復帰は上限を戻すだけで埋め直さない(設計書 §5)
     func applyMemoryPressure(_ level: MemoryPressureLevel) {
         byteLimit = MemoryBudgetPolicy.effectiveLimit(configured: configuredByteLimit, level: level)
-        if level != .normal { evictIfNeeded() }
+        if level != .normal {
+            // 進行中の GPU 処理は自分の参照を保持し、完了後にスケーラも解放する。
+            metalFX = nil
+            evictIfNeeded()
+        }
     }
 
     /// 設計書 §5・§7.3: 初回の表示要求より先に小さな RGB/L8 で通常経路を温める。
