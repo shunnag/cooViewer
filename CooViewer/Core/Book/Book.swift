@@ -244,7 +244,10 @@ final class Book {
         var sum1: UInt64 = 0
         var sum2: UInt64 = 0
         for entry in entries {
-            let entrySeed = "\(entry.id)|\(entry.pathInBook)|\(entry.modificationDate?.timeIntervalSince1970 ?? 0)"
+            var entrySeed = "\(entry.id)|\(entry.pathInBook)|\(entry.modificationDate?.timeIntervalSince1970 ?? 0)"
+            if let url = entry.reflowEPUBURL, url.scheme == ArchiveEPUBReference.scheme, let revision = url.fragment {
+                entrySeed += "|" + revision
+            }
             var entryHash1: UInt64 = 5381
             var entryHash2: UInt64 = 52711
             for byte in entrySeed.utf8 {

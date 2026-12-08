@@ -146,7 +146,7 @@ extension ReaderWindowController {
                         // 名前・並び替え・削除のみ適用する(ページ編集は原 locator を
                         // 保持。cooViewer-rxj)
                         self.history.noteReflowBookmarks(
-                            path: targetURL.path,
+                            path: targetURL.epubHistoryKey,
                             bookmarks: resolved.map {
                                 ($0.name, $0.locator.spineIndex,
                                  $0.locator.progression, $0.locator.idref)

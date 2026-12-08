@@ -75,6 +75,8 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
     /// ネスト書庫/PDF のロック解除係(本の全ネスト階層で共有)
     private let unlocker: NestedUnlocker
     /// 保存パスワードのキー(実ファイルの正規化パス、ネストは親キー+書庫内パス)
+    private let memberOccurrences: [Int]
+    private var reflowSources: [URL: any BookSource] = [:]
     private let persistenceKey: PasswordVault.Key
     /// 置き場所の速度プロファイル(スプール方針に使う。既定=従来動作)
     private var mediaProfile: MediaProfile = .unknown
@@ -383,7 +385,7 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
     /// 一時展開パス(url が temp)から作った無意味なキーが静かに紛れ込むのを
     /// コンパイル時に防ぐため)
     init(url: URL, nestingDepth: Int = 0, unlocker: NestedUnlocker? = nil,
-         persistenceKey: PasswordVault.Key, sensitive: Bool = false,
+         persistenceKey: PasswordVault.Key, sensitive: Bool = false, memberOccurrences: [Int]? = nil,
          preferredEngine: ArchiveEngineKind = .kaitokit,
          engineFactory: ArchiveEngineFactory = .live,
          retryPolicy: AssemblyRetryPolicy = .default,
@@ -398,6 +400,7 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         self.nestingDepth = nestingDepth
         self.unlocker = unlocker ?? NestedUnlocker()
         self.persistenceKey = persistenceKey
+        self.memberOccurrences = memberOccurrences ?? Array(repeating: 0, count: persistenceKey.components.dropFirst().count)
         self.preferredEngine = preferredEngine
         self.engineFactory = engineFactory
         self.retryPolicy = retryPolicy
@@ -466,7 +469,7 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
     /// cooViewer-6ax)。name は書庫内パス: 合成 url の拡張子がプール判定/型判定に
     /// 使われる(disk は決して読まない)。sensitive は常に true(暗号化祖先由来)
     init(data: Data, name: String, nestingDepth: Int, unlocker: NestedUnlocker,
-         persistenceKey: PasswordVault.Key, sensitive: Bool = true,
+         persistenceKey: PasswordVault.Key, sensitive: Bool = true, memberOccurrences: [Int]? = nil,
          preferredEngine: ArchiveEngineKind = .kaitokit,
          engineFactory: ArchiveEngineFactory = .live,
          retryPolicy: AssemblyRetryPolicy = .default,
@@ -481,6 +484,7 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         self.nestingDepth = nestingDepth
         self.unlocker = unlocker
         self.persistenceKey = persistenceKey
+        self.memberOccurrences = memberOccurrences ?? Array(repeating: 0, count: persistenceKey.components.dropFirst().count)
         self.preferredEngine = preferredEngine
         self.engineFactory = engineFactory
         self.retryPolicy = retryPolicy
@@ -749,8 +753,7 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
                 ))
             } else if nestingDepth < 2,
                       SupportedTypes.isBookFileName(lastComponent) {
-                // 固定レイアウト EPUB は合本へ取り込む。リフロー EPUB は
-                // appendNestedPages で従来どおり黙って除外する(仕様書 §4.17)。
+                // EPUB は画像ページまたはリフローの代理エントリとして取り込む。
                 // 暗号化祖先下の FXL は c6s.23 のメモリ経路だけで取り込む
                 candidates.append((index: index, path: name))
             }
@@ -821,6 +824,7 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
                 assemblyLifetime.withLock { $0.task = nil }
                 locations.removeAll()
                 children.removeAll()
+                reflowSources.removeAll()
             }
             touchDecodedState()
             throw error
@@ -840,7 +844,19 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
             (try? directory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
                 .volumeAvailableCapacityForImportantUsage
         }
+        var names: [String: Int] = [:]
+        var occurrences: [Int32: Int] = [:]
+        for candidate in candidates {
+            occurrences[candidate.index] = names[candidate.path, default: 0]
+            names[candidate.path, default: 0] += 1
+        }
         let context = NestedPreparationContext(
+            memberOccurrences: memberOccurrences, occurrences: occurrences,
+            readEPUB: { [weak self] candidate, url in
+                guard let data = try await self?.readingReflowData(candidate),
+                      ArchiveEPUBReference.revision(of: data) == url.fragment else { return nil }
+                return try EPUBPublication(data: data, displayURL: url)
+            },
             depth: nestingDepth, sensitive: contentIsSensitive || headerLocked || archive.isEncrypted(),
             unlocker: unlocker, persistenceKey: persistenceKey, engine: preferredEngine,
             factory: engineFactory, policy: retryPolicy, powerState: powerState, spoolPool: nestedSpoolPool,
@@ -907,18 +923,26 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
             guard offset < Self.nestedIDStride else { break }
             let id = idBase + offset
             locations[id] = .child(sourceIndex: sourceIndex, entry: childEntry)
+            if let url = childEntry.reflowEPUBURL { reflowSources[url] = child }
             result.append(PageEntry(
                 id: id,
                 name: childEntry.name,
                 pathInBook: candidate.path + "/" + childEntry.pathInBook,
                 fileURL: nil,
                 creationDate: nil,
-                modificationDate: nil
+                modificationDate: nil, reflowEPUBURL: childEntry.reflowEPUBURL
             ))
         }
     }
 
+    func preparsedReflowPublication(for candidate: URL) async -> EPUBPublication? {
+        await reflowSources[candidate]?.preparsedReflowPublication(for: candidate)
+    }
+
     private struct NestedPreparationContext: Sendable {
+        let memberOccurrences: [Int]
+        let occurrences: [Int32: Int]
+        let readEPUB: @Sendable ((index: Int32, path: String), URL) async throws -> EPUBPublication?
         let depth: Int
         let sensitive: Bool
         let unlocker: NestedUnlocker
@@ -978,6 +1002,7 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         // 子のキーは一時展開パス(fileURL)ではなく親キー+書庫内パスで組む
         // (temp パスは起動ごとに変わり保存キーとして無意味になるため)
         let childKey = persistenceKey.nested(entryPath: candidate.path)
+        let occurrences = context.memberOccurrences + [context.occurrences[candidate.index, default: 0]]
         // 暗号化祖先由来の子は復号済み平文を disk に置かずメモリから開く。ただし
         // RAM 常駐(プールで共有/複製)が重い大きな書庫/PDF は現行の平文 temp へ
         // フォールバックする(EPUB は 6ax/c6s.23 によりスキップ)。非機微な子は
@@ -994,8 +1019,14 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
             // 判定で得たページ情報を子へ渡す(cooViewer-oxr.44、設計書 §2.4)。
             let imageOnlyPageInfos = probe.isFixedLayout
                 ? nil : EPUBImageOnlyHeuristic.imageOnlyPageInfos(probe)
-            guard probe.isFixedLayout || imageOnlyPageInfos != nil else { return .skipped }
-            if sensitive {
+            if !probe.isFixedLayout, imageOnlyPageInfos == nil {
+                guard !sensitive || useMemory else { return .skipped }
+                let url = try ArchiveEPUBReference.url(key: childKey, occurrences: occurrences, data: data)
+                let read = context.readEPUB
+                child = ArchiveReflowEPUBSource(url: url, sensitive: sensitive, hasDuplicateName: occurrences.contains { $0 > 0 }) {
+                    try await read(candidate, url)
+                }
+            } else if sensitive {
                 // c6s.23: probe が OCF の Data を保持するため、そのまま子へ渡せば
                 // 6ax の平文 temp 禁止を守れる。実サイズが上限超なら temp へ
                 // フォールバックせずスキップする(PDF/書庫との非対称は意図的)
@@ -1016,8 +1047,6 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
                     throw error
                 }
             }
-            // EPUBSource は FXL または画像のみの非 DRM に限る。通常のリフロー・
-            // DRM・破損は仕様書 §4.17 に従い黙って除外し、unlocker には渡さない
         } else if isPDF {
             if useMemory {
                 child = try PDFSource(data: data)
@@ -1032,7 +1061,7 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         } else if useMemory {
             let nested = try ArchiveSource(
                 data: data, name: candidate.path, nestingDepth: nestingDepth + 1,
-                unlocker: unlocker, persistenceKey: childKey, sensitive: true,
+                unlocker: unlocker, persistenceKey: childKey, sensitive: true, memberOccurrences: occurrences,
                 preferredEngine: preferredEngine, engineFactory: engineFactory, retryPolicy: retryPolicy, powerState: powerState,
                 nestedSpoolPool: context.spoolPool, extractorPoolSizing: extractorPoolSizing)
             child = nested
@@ -1041,7 +1070,7 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
             do {
                 child = try ArchiveSource(
                     url: fileURL, nestingDepth: nestingDepth + 1,
-                    unlocker: unlocker, persistenceKey: childKey, sensitive: sensitive,
+                    unlocker: unlocker, persistenceKey: childKey, sensitive: sensitive, memberOccurrences: occurrences,
                     preferredEngine: preferredEngine, engineFactory: engineFactory, retryPolicy: retryPolicy, powerState: powerState,
                     nestedSpoolPool: context.spoolPool, extractorPoolSizing: extractorPoolSizing)
             } catch {
@@ -1110,6 +1139,13 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         return value.data
     }
 
+    private func readingReflowData(_ candidate: (index: Int32, path: String)) throws -> Data? {
+        try Task.checkCancellation()
+        // 列挙後に開き直した巻も、通常の表示と同じ復号状態の保持上限に数える。
+        defer { touchDecodedState() }
+        return try nestedChildData(candidate)
+    }
+
     private func nestedChildData(_ candidate: (index: Int32, path: String)) throws -> Data? {
         guard let archive else { return nil }
         if archive.entryHasSize(candidate.index) {
@@ -1117,6 +1153,7 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
             guard uncompressedSize <= Self.nestedEntrySizeLimit else { return nil }
         }
         primaryHasDecodedState = true
+        primaryCursor = Int(candidate.index) + 1
         return try archive.readContents(ofEntry: candidate.index)
     }
 
@@ -1599,6 +1636,7 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
             self.buildTask = nil
             self.locations.removeAll()
             self.children.removeAll()
+            self.reflowSources.removeAll()
             self.recentRawData.removeAll()
             await unlocker.addKnown(password)
             return .accepted

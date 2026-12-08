@@ -82,6 +82,30 @@ final class EPUBAtlasStoreTests: XCTestCase {
         XCTAssertEqual(stubs.map(\.invalidateCount), [0, 0], "方針の変更でアトラスを捨てない")
     }
 
+    func testArchiveContentRevisionSeparatesAtlasesAndKeepsTheReadingKey() async throws {
+        let key = PasswordVault.Key.file(path: "/tmp/outer.zip").nested(entryPath: "book.epub")
+        var created: [EPUBPublication] = []
+        let store = EPUBAtlasStore(makeAtlas: { created.append($0); return AtlasStub(publication: $0) })
+        let metrics = EPUBScreenMetrics(viewportSize: CGSize(width: 600, height: 800), settings: .init())
+        var urls: [URL] = []
+        for text in ["first edition", "second edition"] {
+            let data = Self.epubData(identifier: "unchanged-publisher-id", body: text)
+            let url = try ArchiveEPUBReference.url(key: key, occurrences: [0], data: data)
+            let publication = try EPUBPublication(data: data, displayURL: url)
+            _ = await store.screenPlan(for: url, metrics: metrics, preparsed: publication)
+            urls.append(url)
+            XCTAssertTrue(created.last === publication)
+        }
+        XCTAssertNotEqual(urls[0], urls[1])
+        XCTAssertEqual(urls[0].epubHistoryKey, urls[1].epubHistoryKey)
+        XCTAssertNotEqual(urls[0].epubCensusIdentifier("same"), urls[1].epubCensusIdentifier("same"))
+        XCTAssertNotEqual(ArchiveEPUBReference.thumbnailVersion([(0, urls[0])]),
+                          ArchiveEPUBReference.thumbnailVersion([(0, urls[1])]))
+        let wrong = await store.screenPlan(for: urls[0], metrics: metrics, preparsed: created[1])
+        XCTAssertNil(wrong)
+        XCTAssertEqual(created.count, 2)
+    }
+
     func testScreenPlanUsesMatchingPreparsedPublication() async throws {
         let directory = try TestFixtures.makeTempDir()
         defer { try? FileManager.default.removeItem(at: directory) }

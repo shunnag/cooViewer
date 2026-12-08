@@ -146,11 +146,12 @@ final class EPUBAtlasStore {
     private func atlas(
         for url: URL, preparsed: EPUBPublication?
     ) async -> (key: String, atlas: any EPUBScreenAtlasing)? {
-        let key = CanonicalPath.normalize(url.path)
+        if !url.isFileURL, preparsed?.url != url { return nil }
+        let key = url.isFileURL ? CanonicalPath.normalize(url.path) : url.absoluteString
         var canUsePreparsed = true
         if var hit = atlases[key] {
             let checkTime = now()
-            if checkTime - hit.lastIdentityCheck >= identityRecheckInterval {
+            if url.isFileURL, checkTime - hit.lastIdentityCheck >= identityRecheckInterval {
                 // cooViewer-oxr.66: NAS への stat はキーごとに最大 5 秒に 1 回。
                 // 差替えを検知した古いアトラスは即座に止め、同じ要求で再構築する。
                 hit.lastIdentityCheck = checkTime
@@ -185,7 +186,7 @@ final class EPUBAtlasStore {
         // cooViewer-oxr.42 / 設計書 §2.4: 代理ソースが保持する解析済み
         // publication は同じ正規化パスに限って使い、EPUB の再解析を避ける。
         let supplied = canUsePreparsed ? preparsed.flatMap {
-            CanonicalPath.normalize($0.url.path) == key ? $0 : nil
+            (url.isFileURL ? CanonicalPath.normalize($0.url.path) == key : $0.url == url) ? $0 : nil
         } : nil
         let taskID = UUID()
         let task = Task { [weak self] () -> CachedAtlas? in
@@ -231,7 +232,7 @@ final class EPUBAtlasStore {
     }
 
     private func fileIdentity(for url: URL) -> FileIdentity? {
-        guard let attributes = try? FileManager.default.attributesOfItem(
+        guard url.isFileURL, let attributes = try? FileManager.default.attributesOfItem(
             atPath: url.path),
               let modificationDate = attributes[.modificationDate] as? Date,
               let size = (attributes[.size] as? NSNumber)?.uint64Value

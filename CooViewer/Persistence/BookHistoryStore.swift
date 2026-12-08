@@ -101,7 +101,7 @@ final class BookHistoryStore {
     /// シンボリックリンク(/var → /private/var 等)を解決した正規形で比較する
     /// (PasswordVault と共通の CanonicalPath.normalize)
     private func normalize(_ path: String) -> String {
-        CanonicalPath.normalize(path)
+        ArchiveEPUBReference.fromHistoryKey(path)?.epubHistoryKey ?? CanonicalPath.normalize(path)
     }
 
     private func stateURL(forNormalizedPath path: String) -> URL {
@@ -238,6 +238,15 @@ final class BookHistoryStore {
 
     /// 移動した本の再配置: 同じファイル名の状態だけを対象に URL ブックマークを
     /// 解決し、要求パスを指していれば新しいキーへ移し替える(参照ミス時のみ)
+    private static func bookmarkMatches(resolved: URL, oldKey: String, newKey: String) -> Bool {
+        let old = ArchiveEPUBReference.fromHistoryKey(oldKey), new = ArchiveEPUBReference.fromHistoryKey(newKey)
+        if let old, let new {
+            return old.deletingLastPathComponent().lastPathComponent == new.deletingLastPathComponent().lastPathComponent
+                && CanonicalPath.normalize(resolved.path) == new.epubContainingFile.path
+        }
+        return old == nil && new == nil && CanonicalPath.normalize(resolved.path) == newKey
+    }
+
     private func relocateState(toNormalizedPath path: String) -> BookStateRecord? {
         let requestedName = (path as NSString).lastPathComponent
         // 再配置候補のファイル名索引を一度だけ構築し、索引に無いファイル名
@@ -266,10 +275,10 @@ final class BookHistoryStore {
                 resolvingBookmarkData: bookmarkData,
                 options: [.withoutUI, .withoutMounting],
                 relativeTo: nil, bookmarkDataIsStale: &stale),
-                normalize(resolved.path) == path else { continue }
+                Self.bookmarkMatches(resolved: resolved, oldKey: state.path, newKey: path) else { continue }
             let oldPath = state.path
             state.path = path
-            if stale, let refreshed = try? URL(fileURLWithPath: path).bookmarkData() {
+            if stale, let refreshed = try? resolved.bookmarkData() {
                 state.urlBookmark = refreshed
             }
             // 新しい状態を永続化できてから旧ファイルを外す。先に削除すると、
@@ -731,6 +740,7 @@ final class BookHistoryStore {
     /// パスごとに bookmarkRecheckInterval に 1 回まで。作れなかったとき(外れたボリューム・
     /// 消えたファイル)も確認時刻を残し、届かないファイルへの I/O を保存ごとに繰り返さない
     private func updateURLBookmark(_ state: inout BookStateRecord, path: String) {
+        let file = ArchiveEPUBReference.fromHistoryKey(path)?.epubContainingFile ?? URL(fileURLWithPath: path)
         let checkTime = now()
         // ブックマークの無い状態(新規・空になって消えた後の作り直し)はすぐ作る。
         // 前回作れなかったときだけ間隔を待つ
@@ -741,13 +751,13 @@ final class BookHistoryStore {
             bookmarkedFiles[path] = known
             if state.urlBookmark != nil {
                 // 消えている(nil)ときは作り直せないので今のブックマークを保つ
-                guard let current = Self.fileID(atPath: path), current != known.fileID else { return }
+                guard let current = Self.fileID(atPath: file.path), current != known.fileID else { return }
             }
         }
         // 同一性はブックマークより先に読む: 間で差し替わっても次の確認で食い違いとして拾える
-        let fileID = Self.fileID(atPath: path)
+        let fileID = Self.fileID(atPath: file.path)
         urlBookmarkAttemptCount += 1
-        guard let data = try? URL(fileURLWithPath: path).bookmarkData() else {
+        guard let data = try? file.bookmarkData() else {
             // 同一性を記録しないので、次の確認でファイルが読めれば作り直す
             bookmarkedFiles[path] = BookmarkedFile(fileID: nil, checkedAt: checkTime, creationFailed: true)
             return

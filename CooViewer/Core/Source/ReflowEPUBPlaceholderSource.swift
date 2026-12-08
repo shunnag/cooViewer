@@ -84,6 +84,10 @@ struct ReflowEPUBPlaceholderSource: BookSource {
     }
 
     func image(for entry: PageEntry, maxPixelSize: Int?) async throws -> CGImage {
+        try Self.cover(of: publication, name: url.lastPathComponent, maxPixelSize: maxPixelSize)
+    }
+
+    static func cover(of publication: EPUBPublication, name: String, maxPixelSize: Int?) throws -> CGImage {
         try Task.checkCancellation()
         // Washi のフォールバック連鎖(cover-image → EPUB2 meta → landmarks の
         // cover → cover を含む名前の画像)で表紙を解決する。宣言のない本でも
@@ -92,7 +96,7 @@ struct ReflowEPUBPlaceholderSource: BookSource {
             return cover
         }
         return try Self.titleCard(
-            title: publication.metadata.mainTitle ?? url.lastPathComponent,
+            title: publication.metadata.mainTitle ?? name,
             author: publication.metadata.creators.first?.value)
     }
 

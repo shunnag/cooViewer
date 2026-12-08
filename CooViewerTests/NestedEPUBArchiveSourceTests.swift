@@ -1,11 +1,13 @@
+import AppKit
 import Foundation
+import Washi
 import XCTest
 
 @testable import cooViewer
 
 /// 書庫内固定レイアウト EPUB の合本取り込み(cooViewer-c6s.14)を検証する。
 /// 既存の書庫/PDF 回帰は NestedArchiveSourceTests が担当し、ここでは EPUB の
-/// 対象境界(FXL のみ、暗号化祖先下はメモリ限定、リフローは黙殺)を固定する。
+/// 画像ページとリフローの代理ページ、暗号化祖先下のメモリ経路を検証する。
 final class NestedEPUBArchiveSourceTests: XCTestCase {
     private var tempDir: URL!
 
@@ -116,8 +118,9 @@ final class NestedEPUBArchiveSourceTests: XCTestCase {
               <manifest>
                 <item id="chapter" href="chapter.xhtml"
                       media-type="application/xhtml+xml"/>
+                <item id="ending" href="ending.xhtml" media-type="application/xhtml+xml"/>
               </manifest>
-              <spine><itemref idref="chapter"/></spine>
+              <spine><itemref idref="chapter"/><itemref idref="ending"/></spine>
             </package>
             """
         let chapter = """
@@ -131,6 +134,7 @@ final class NestedEPUBArchiveSourceTests: XCTestCase {
             ("META-INF/container.xml", Data(containerXML.utf8)),
             ("OEBPS/package.opf", Data(package.utf8)),
             ("OEBPS/chapter.xhtml", Data(chapter.utf8)),
+            ("OEBPS/ending.xhtml", Data(chapter.utf8)),
         ])
     }
 
@@ -155,9 +159,91 @@ final class NestedEPUBArchiveSourceTests: XCTestCase {
         }
     }
 
-    /// リフロー EPUB は固定レイアウト画像パイプラインに入れず、従来どおり
-    /// 仕様書 §4.17 の黙殺で他のページだけを残す(cooViewer-c6s.23)。
-    func testReflowEPUBIsSkippedSilently() async throws {
+    @MainActor
+    func testReaderEntersNestedNovelReturnsAndRelocatesItsOwnBookmarks() async throws {
+        let novel = reflowEPUBData()
+        let nested = zipData([("nested/novel.epub", novel), ("nested/novel.epub", novel)])
+        let outer = try writeZip(named: "outer.zip", [("00.png", png(width: 30)), ("01.zip", nested), ("02.png", png(width: 40))])
+        let source = try ArchiveSource(url: outer)
+        let entries = try await source.entries()
+        // フォルダ合本ではフォルダ自体も1段として数える。上限内の ZIP→EPUB は開ける。
+        _ = try writeZip(named: "shallow.zip", [("single.epub", novel)])
+        let grouped = NestedFolderSource(folder: try FolderSource(url: tempDir, readSubFolders: false))
+        let groupedEntries = try await grouped.entries()
+        let groupedRef = try XCTUnwrap(groupedEntries.compactMap(\.reflowEPUBURL).first)
+        let groupedBook = await grouped.preparsedReflowPublication(for: groupedRef)
+        XCTAssertEqual(groupedBook?.url, groupedRef)
+        XCTAssertEqual(groupedEntries.compactMap(\.reflowEPUBURL).count, 1)
+        let refs = entries.compactMap(\.reflowEPUBURL)
+        XCTAssertEqual(Set(refs.map(\.epubHistoryKey)).count, 2)
+        XCTAssertEqual(Set(entries.map(\.pathInBook)).count, entries.count)
+        let target = try XCTUnwrap(refs.first)
+        let parsed = await source.preparsedReflowPublication(for: target)
+        XCTAssertEqual(parsed?.url, target)
+        let suite = "archive-epub-test-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = SettingsStore(defaults: defaults)
+        settings.registerDefaults()
+        defaults.set(1, forKey: "GoToLastPage")
+        defaults.set(ReadMode.leftToRightSingle.rawValue, forKey: "ReadMode")
+        let stateDir = tempDir.appendingPathComponent("history")
+        let history = BookHistoryStore(defaults: defaults, directory: stateDir)
+        let win = NSWindow(contentRect: NSRect(x: -20000, y: -20000, width: 700, height: 700),
+                           styleMask: [.borderless], backing: .buffered, defer: false)
+        let controller = ReaderWindowController(window: win, history: history, settings: settings)
+        controller.workspaceNotificationCenter = NotificationCenter()
+        controller.setUpContentViews(in: win)
+        defer { controller.dismissEPUBMode(); controller.replaceBook(nil); win.orderOut(nil) }
+        await controller.openBook(at: outer, atPage: 1, allowCollectionDrill: false).value
+        let limit = ContinuousClock.now + .seconds(6)
+        while controller.epubSession == nil && ContinuousClock.now < limit { try await Task.sleep(for: .milliseconds(5)) }
+        let session = try XCTUnwrap(controller.epubSession)
+        XCTAssertTrue(refs.contains(session.url))
+        XCTAssertEqual(controller.currentBookFileURL?.path, CanonicalPath.normalize(outer.path))
+        let context = try XCTUnwrap(controller.epubCollectionContext)
+        XCTAssertEqual(context.entryIndex, 1)
+        controller.toggleEPUBBookmark()
+        XCTAssertEqual(history.savedReflowBookmarks(forPath: session.url.epubHistoryKey).count, 1)
+        for other in refs where other != session.url {
+            XCTAssertTrue(history.savedReflowBookmarks(forPath: other.epubHistoryKey).isEmpty)
+        }
+        controller.openCollectionEntry(context: context, at: 3, forward: true)
+        let returning = ContinuousClock.now + .seconds(6)
+        while (controller.book?.currentIndex != 3 || controller.isEPUBMode) && ContinuousClock.now < returning {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let book = try XCTUnwrap(controller.book)
+        XCTAssertEqual(book.entries[book.currentIndex].pathInBook, "02.png")
+        XCTAssertEqual(history.recentPaths(), [CanonicalPath.normalize(outer.path)])
+        history.noteClosedReflow(path: session.url.epubHistoryKey, spineIndex: 1, progression: 0.65,
+                                 idref: "ending", forceRememberBeyondRecents: true)
+        let moved = tempDir.appendingPathComponent("renamed.zip")
+        try FileManager.default.moveItem(at: outer, to: moved)
+        let reopened = try ArchiveSource(url: moved)
+        let movedEntries = try await reopened.entries()
+        let movedRef = try XCTUnwrap(movedEntries.compactMap(\.reflowEPUBURL).first {
+            $0.deletingLastPathComponent().lastPathComponent == session.url.deletingLastPathComponent().lastPathComponent
+        })
+        let fresh = BookHistoryStore(defaults: defaults, directory: stateDir)
+        XCTAssertEqual(fresh.savedReflowBookmarks(forPath: movedRef.epubHistoryKey).count, 1)
+        XCTAssertEqual(fresh.savedReflowPosition(forPath: movedRef.epubHistoryKey, inRecents: false)?.progression, 0.65)
+        let reopenedWindow = NSWindow(contentRect: win.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        let reader = ReaderWindowController(window: reopenedWindow, history: fresh, settings: settings)
+        reader.setUpContentViews(in: reopenedWindow)
+        defer { reader.dismissEPUBMode(); reader.replaceBook(nil); reopenedWindow.orderOut(nil) }
+        await reader.openBook(at: moved, atPage: 1, allowCollectionDrill: false).value
+        let restoreLimit = ContinuousClock.now + .seconds(6)
+        while reader.epubView?.currentLocator.spineIndex != 1 && ContinuousClock.now < restoreLimit {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(reader.epubSession?.url, movedRef)
+        XCTAssertEqual(reader.epubSession?.bookmarks.count, 1)
+        XCTAssertEqual(reader.epubView?.currentLocator.spineIndex, 1)
+    }
+
+    /// 本文は書庫から必要時に読み、列挙時の平文コピーを作らない。
+    func testReflowEPUBBecomesAReadableMemoryBackedPlaceholder() async throws {
         let uniqueName = "novel-\(UUID().uuidString).epub"
         let url = try writeZip(named: "nested-reflow.zip", [
             ("00.avifs", png(width: 40)),
@@ -167,13 +253,16 @@ final class NestedEPUBArchiveSourceTests: XCTestCase {
         let source = try ArchiveSource(url: url)
         let entries = try await source.entries()
 
-        XCTAssertEqual(entries.map(\.pathInBook), ["00.avifs", "10.avifs"])
-
+        XCTAssertEqual(entries.map(\.name), ["00.avifs", uniqueName, "10.avifs"])
+        let ref = try XCTUnwrap(entries[1].reflowEPUBURL)
+        XCTAssertFalse(ref.isFileURL)
+        XCTAssertEqual(ref.epubContainingFile.path, CanonicalPath.normalize(url.path))
+        let book = await source.preparsedReflowPublication(for: ref)
+        XCTAssertEqual(book?.url, ref)
+        XCTAssertEqual(book?.readingOrder.count, 2)
         let excluded = await source.excludedChildCount()
-        XCTAssertEqual(excluded, 0, "仕様上の EPUB 省略を不完全な合本と数えない")
+        XCTAssertEqual(excluded, 0)
 
-        // cooViewer-cj2: source を生存させたまま spool を調べ、棄却した
-        // リフロー EPUB が nested temp に作られていないことを固定する。
         let root = ArchiveSource.spoolRoot()
         let pidPrefix = "\(ProcessInfo.processInfo.processIdentifier)-"
         let directories = (try? FileManager.default.contentsOfDirectory(
@@ -197,7 +286,7 @@ final class NestedEPUBArchiveSourceTests: XCTestCase {
         let inner = zipData([("inside.avifs", png(width: 41))])
         let url = try writeZip(named: "rejected-epub-before-archive.zip", [
             ("00.avifs", png(width: 40)),
-            ("novel.epub", reflowEPUBData()),
+            ("broken.epub", Data("invalid OCF".utf8)),
             ("inner.zip", inner),
         ])
         let source = try ArchiveSource(url: url)
@@ -268,9 +357,8 @@ final class NestedEPUBArchiveSourceTests: XCTestCase {
     // c6s.23 の 256MiB 上限は注入できず、同サイズのテスト fixture は過大なので
     // 上限超テストは置かない。展開前の宣言サイズと展開後の実サイズを実装で守る。
 
-    /// 暗号化祖先下でもリフロー EPUB は FXL 画像パイプラインへ入れず、
-    /// cooViewer-cj2 の probe で黙殺して平文 temp を作らない(6ax/c6s.23)。
-    func testEncryptedParentReflowEPUBStaysAbsentWithoutTemp() async throws {
+    /// 暗号化した書庫内の本文は解錠後もメモリで開く。
+    func testEncryptedParentReflowEPUBOpensWithoutTemp() async throws {
         let uniqueName = "novel-\(UUID().uuidString).epub"
         let stage = tempDir.appendingPathComponent("encrypted-reflow")
         try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: true)
@@ -294,8 +382,12 @@ final class NestedEPUBArchiveSourceTests: XCTestCase {
         let unlocked = await source.checkAndSetPassword("sesame")
         XCTAssertEqual(unlocked, .accepted)
         let entries = try await source.entries()
-        XCTAssertEqual(entries.map(\.pathInBook), ["visible.avifs"])
-        XCTAssertEqual(entries.map(\.id), [0])
+        XCTAssertEqual(entries.map(\.name), ["visible.avifs", uniqueName])
+        let ref = try XCTUnwrap(entries[1].reflowEPUBURL)
+        let publication = await source.preparsedReflowPublication(for: ref)
+        XCTAssertEqual(publication?.url, ref)
+        let protected = await source.containsProtectedContent()
+        XCTAssertTrue(protected)
 
         // source を生存させたまま spool を調べ、リフロー EPUB の候補名を持つ
         // 平文 temp が無いことを固定する。UUID 名なので別テストとは衝突しない。
