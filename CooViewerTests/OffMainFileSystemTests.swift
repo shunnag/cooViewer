@@ -380,6 +380,8 @@ final class SiblingBooksOffMainTests: XCTestCase {
                               styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         let controller = ReaderWindowController(window: window, history: try makeHistory())
+        // この試験の Shift+C/D は出荷時の割当。利用者が解除・再割当した状態でも同じ操作を検証する。
+        controller.bindings = .builtInDefaults
         let reader = controller.readerViewForInput
         window.contentView = reader
         reader.delegate = controller
@@ -392,7 +394,9 @@ final class SiblingBooksOffMainTests: XCTestCase {
             let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .shift,
                 timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
                 characters: key, charactersIgnoringModifiers: key, isARepeat: false, keyCode: code))
+            let before = controller.adjacentBookRequest
             window.sendEvent(event)
+            XCTAssertEqual(controller.adjacentBookRequest, before + 1)
             let deadline = ContinuousClock.now.advanced(by: .seconds(3))
             while controller.book?.source.url.lastPathComponent != expected, ContinuousClock.now < deadline {
                 try await Task.sleep(for: .milliseconds(10))
