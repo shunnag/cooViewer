@@ -53,6 +53,15 @@ extension ReaderWindowController {
             }
             return true
         }
+        // While a network page is loading, a held next/previous key should
+        // resume from that page once it is visible. Fresh key presses retain
+        // their navigation intent, including reversing direction or skipping.
+        if !isEPUBMode, event.isARepeat, action == .nextPage || action == .previousPage,
+           let book, book.mediaProfile.mediaClass == .network,
+           book.entries.indices.contains(book.currentIndex), !readerViewForInput.pageIDs.isEmpty,
+           !readerViewForInput.pageIDs.contains(book.entries[book.currentIndex].id) {
+            return true
+        }
         perform(action, value: binding.value, leftHalf: nil)
         return true
     }
