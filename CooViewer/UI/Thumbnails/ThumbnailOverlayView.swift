@@ -82,8 +82,8 @@ struct ThumbnailOverlayView: View {
 
     private func grid(_ layout: ThumbnailGridLayout) -> some View {
         let groups = layout.groups(onScreen: layout.clamped(screen: model.screen))
-        let requestablePages = model.initialPrefetchPending
-            ? Set(model.measuredAspects.keys) : nil
+        let requestablePages = model.serialReadyPages
+            ?? (model.initialPrefetchPending ? Set(model.measuredAspects.keys) : nil)
         // ピンチ中は指に追従する固定サイズ、静止時は余白を均等吸収して
         // ビューポートを埋める(Photos 風: ジェスチャ中だけ生のサイズで滑らかに
         // 動き、離すと整列へ沈む)。行列はセルサイズ基準の自動算出なので原則

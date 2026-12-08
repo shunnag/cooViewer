@@ -798,10 +798,8 @@ final class AnimatedImageTests: XCTestCase {
         XCTAssertEqual(animation.duration, 0.45, accuracy: 0.05)
     }
 
-    /// cooViewer-5yut: デコード後の合計が 192 MiB を超えても、120 フレーム・2048 px の上限内なら
-    /// 全フレームを返す(途中のフレームで打ち切って先頭へ戻るループにしない)
-    func testLoadKeepsAllFramesBeyond192MiBOfDecodedPixels() throws {
-        let side = 2048
+    func testLoadFitsEveryFrameWithinDecodedBudget() throws {
+        let side = 256
         let frameCount = 14
         let data = NSMutableData()
         let destination = try XCTUnwrap(CGImageDestinationCreateWithData(
@@ -811,7 +809,6 @@ final class AnimatedImageTests: XCTestCase {
         ] as CFDictionary
         let space = CGColorSpace(name: CGColorSpace.sRGB)!
         for index in 0..<frameCount {
-            // 単色のフレームは GIF では数 KB だが、デコード後は 1 枚 16 MiB になる
             let context = try XCTUnwrap(CGContext(
                 data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: 0,
                 space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
@@ -823,13 +820,18 @@ final class AnimatedImageTests: XCTestCase {
         XCTAssertTrue(CGImageDestinationFinalize(destination))
         XCTAssertLessThan(data.length, 4 << 20, "ディスク上は小さい")
 
-        let animation = try XCTUnwrap(AnimatedImage.load(from: data as Data))
+        let budget = 128 << 10
+        let animation = try XCTUnwrap(AnimatedImage.load(from: data as Data, byteLimit: budget))
 
         let decodedBytes = animation.frames.reduce(0) { $0 + $1.bytesPerRow * $1.height }
-        XCTAssertGreaterThan(decodedBytes, 192 << 20, "検証の前提: デコード後は 192 MiB を超える")
+        XCTAssertLessThanOrEqual(decodedBytes, budget)
         XCTAssertEqual(animation.frames.count, frameCount, "全フレームを返す")
         XCTAssertEqual(animation.delays.count, frameCount)
-        XCTAssertEqual(animation.frames.first?.width, side)
+        XCTAssertLessThan(try XCTUnwrap(animation.frames.first).width, side)
+        XCTAssertEqual(Set(animation.frames.map(\.width)).count, 1)
+        XCTAssertEqual(animation.duration, Double(frameCount) * 0.1, accuracy: 0.05)
+        XCTAssertNil(AnimatedImage.load(from: data as Data, maxFrames: frameCount - 1))
+        XCTAssertNil(AnimatedImage.load(from: data as Data, byteLimit: frameCount))
     }
 
     func testSingleFrameReturnsNil() {

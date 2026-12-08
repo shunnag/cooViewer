@@ -324,6 +324,35 @@ extension PDFSourceTests {
     }
 
     /// レンダラープールでの並列描画がページを取り違えないこと
+    func testDisplayWaitingForTheFirstRendererPromotesPendingBuilders() async throws {
+        let source = try PDFSource(url: makeImagePDF(pageCount: 4))
+        let pages = try await source.entries()
+        let started = expectation(description: "All prefetch builders entered")
+        started.expectedFulfillmentCount = 3
+        let prefetch = pages.prefix(3).map { page in
+            Task.detached(priority: .background) {
+                try await PDFSource.$beforeRendererBuild.withValue({
+                    started.fulfill()
+                    let deadline = ContinuousClock.now + .seconds(5)
+                    while Task.currentPriority < .userInitiated, ContinuousClock.now < deadline {
+                        try? await Task.sleep(for: .milliseconds(5))
+                    }
+                    XCTAssertGreaterThanOrEqual(Task.currentPriority, .userInitiated)
+                }) {
+                    try await source.image(for: page, maxPixelSize: 64)
+                }
+            }
+        }
+        await fulfillment(of: [started], timeout: 5)
+        let displayed = try await PageRequestIntent.$isDisplay.withValue(true) {
+            try await source.image(for: pages[3], maxPixelSize: 64)
+        }
+        XCTAssertGreaterThan(displayed.width, 0)
+        for task in prefetch { _ = try await task.value }
+        let stats = await source.debugRendererStatistics()
+        XCTAssertEqual(stats.display.count, 3)
+    }
+
     func testParallelRendersReturnCorrectPages() async throws {
         let source = try PDFSource(url: makeMarkedPDF(pageCount: 4))
         let entries = try await source.entries()

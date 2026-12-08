@@ -313,6 +313,23 @@ final class PrintAppearanceKernelTests: XCTestCase {
                 worker.powerSpectrum(into: power + ti * NN)
             }
         }
+        let candidates = try Self.prefilter(spectra, tiles: T, detector: detector, gpu: g)
+        let bits = candidates.contents().bindMemory(to: UInt32.self, capacity: T * words)
+        var mismatched = 0, peaks = 0
+        for ti in 0..<T {
+            let pw = UnsafePointer(power + ti * NN)
+            let full = try XCTUnwrap(detector.detect(power: pw, candidates: nil))
+            let filtered = try XCTUnwrap(detector.detect(power: pw, candidates: UnsafePointer(bits + ti * words)))
+            if !Self.samePeaks(full, filtered) { mismatched += 1 }
+            peaks += full.count
+        }
+        XCTAssertGreaterThan(peaks, 100, "網点のあるページなのにピークが見つからない")
+        XCTAssertEqual(mismatched, 0)
+    }
+
+    private static func prefilter(_ spectra: MTLBuffer, tiles T: Int, detector: DetectorA, gpu g: GPUContext) throws -> MTLBuffer {
+        let p = detector.p, scan = detector.scan
+        let words = (scan.count + 31) / 32
         let packed = scan.map { SIMD4<Int32>($0.u, $0.v, $0.inner, $0.outer) }
         let scanB = try Self.buffer(g, packed)
         let candidates = try XCTUnwrap(g.device.makeBuffer(length: T * words * 4, options: .storageModeShared))
@@ -329,22 +346,16 @@ final class PrintAppearanceKernelTests: XCTestCase {
         enc.endEncoding()
         cb.commit(); cb.waitUntilCompleted()
         XCTAssertEqual(cb.status, .completed)
-        let bits = candidates.contents().bindMemory(to: UInt32.self, capacity: T * words)
-        var mismatched = 0, peaks = 0
-        for ti in 0..<T {
-            let pw = UnsafePointer(power + ti * NN)
-            let full = try XCTUnwrap(detector.detect(power: pw, candidates: nil))
-            let filtered = try XCTUnwrap(detector.detect(power: pw, candidates: UnsafePointer(bits + ti * words)))
-            if !Self.samePeaks(full, filtered) { mismatched += 1 }
-            peaks += full.count
-        }
-        XCTAssertGreaterThan(peaks, 100, "網点のあるページなのにピークが見つからない")
-        XCTAssertEqual(mismatched, 0)
+        return candidates
     }
 
     /// 1 タイルのピーク数が上限(512 個。cooViewer-yu91)を超えたタイルは検出しない(列を空にする)。
     /// 上限ちょうどは全部を残す。全ビンの走査と GPU の候補の両方の経路で確かめる
-    func testDetectorCapsPeaksPerTile() throws {
+    func testDetectorCapsPeaksPerTile() throws { try checkTileCap(gpu: nil) }
+
+    func testMetalPrefilterCapsPeaksPerTile() throws { try checkTileCap(gpu: Self.gpuContext()) }
+
+    private func checkTileCap(gpu: GPUContext?) throws {
         let p = Params.printAppearance
         let geo = Geometry(pageHeightMM: 173, distanceMM: 300, pageHeightPx: 2048)
         let detector = DetectorA(params: p, geometry: geo)
@@ -375,30 +386,26 @@ final class PrintAppearanceKernelTests: XCTestCase {
                     try XCTUnwrap(detector.detect(power: $0.baseAddress!, candidates: nil))
                 }
             }
-            var mask = [UInt32](repeating: 0, count: words)
-            let placed = Set(coords.prefix(peakCount).map { pidx($0.0, $0.1) })
-            for (i, pt) in scan.enumerated() where placed.contains(pidx(Int(pt.u), Int(pt.v))) {
-                mask[i >> 5] |= UInt32(1) << UInt32(i & 31)
-            }
+            let gpu = try XCTUnwrap(gpu)
+            let spectra = try Self.buffer(gpu, power)
+            let mask = try Self.prefilter(spectra, tiles: 1, detector: detector, gpu: gpu)
+            let bits = mask.contents().bindMemory(to: UInt32.self, capacity: words)
             return try power.withUnsafeBufferPointer { pw in
-                try mask.withUnsafeBufferPointer { mk in
-                    try XCTUnwrap(detector.detect(power: pw.baseAddress!, candidates: mk.baseAddress!))
-                }
+                try XCTUnwrap(detector.detect(power: pw.baseAddress!, candidates: UnsafePointer(bits)))
             }
         }
 
         // 上限ちょうどまではすべて検出される
         let atCapFull = try runDetection(peakCount: cap, useCandidates: false)
-        let atCapFiltered = try runDetection(peakCount: cap, useCandidates: true)
         XCTAssertEqual(atCapFull.count, cap)
-        XCTAssertEqual(atCapFiltered.count, cap)
-        XCTAssertTrue(Self.samePeaks(atCapFull, atCapFiltered))
-
-        // 上限を 1 つでも超えると CPU / GPU 絞り込み経路ともに破棄して空になる
         let overCapFull = try runDetection(peakCount: cap + 1, useCandidates: false)
-        let overCapFiltered = try runDetection(peakCount: cap + 1, useCandidates: true)
         XCTAssertTrue(overCapFull.isEmpty)
-        XCTAssertTrue(overCapFiltered.isEmpty)
+        if gpu != nil {
+            let atCapGPU = try runDetection(peakCount: cap, useCandidates: true)
+            let overCapGPU = try runDetection(peakCount: cap + 1, useCandidates: true)
+            XCTAssertTrue(Self.samePeaks(atCapFull, atCapGPU))
+            XCTAssertTrue(overCapGPU.isEmpty)
+        }
     }
 
     // MARK: - GPU の能力の確認

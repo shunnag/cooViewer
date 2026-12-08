@@ -4,6 +4,73 @@ import XCTest
 
 @MainActor
 final class OpenFlowConcurrencyTests: XCTestCase {
+    func testUnknownMediaBenchmarkStartsAfterARealPageIsVisible() async throws {
+        let directory = try TestFixtures.makeTempDir()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let suite = "test.cooViewer.media-refinement.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: "AdaptiveMediaTuning")
+        let url = directory.appendingPathComponent("page.png")
+        try TestFixtures.pngData(width: 24, height: 32).write(to: url)
+        let controller = ReaderWindowController(window: nil,
+            history: BookHistoryStore(defaults: defaults, directory: directory.appendingPathComponent("history")),
+            settings: SettingsStore(defaults: defaults))
+        defer { controller.windowWillClose(Notification(name: NSWindow.willCloseNotification)) }
+        let refined = expectation(description: "Benchmark started after rendering")
+        controller.mediaProbe = { [weak controller] _, allowBenchmark in
+            if allowBenchmark {
+                XCTAssertFalse(controller?.readerViewForInput.images.isEmpty ?? true)
+                refined.fulfill()
+                return .init(profile: MediaProfile(mediaClass: .fastLocal))
+            }
+            return .init(profile: MediaProfile(mediaClass: .slowLocal), needsBenchmark: true)
+        }
+        await controller.openBook(at: url, atPage: 0).value
+        await fulfillment(of: [refined], timeout: 5)
+        await controller.backgroundPreparationTask?.value
+        XCTAssertEqual(controller.book?.mediaProfile.mediaClass, .fastLocal)
+    }
+
+    func testBackgroundPreparationUsesSettingsAtBookAdoption() async throws {
+        let directory = try TestFixtures.makeTempDir()
+        let suite = "test.cooViewer.open-spool.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        defaults.set(false, forKey: "AdaptiveMediaTuning")
+        defaults.set(true, forKey: "AdvancedSettingsEnabled")
+        let settings = SettingsStore(defaults: defaults)
+        let history = BookHistoryStore(defaults: defaults, directory: directory.appendingPathComponent("states"))
+        for changeDuringOpen in [false, true] {
+            defaults.set(1, forKey: "AdvancedSpoolPolicy")
+            defaults.set(2, forKey: "AdvancedSpoolLimitGB")
+            let url = directory.appendingPathComponent("\(changeDuringOpen).zip")
+            try Data().write(to: url)
+            let source = ProtectedContentPreparationSource(url: url)
+            let controller = ReaderWindowController(window: nil, history: history, settings: settings)
+            controller.openSourceFactory = { _ in source }
+            let opening = controller.openBook(at: url, atPage: 0)
+            await fulfillment(of: [source.paused], timeout: 5)
+            if changeDuringOpen {
+                defaults.set(2, forKey: "AdvancedSpoolPolicy")
+                defaults.set(1, forKey: "AdvancedSpoolLimitGB")
+            }
+            await source.resume()
+            await opening.value
+            await controller.backgroundPreparationTask?.value
+            let book = try XCTUnwrap(controller.book)
+            let profiles = await source.profileOverrides
+            let limits = await source.preparationLimits
+            XCTAssertEqual(book.mediaProfile.spoolOverride, !changeDuringOpen)
+            XCTAssertEqual(profiles, changeDuringOpen ? [true, false] : [true])
+            XCTAssertEqual(limits, [settings.archiveSpoolSizeLimit])
+            controller.windowWillClose(Notification(name: NSWindow.willCloseNotification))
+        }
+    }
+
     func testCloseDuringProtectedContentPreparationPreservesSavedState() async throws {
         try await checkAbandonedPreparation(closesWindow: true)
     }
@@ -133,6 +200,11 @@ final class OpenFlowConcurrencyTests: XCTestCase {
 }
 
 private actor ProtectedContentPreparationSource: BookSource {
+    private(set) var profileOverrides: [Bool?] = []
+    private(set) var preparationLimits: [Int64] = []
+
+    func applyMediaProfile(_ profile: MediaProfile) { profileOverrides.append(profile.spoolOverride) }
+    func beginBackgroundPreparation(spoolSizeLimit: Int64) { preparationLimits.append(spoolSizeLimit) }
     nonisolated let url: URL
     nonisolated var supportsDateSort: Bool { false }
     nonisolated let paused = XCTestExpectation(description: "保護コンテンツの準備を停止")

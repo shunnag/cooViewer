@@ -129,7 +129,7 @@ struct ActiveCollectionOverlay {
 
 /// 展開計画のサムネイル供給: 実ページは合本ソースへ、EPUB 画面は
 /// アトラス(リーダー外の画面レンダラ)へ振り分ける
-struct CollectionThumbnailSource: BookSource {
+struct CollectionThumbnailSource: ArchiveThumbnailOrdering {
     let url: URL
     let plan: CollectionThumbnailPlan
     let base: any BookSource
@@ -143,6 +143,23 @@ struct CollectionThumbnailSource: BookSource {
     func isEncrypted() async -> Bool { await base.isEncrypted() }
     func containsProtectedContent() async -> Bool {
         await base.containsProtectedContent()
+    }
+
+    func serialThumbnailOrder(for ids: [Int]) async -> [Int]? {
+        var overlayByPageID: [Int: Int] = [:]
+        var epub: [Int] = []
+        for id in ids {
+            guard plan.targets.indices.contains(id) else { return nil }
+            switch plan.targets[id] {
+            case .bookPage(let index):
+                guard baseEntries.indices.contains(index) else { return nil }
+                overlayByPageID[baseEntries[index].id] = id
+            case .epubScreen: epub.append(id)
+            }
+        }
+        guard !overlayByPageID.isEmpty, let archive = base as? any ArchiveThumbnailOrdering,
+              let ordered = await archive.serialThumbnailOrder(for: Array(overlayByPageID.keys)) else { return nil }
+        return ordered.compactMap { overlayByPageID[$0] } + epub
     }
 
     func entries() async throws -> [PageEntry] { plan.entries }

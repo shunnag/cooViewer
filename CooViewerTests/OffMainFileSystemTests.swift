@@ -368,6 +368,45 @@ final class SiblingBooksOffMainTests: XCTestCase {
                       "自分が立てていないフラグは消さない")
     }
 
+    func testAdjacentBookImmediatelyAfterShowingMissingBook() async throws {
+        let root = try TestFixtures.makeTempDir().resolvingSymlinksInPath()
+        defer { try? FileManager.default.removeItem(at: root) }
+        for name in ["01", "03"] {
+            let folder = root.appendingPathComponent(name, isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try TestFixtures.pngData(width: 8, height: 12).write(to: folder.appendingPathComponent("page.png"))
+        }
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 240),
+                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let controller = ReaderWindowController(window: window, history: try makeHistory())
+        // この試験の Shift+C/D は出荷時の割当。利用者が解除・再割当した状態でも同じ操作を検証する。
+        controller.bindings = .builtInDefaults
+        let reader = controller.readerViewForInput
+        window.contentView = reader
+        reader.delegate = controller
+        defer { window.close() }
+        let missing = root.appendingPathComponent("02.cbz")
+        for (key, code, expected) in [("C", UInt16(8), "03"), ("D", UInt16(2), "01")] {
+            await controller.openBook(at: missing).value
+            XCTAssertEqual(controller.failedOpen?.bookWasMissing, true)
+            XCTAssertTrue(window.firstResponder === reader)
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .shift,
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                characters: key, charactersIgnoringModifiers: key, isARepeat: false, keyCode: code))
+            let before = controller.adjacentBookRequest
+            window.sendEvent(event)
+            XCTAssertEqual(controller.adjacentBookRequest, before + 1)
+            let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+            while controller.book?.source.url.lastPathComponent != expected, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertEqual(controller.book?.source.url.lastPathComponent, expected)
+            XCTAssertEqual(controller.book?.pageCount, 1)
+            XCTAssertNil(controller.failedOpen)
+        }
+    }
+
     /// 現在の本が削除・改名等で兄弟一覧に無い場合でも、名前順の挿入位置から
     /// 次/前の本へ抜けられること(cooViewer-jl8a)
     func testAdjacentTargetEscapesMissingCurrentBookInSortOrder() {

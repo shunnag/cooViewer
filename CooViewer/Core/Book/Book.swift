@@ -102,7 +102,7 @@ final class Book {
     private var decodeTasks: [Int: Task<ImageLoadResult, Never>] = [:]
     private var isClosed = false
     private var lastDisplayCount = 1
-    private var lastReadingPosition: (volume: Int, forward: Bool, generation: Int)?
+    private var lastReadingPosition: (range: Range<Int>, forward: Bool, generation: Int, lookahead: Int)?
     // 復旧後の別 Book も同じソースを使うため、通知の連番はプロセス全体で共有する。
     private static var readingPositionSequence: UInt64 = 0
     /// 別 Book の表示更新も含め、遅着した保持要求で現在見開きを追い出さない(設計書 §7.3)。
@@ -244,7 +244,10 @@ final class Book {
         var sum1: UInt64 = 0
         var sum2: UInt64 = 0
         for entry in entries {
-            let entrySeed = "\(entry.id)|\(entry.pathInBook)|\(entry.modificationDate?.timeIntervalSince1970 ?? 0)"
+            var entrySeed = "\(entry.id)|\(entry.pathInBook)|\(entry.modificationDate?.timeIntervalSince1970 ?? 0)"
+            if let url = entry.reflowEPUBURL, url.scheme == ArchiveEPUBReference.scheme, let revision = url.fragment {
+                entrySeed += "|" + revision
+            }
             var entryHash1: UInt64 = 5381
             var entryHash2: UInt64 = 52711
             for byte in entrySeed.utf8 {
@@ -719,33 +722,6 @@ final class Book {
         }
     }
 
-    /// 設計書 §5、§7.3: actor 照会後に再検査し、表示中・隣接・実行中・先読み予定の入力を守る。
-    func evictDecodedOriginals(_ readyIndices: Set<Int>, candidate: DisplayCandidate,
-                               pages: [ResampledPage], protectedPageKeys: Set<String>) {
-        guard !isClosed, !Task.isCancelled, candidate.revision == stateRevision,
-              pages.count == candidate.indices.count else { return }
-        let adjacent = strongIntermediateRetentionIndices()
-        let targets = Set(Self.prefetchTargets(currentIndex: currentIndex, displayCount: lastDisplayCount,
-            ahead: prefetchAhead, behind: prefetchBehind, forward: lastMoveForward, count: entries.count,
-            volumeKey: { source.prefetchVolumeKey(for: entries[$0]) }))
-        for index in readyIndices where entries.indices.contains(index) {
-            let id = entries[index].id
-            let protected = targets.contains(index) || inFlightLoads[id] != nil
-                || protectedPageKeys.contains(pageKey(forEntryID: id))
-            if DecodedOriginalRetentionPolicy.canEvict(index: index, currentIndex: currentIndex,
-                decodeBehind: prefetchBehind, adjacentIndices: adjacent,
-                protected: protected, displayReady: true),
-               cache.contains(id, colorSpaceIdentity: decodeColorIdentity),
-               let position = candidate.indices.firstIndex(of: index),
-               let key = ImageResampler.cacheIdentity(source: candidate.sources[position], to: pages[position].size,
-                   cacheKey: pageKey(forEntryID: id), processing: pages[position].processing,
-                   displayTarget: pages[position].colorTarget), resampler.cacheResidency.contains(key) {
-                cache.remove(id, colorSpaceIdentity: decodeColorIdentity)
-                evictedResampleKeys[id] = key
-            }
-        }
-    }
-
     /// 設計書 §5: 常駐索引だけで完成画像の有無を同期確認し、ImageResampler の LRU を温めずに入力を解放する。
     func evictDecodedOriginalsUsingResidency(candidate: DisplayCandidate, sizes: [CGSize],
                                              processing: ImageProcessingSettings,
@@ -854,16 +830,28 @@ final class Book {
         guard entries.indices.contains(currentIndex) else { return }
         let current = entries[currentIndex]
         let volume = source.prefetchVolumeKey(for: current)
-        if let lastReadingPosition, lastReadingPosition.volume == volume,
-           lastReadingPosition.forward == lastMoveForward, lastReadingPosition.generation == entriesGeneration { return }
-        lastReadingPosition = (volume, lastMoveForward, entriesGeneration)
+        let lookahead = max(1, lastMoveForward ? prefetchAhead : prefetchBehind)
+        if let lastReadingPosition, lastReadingPosition.range.contains(currentIndex),
+           lastReadingPosition.forward == lastMoveForward, lastReadingPosition.generation == entriesGeneration,
+           lastReadingPosition.lookahead == lookahead { return }
         // 今の巻だけを走査し、合本 actor や別の子を表示経路で待たない(cooViewer-tg48、設計書 §5)。
         var first = currentIndex
         var end = currentIndex + 1
         while first > 0, source.prefetchVolumeKey(for: entries[first - 1]) == volume { first -= 1 }
         while end < entries.count, source.prefetchVolumeKey(for: entries[end]) == volume { end += 1 }
-        let previous = first > 0 ? entries[first - 1] : nil
-        let next = end < entries.count ? entries[end] : nil
+        lastReadingPosition = (first..<end, lastMoveForward, entriesGeneration, lookahead)
+        var previous = first > 0 ? entries[first - 1] : nil
+        var next = end < entries.count ? entries[end] : nil
+        if let collection = source as? NestedFolderSource {
+            // ソート後の巻境界から設定ページ数だけを調べる。PDF 等を挟んでも列挙順へ戻さない。
+            if lastMoveForward {
+                let pages = entries[end...].prefix(lookahead)
+                next = pages.first(where: collection.isArchivePage)
+            } else {
+                let pages = entries[..<first].suffix(lookahead)
+                previous = pages.last(where: collection.isArchivePage)
+            }
+        }
         let source = source
         let forward = lastMoveForward
         Self.readingPositionSequence += 1

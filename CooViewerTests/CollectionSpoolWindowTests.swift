@@ -200,7 +200,13 @@ final class CollectionSpoolWindowTests: XCTestCase {
         oldRelease.signal()
         _ = await busy.value
         _ = await c.source.waitForSpoolCompletion()
-        XCTAssertEqual(c.order.withLock { $0.map(\.0) }, [2, 2, 3, 3])
+        XCTAssertEqual(c.order.withLock { $0.map(\.0) }, [2, 2])
+        // The sorted book places 5 after 2. Landing before its position notification
+        // must never reserve the physically adjacent volume 3.
+        await c.source.noteReadingPosition(current: c.page(2), next: c.page(5), previous: nil,
+                                           forward: true, sequence: 1)
+        _ = await c.source.waitForSpoolCompletion()
+        XCTAssertEqual(c.order.withLock { $0.map(\.0) }, [2, 2, 5, 5])
     }
 
     func testCurrentChildPromotesBackgroundSpoolAndKeepsPrefix() async throws {
@@ -241,6 +247,47 @@ final class CollectionSpoolWindowTests: XCTestCase {
         XCTAssertEqual(stats.spooled, 0)
         XCTAssertNil(directory)
         XCTAssertEqual(c.probes[2].state.withLock { $0.primaryReads }, [0])
+    }
+
+    func testLandingOnNeighborsActiveEntryKeepsItsSolidWorker() async throws {
+        let extracting = expectation(description: "the neighbor is decoding its first image")
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let once = OSAllocatedUnfairLock(initialState: false)
+        let c = try await collection(2) { child, entry in
+            if child == 1, entry == 0, once.withLock({ seen in
+                guard !seen else { return false }
+                seen = true
+                return true
+            }) {
+                extracting.fulfill()
+                _ = release.wait(timeout: .now() + 10)
+            }
+        }
+        await c.note(0)
+        await c.source.beginBackgroundPreparation(spoolSizeLimit: 4 << 20)
+        await fulfillment(of: [extracting], timeout: 3)
+        let next = await c.source.archiveChild(for: c.page(1))
+        let child = try XCTUnwrap(next)
+        await c.note(1)
+        let display = Task {
+            try await PageRequestIntent.$isDisplay.withValue(true) {
+                try await c.source.image(for: c.page(1), maxPixelSize: nil)
+            }
+        }
+        for _ in 0..<1_000 {
+            if await child.spoolWaiterCount == 1 { break }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        let waiters = await child.spoolWaiterCount
+        XCTAssertEqual(waiters, 1)
+        release.signal()
+        let image = try await display.value
+        XCTAssertEqual(image.width, 4)
+        _ = await c.source.waitForSpoolCompletion()
+        XCTAssertEqual(c.probes[1].state.withLock { $0.reopenCalls }, 1)
+        XCTAssertEqual(c.probes[1].state.withLock { $0.spoolReads }, [0, 1])
+        XCTAssertEqual(c.probes[1].state.withLock { $0.primaryReads }, [])
     }
 
     func testWindowSweepsAreSequentialCurrentFirst() async throws {
@@ -531,6 +578,38 @@ final class CollectionSpoolWindowTests: XCTestCase {
         XCTAssertEqual(c.probes[1].state.withLock { $0.reopenCalls }, 1)
     }
 
+    func testGrowingBudgetResumesCurrentWithoutCancellingFullyFundedNeighbor() async throws {
+        let neighborReading = expectation(description: "隣の巻が最初のエントリを展開中")
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let page = Int64(1 << 19)
+        let c = try await collection(2, pagesPerChild: 4,
+            declaredSizes: [[page, 6 * page, page, page], [page, page, page, page]]) { child, entry in
+                if child == 1, entry == 0 {
+                    neighborReading.fulfill()
+                    _ = release.wait(timeout: .now() + 5)
+                }
+            }
+        await c.note(0)
+        await c.source.beginBackgroundPreparation(spoolSizeLimit: 4 * page)
+        await fulfillment(of: [neighborReading], timeout: 3)
+        let current = await c.source.archiveChild(for: c.page(0))!
+        let neighbor = await c.source.archiveChild(for: c.page(1))!
+        let partial = await current.spoolStats()
+        XCTAssertEqual(partial.spooled, 1)
+        let epoch = neighbor.spoolCancelEpoch
+        await c.source.configureSpooling(sizeLimit: 16 * page)
+        let deadline = ContinuousClock.now + .seconds(3)
+        while !current.hasFinishedSpool && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertTrue(current.hasFinishedSpool)
+        XCTAssertEqual(neighbor.spoolCancelEpoch, epoch, "読書中の巻と隣の巻が共に入るときは隣の展開を続ける")
+        release.signal()
+        _ = await c.source.waitForSpoolCompletion()
+        XCTAssertEqual(c.probes[1].state.withLock { $0.spoolReads }, [0, 1, 2, 3])
+    }
+
     func testLandingSpoolDoesNotRestartWhenWindowBudgetDiffers() async throws {
         let started = expectation(description: "着地先の二枚目で停止")
         let release = DispatchSemaphore(value: 0)
@@ -741,6 +820,33 @@ final class CollectionSpoolWindowTests: XCTestCase {
     }
 
     /// 並び順(日付・シャッフル等)が子配列順と異なるときも、Book が渡す読書順の次巻をスプールする(cooViewer-fyn2)
+    func testBookLooksPastPDFsBySortedPageDistanceInBothDirections() async throws {
+        for forward in [true, false] {
+            let c = try await collection(6, pdfNeighbors: 3)
+            let sorted = [c.page(2), try pdfPage(c, "a"), try pdfPage(c, "b"), try pdfPage(c, "c"), c.page(5)]
+            let book = await MainActor.run {
+                let entries = forward ? sorted : Array(sorted.reversed()) + [c.page(1)]
+                let book = Book(source: c.source, prepared: .init(sortedEntries: entries, cacheKey: UUID().uuidString))
+                book.readMode = .rightToLeftSingle
+                book.prefetchAhead = 4
+                book.prefetchBehind = 4
+                if !forward {
+                    book.goTo(index: entries.count - 1)
+                    _ = book.moveHalfPrevious()
+                }
+                return book
+            }
+            _ = await book.currentSpread()
+            await c.source.beginBackgroundPreparation(spoolSizeLimit: 4 << 20)
+            let expected = await c.source.archiveChild(for: c.page(5))!
+            let deadline = ContinuousClock.now + .seconds(3)
+            while !expected.hasFinishedSpool && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+            let stats = await expected.spoolStats()
+            XCTAssertEqual(stats.spooled, 2)
+            await book.close().value
+        }
+    }
+
     func testNoteReadingPositionFollowsSortedReadingOrderNeighbor() async throws {
         let c = try await collection(5)
         // 巻 1 を読んでいるが、シャッフル等の読書順では次巻が巻 4(子配列順の巻 2 ではない)

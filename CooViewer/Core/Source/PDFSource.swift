@@ -79,7 +79,8 @@ actor PDFSource: BookSource {
     private var renderers: [PDFPageRenderer] = []
     private var rendererBusyCounts: [Int] = []
     private var rendererPages: [Int] = []
-    private var pendingRendererGrowths = 0
+    private var rendererBuilds: [UUID: Task<PDFPageRenderer?, Never>] = [:]
+    @TaskLocal static var beforeRendererBuild: (@Sendable () async -> Void)?
     private var rendererGrowthWaiters: [CheckedContinuation<Void, Never>] = []
     private var poolGrowthDisabled = false
     private nonisolated let parallelLoadsSupported = OSAllocatedUnfairLock(initialState: true)
@@ -116,7 +117,7 @@ actor PDFSource: BookSource {
 
     private enum AcquireRendererStep: Sendable {
         case ready(Int, PDFPageRenderer)
-        case grow(RendererBuildSpec)
+        case grow(UUID, Task<PDFPageRenderer?, Never>)
         case wait
         case fallbackMain
     }
@@ -135,15 +136,21 @@ actor PDFSource: BookSource {
             rendererPages[idle] = pageIndex
             return .ready(idle, renderers[idle])
         }
-        if !poolGrowthDisabled, renderers.count + pendingRendererGrowths < Self.rendererPoolSize {
+        if !poolGrowthDisabled, renderers.count + rendererBuilds.count < Self.rendererPoolSize {
             // PDFDocument(url:) の I/O と解析を actor 外で行うため、成長枠だけを先に予約する(cooViewer-9pf4)。
-            pendingRendererGrowths += 1
-            return .grow(RendererBuildSpec(sourceData: sourceData, url: url,
-                                           password: storedPassword,
-                                           expectedPageCount: document.pageCount))
+            let id = UUID()
+            let spec = RendererBuildSpec(sourceData: sourceData, url: url,
+                                         password: storedPassword, expectedPageCount: document.pageCount)
+            let beforeBuild = Self.beforeRendererBuild
+            let task = Task.detached(priority: Task.currentPriority) {
+                await beforeBuild?()
+                return spec.build()
+            }
+            rendererBuilds[id] = task
+            return .grow(id, task)
         }
         if renderers.isEmpty {
-            return pendingRendererGrowths > 0 ? .wait : .fallbackMain
+            return rendererBuilds.isEmpty ? .fallbackMain : .wait
         }
         // 上限到達(または成長不能)時はいちばん空いているレンダラーに相乗り
         var index = 0
@@ -155,15 +162,19 @@ actor PDFSource: BookSource {
     }
 
     private func waitForRendererGrowth() async {
-        guard pendingRendererGrowths > 0, renderers.isEmpty else { return }
+        guard !rendererBuilds.isEmpty, renderers.isEmpty else { return }
+        // The first completed document wakes every waiter. Promote the builders,
+        // since continuation-based waiting does not propagate task priority.
+        let priority = PageRequestIntent.isDisplay ? max(Task.currentPriority, .userInitiated) : Task.currentPriority
+        for task in rendererBuilds.values { task.escalatePriority(to: priority) }
         await withCheckedContinuation { continuation in
             rendererGrowthWaiters.append(continuation)
         }
     }
 
-    private func finishGrowRenderer(_ created: PDFPageRenderer?,
+    private func finishGrowRenderer(_ created: PDFPageRenderer?, buildID: UUID,
                                     pageIndex: Int) -> (index: Int, renderer: PDFPageRenderer)? {
-        pendingRendererGrowths = max(0, pendingRendererGrowths - 1)
+        rendererBuilds.removeValue(forKey: buildID)
         let waiters = rendererGrowthWaiters
         rendererGrowthWaiters.removeAll()
         defer { for waiter in waiters { waiter.resume() } }
@@ -196,9 +207,8 @@ actor PDFSource: BookSource {
                 return nil
             case .wait:
                 await waitForRendererGrowth()
-            case .grow(let spec):
-                let built = spec.build()
-                return await finishGrowRenderer(built, pageIndex: pageIndex)
+            case .grow(let id, let task):
+                return await finishGrowRenderer(task.value, buildID: id, pageIndex: pageIndex)
             }
         }
     }

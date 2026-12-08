@@ -26,6 +26,7 @@ struct AssemblyRetryPolicy: Sendable {
 final class AssemblyRetryBudget: @unchecked Sendable {
     private struct State {
         var remaining: Duration
+        var networkWaits: [UUID: ContinuousClock.Instant] = [:]
         var sawResourceShortage = false
     }
     private let state: OSAllocatedUnfairLock<State>
@@ -39,13 +40,25 @@ final class AssemblyRetryBudget: @unchecked Sendable {
 
     fileprivate func noteResourceShortage() { state.withLock { $0.sawResourceShortage = true } }
 
-    fileprivate func reserve(_ delay: Duration) -> Bool {
-        state.withLock {
-            guard $0.remaining > .zero, delay >= .zero, delay <= $0.remaining else { return false }
-            // ゼロ待機の試験方針は実時間を消費しない(設計書 §7.4)。
-            $0.remaining -= delay
+    /// Workers waiting on the same network outage share the overlapping wall time.
+    /// Resource errors still charge each worker independently.
+    fileprivate func wait(_ delay: Duration, network: Bool, policy: AssemblyRetryPolicy) async throws -> Bool {
+        let id = UUID()
+        let start = policy.now()
+        let end = start.advanced(by: delay)
+        let reserved = state.withLock { state in
+            guard delay >= .zero else { return false }
+            let covered = network ? state.networkWaits.values.max() : nil
+            let charge = max(.zero, end - max(start, covered ?? start))
+            guard charge <= state.remaining, state.remaining > .zero || (covered ?? start) > start else { return false }
+            state.remaining -= charge
+            if network { state.networkWaits[id] = end }
             return true
         }
+        guard reserved else { return false }
+        defer { if network { state.withLock { $0.networkWaits[id] = nil } } }
+        try await policy.sleep(delay)
+        return true
     }
 }
 
@@ -80,8 +93,7 @@ enum AssemblyRetry {
                     delay = extra
                     usedNetworkExtra = true
                 } else { throw error }
-                guard budget.reserve(delay) else { throw error }
-                try await policy.sleep(delay)
+                guard try await budget.wait(delay, network: kind == .network, policy: policy) else { throw error }
                 retry += 1
             }
         }

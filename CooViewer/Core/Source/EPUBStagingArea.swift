@@ -190,6 +190,7 @@ actor EPUBStagingArea {
     /// 展開済みディレクトリ)とコピーの解析に失敗したときは従来の `.alwaysCopy` に戻る
     /// (部分コピーを開くことはない)
     nonisolated func openPublication(at url: URL) async throws -> EPUBPublication {
+        guard url.isFileURL else { throw BookSourceError.unreadable(url) }
         let environment = self.environment
         // シンボリックリンクは先に実体へ解決する。リンク自体をコピーすると
         // ステージング先が切断される媒体を参照し続け、chmod は元ファイルに届く。

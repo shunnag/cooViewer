@@ -591,7 +591,7 @@ extension ReaderWindowController {
         let details = PageFileInfo.details(
             entryName: name,
             pathInBook: path,
-            containerURL: url,
+            containerURL: url.epubContainingFile,
             pageNumber: index + 1,
             pageCount: max(1, publication.readingOrder.count),
             imageData: nil,
@@ -851,7 +851,7 @@ extension ReaderWindowController {
     @objc func openLastBookMenu(_ sender: Any?) { openTheLastBook() }
     @objc func showInFinderMenu(_ sender: Any?) {
         if isEPUBMode, let epubBookURL {
-            NSWorkspace.shared.activateFileViewerSelecting([epubBookURL])
+            NSWorkspace.shared.activateFileViewerSelecting([epubBookURL.epubContainingFile])
             return
         }
         showInFinder(leftSide: nil)

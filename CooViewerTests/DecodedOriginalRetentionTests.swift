@@ -95,6 +95,14 @@ final class DecodedOriginalRetentionTests: XCTestCase {
         return pages
     }
 
+    private func evictOriginals(for candidate: Book.DisplayCandidate, in book: Book,
+                                pages: [ResampledPage], protectedPageKeys: Set<String> = []) throws {
+        let first = try XCTUnwrap(pages.first)
+        let target = try XCTUnwrap(first.colorTarget)
+        book.evictDecodedOriginalsUsingResidency(candidate: candidate, sizes: pages.map(\.size),
+            processing: first.processing, colorTarget: target, protectedPageKeys: protectedPageKeys)
+    }
+
     private func populate(_ book: Book, through end: Int) async {
         for index in 0...end {
             book.goTo(index: index)
@@ -121,11 +129,11 @@ final class DecodedOriginalRetentionTests: XCTestCase {
         let old = try XCTUnwrap(book.decodedRetentionCandidates().first)
         let count = book.pageCacheStats().count
         book.goTo(index: 9)
-        book.evictDecodedOriginals(Set(old.indices), candidate: old, pages: try await completedPages(old, book: book), protectedPageKeys: [])
+        try evictOriginals(for: old, in: book, pages: await completedPages(old, book: book))
         XCTAssertEqual(book.pageCacheStats().count, count)
         let changed = try XCTUnwrap(book.decodedRetentionCandidates().first)
         book.updateResampledDisplayContext("resized")
-        book.evictDecodedOriginals(Set(changed.indices), candidate: changed, pages: try await completedPages(changed, book: book), protectedPageKeys: [])
+        try evictOriginals(for: changed, in: book, pages: await completedPages(changed, book: book))
         XCTAssertEqual(book.pageCacheStats().count, count)
         await book.close().value
     }
@@ -138,7 +146,7 @@ final class DecodedOriginalRetentionTests: XCTestCase {
         _ = await book.currentSpread()
         let candidate = try XCTUnwrap(book.decodedRetentionCandidates().first)
         XCTAssertEqual(candidate.indices, [0])
-        book.evictDecodedOriginals([0], candidate: candidate, pages: try await completedPages(candidate, book: book), protectedPageKeys: [])
+        try evictOriginals(for: candidate, in: book, pages: await completedPages(candidate, book: book))
         XCTAssertTrue(book.hasMissingOriginal(at: [0]))
         await book.close().value
     }
@@ -151,7 +159,7 @@ final class DecodedOriginalRetentionTests: XCTestCase {
         let candidates = book.decodedRetentionCandidates()
         XCTAssertEqual(Set(candidates.flatMap(\.indices)), Set(0...6))
         for candidate in candidates {
-            book.evictDecodedOriginals(Set(candidate.indices), candidate: candidate, pages: try await completedPages(candidate, book: book),
+            try evictOriginals(for: candidate, in: book, pages: await completedPages(candidate, book: book),
                 protectedPageKeys: ["\(book.cacheKey)#\(book.entries[0].id)"])
         }
         XCTAssertEqual(book.pageCacheStats().count, before.count - 6)
@@ -173,7 +181,7 @@ final class DecodedOriginalRetentionTests: XCTestCase {
         book.prefetchBehind = 3
         for candidate in book.decodedRetentionCandidates() {
             let pages = try await completedPages(candidate, book: book, resampler: resampler)
-            book.evictDecodedOriginals(Set(candidate.indices), candidate: candidate, pages: pages, protectedPageKeys: [])
+            try evictOriginals(for: candidate, in: book, pages: pages)
         }
         for index in 1...6 { XCTAssertTrue(book.hasCachedResampleForEvictedOriginal(at: index)) }
         let input = try ImageDecoding.decode(TestFixtures.pngData(width: 64, height: 96))
@@ -227,7 +235,7 @@ final class DecodedOriginalRetentionTests: XCTestCase {
             await populate(book, through: 10)
             let candidate = try XCTUnwrap(book.decodedRetentionCandidates().first { $0.indices == [0] })
             let pages = try await completedPages(candidate, book: book)
-            book.evictDecodedOriginals([0], candidate: candidate, pages: pages, protectedPageKeys: [])
+            try evictOriginals(for: candidate, in: book, pages: pages)
             XCTAssertTrue(book.hasCachedResampleForEvictedOriginal(at: 0))
             let revision = book.spreadLayoutRevision
             switch change {
@@ -247,7 +255,7 @@ final class DecodedOriginalRetentionTests: XCTestCase {
         let (book, _) = try await makeBook()
         await populate(book, through: 10)
         let old = try XCTUnwrap(book.decodedRetentionCandidates().first { $0.indices == [0] })
-        book.evictDecodedOriginals([0], candidate: old, pages: try await completedPages(old, book: book), protectedPageKeys: [])
+        try evictOriginals(for: old, in: book, pages: await completedPages(old, book: book))
         book.goTo(index: 0)
         let candidate = try XCTUnwrap(book.resampledDisplayCandidate())
         book.clearResampledDisplayMiss(candidate)
@@ -264,8 +272,7 @@ final class DecodedOriginalRetentionTests: XCTestCase {
             let (book, _) = try await makeBook()
             await populate(book, through: 10)
             let candidate = try XCTUnwrap(book.decodedRetentionCandidates().first { $0.indices == [0] })
-            book.evictDecodedOriginals([0], candidate: candidate,
-                pages: try await completedPages(candidate, book: book), protectedPageKeys: [])
+            try evictOriginals(for: candidate, in: book, pages: await completedPages(candidate, book: book))
             XCTAssertTrue(book.hasCachedResampleForEvictedOriginal(at: 0))
             let view = ReaderView(frame: CGRect(x: 0, y: 0, width: 16, height: 24))
             var notifications = 0
@@ -297,7 +304,7 @@ final class DecodedOriginalRetentionTests: XCTestCase {
         let pages = try await completedPages(candidate, book: book, resampler: resampler)
         let input = try ImageDecoding.decode(TestFixtures.pngData(width: 64, height: 96))
         _ = await resampler.resample(input, to: CGSize(width: 16, height: 24), cacheKey: "replacement", upscaleWithMetalFX: false)
-        book.evictDecodedOriginals([0], candidate: candidate, pages: pages, protectedPageKeys: [])
+        try evictOriginals(for: candidate, in: book, pages: pages)
         XCTAssertFalse(book.hasMissingOriginal(at: [0]))
         XCTAssertFalse(book.hasCachedResampleForEvictedOriginal(at: 0))
         await book.close().value
@@ -317,7 +324,7 @@ final class DecodedOriginalRetentionTests: XCTestCase {
                 displayTarget: target)
         }
         for candidate in book.decodedRetentionCandidates() {
-            book.evictDecodedOriginals(Set(candidate.indices), candidate: candidate, pages: try await completedPages(candidate, book: book), protectedPageKeys: [])
+            try evictOriginals(for: candidate, in: book, pages: await completedPages(candidate, book: book))
         }
         let before = source.loadCount
         book.goTo(index: 4)
@@ -349,7 +356,7 @@ final class DecodedOriginalRetentionTests: XCTestCase {
         let (book, _) = try await makeBook()
         await populate(book, through: 10)
         for candidate in book.decodedRetentionCandidates() {
-            book.evictDecodedOriginals(Set(candidate.indices), candidate: candidate, pages: try await completedPages(candidate, book: book), protectedPageKeys: [])
+            try evictOriginals(for: candidate, in: book, pages: await completedPages(candidate, book: book))
         }
         book.goTo(index: 0)
         let candidate = try XCTUnwrap(book.resampledDisplayCandidate())

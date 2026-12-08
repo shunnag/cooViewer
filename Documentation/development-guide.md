@@ -312,7 +312,7 @@ PR の全検査が通った merge checkout の `HEAD^{tree}` を 7 日間記録�
 毎週月曜 21:17 UTC の定期実行は全検査します。
 
 CI の KaitoKit / Washi は `.github/workflows/ci.yml` のジョブ環境変数
-`KAITOKIT_REF` / `WASHI_REF` で出荷版に固定します(2.0b58 は `v0.23.0` / `1.28.0`)。
+`KAITOKIT_REF` / `WASHI_REF` で出荷版に固定します(2.0b59 は `v0.25.0` / `1.28.1`)。
 タグ・ブランチ・完全なコミット SHA を指定でき、取得後のコミットをログに残します。
 未リリースの兄弟変更が必要な PR では該当 SHA を指定します。cooViewer が別の版を同梱する際は
 必ずこの参照も更新してください。ローカルの兄弟チェックアウトと CI で共有する版の単一の正は
@@ -489,12 +489,13 @@ StuffIt 統合時(2026-09-13)の旧エンジンとの比較記録は
    通ってしまい、その提出を破棄した。削除後に Release ビルド:
    ```sh
    DEVELOPER_DIR=/Applications/Xcode.app xcodebuild -configuration Release build \
+     ENABLE_CODE_COVERAGE=NO CLANG_COVERAGE_MAPPING=NO \
      CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO OTHER_CODE_SIGN_FLAGS="--timestamp"
    ```
    素の Release ビルドは公証に落ちる(get-task-allow が残る+タイムスタンプ無し)。
    `-scheme cooViewer` は付けない。2.0b48 の初回ビルドでは scheme 経由で
    `ENABLE_CODE_COVERAGE=YES` が入り、実行ファイルにカバレッジ計測が埋め込まれた
-   (7.1 → 10.5 MB)。付けた場合は `ENABLE_CODE_COVERAGE=NO CLANG_COVERAGE_MAPPING=NO` を足し、
+   (7.1 → 10.5 MB)。2.0b59 の開発機では scheme を指定しない場合も `-showBuildSettings` の値が YES だったため、配布時は上記の指定で無効にする。
    `nm -j build/Release/cooViewer.app/Contents/MacOS/cooViewer | grep -c __covrec` が 0 であることを確認する。
 5. zip 前に `ls build/Release/cooViewer.app/Contents/Frameworks` が
    `KaitoKit.framework` / `PrintAppearanceKit.framework` / `Sparkle.framework` / `Washi.framework` の 4 つだけであることと、

@@ -1945,6 +1945,16 @@
         }
       }
     },
+    "If macOS uses three-finger swipes for Mission Control or App Exposé, choose a different gesture for Previous Book and Next Book here.": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "macOS の Mission Control やアプリケーション Exposé に3本指スワイプを使っている場合は、ここで「前の本」「次の本」に別のジェスチャを割り当ててください。"
+          }
+        }
+      }
+    },
     "Image": {
       "localizations": {
         "ja": {
@@ -4718,6 +4728,16 @@
         }
       }
     },
+    "This archive exceeds the reading limits.": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この書庫は読み込み上限を超えています。"
+          }
+        }
+      }
+    },
     "This archive could not be read. Check the connection and enter the password again.": {
       "localizations": {
         "ja": {
@@ -5327,6 +5347,66 @@
           "stringUnit": {
             "state": "translated",
             "value": "ウインドウ"
+          }
+        }
+      }
+    },
+    "Window size when opening books": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本を開くときのウインドウサイズ"
+          }
+        }
+      }
+    },
+    "Save Current Reader Size": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "現在の読書ウインドウのサイズを保存"
+          }
+        }
+      }
+    },
+    "Clear Saved Size": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保存したサイズを解除"
+          }
+        }
+      }
+    },
+    "Leave full screen to save the reader window size.": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "読書ウインドウのサイズを保存するには、フルスクリーンを終了してください。"
+          }
+        }
+      }
+    },
+    "Keep current size": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "現在のサイズを維持"
+          }
+        }
+      }
+    },
+    "%.0f × %.0f pt": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$.0f × %2$.0f pt"
           }
         }
       }

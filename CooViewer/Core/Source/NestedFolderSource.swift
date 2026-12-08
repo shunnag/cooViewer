@@ -8,7 +8,7 @@ import Washi
 /// 画像だけのフォルダは従来どおり FolderSource が担い(並列ロード維持)、
 /// 書庫/PDF を含むフォルダのみ本 actor が包む(BookSourceFactory が振り分け)。
 /// 旧仕様どおり、ネスト書庫を含む本は日付ソート不可(canSortByDate 規則)。
-actor NestedFolderSource: BookSource {
+actor NestedFolderSource: ArchiveThumbnailOrdering {
     nonisolated let url: URL
     private let folder: FolderSource
     nonisolated let unlocker: NestedUnlocker
@@ -18,6 +18,13 @@ actor NestedFolderSource: BookSource {
     private let retryPolicy: AssemblyRetryPolicy
 
     nonisolated func prefetchVolumeKey(for entry: PageEntry) -> Int { entry.id / Self.nestedIDStride }
+
+    /// 一覧の id は候補の序数を保持する。不変の候補列だけを読み、表示 actor は待たない。
+    nonisolated func isArchivePage(_ entry: PageEntry) -> Bool {
+        let index = prefetchVolumeKey(for: entry) - 1
+        guard entry.unreadableVolume == nil, folder.nestedBookCandidates.indices.contains(index) else { return false }
+        return SupportedTypes.isArchive(folder.nestedBookCandidates[index].fileURL)
+    }
 
     nonisolated var supportsDateSort: Bool { false }
     /// フォルダ画像はゲート制御下で並列。子(書庫/PDF)が全員「いまの状態で
@@ -31,11 +38,25 @@ actor NestedFolderSource: BookSource {
         return true
     }
 
+    func serialThumbnailOrder(for ids: [Int]) async -> [Int]? {
+        var buckets: [Int: [Int]] = [:]
+        for id in ids {
+            if case .child(let index, let entry) = location(for: id) { buckets[index, default: []].append(entry.id) }
+        }
+        let targets = buckets.compactMap { index, pageIDs in
+            (children[index] as? any ArchiveThumbnailOrdering).map { ($0, pageIDs) }
+        }
+        for (child, pageIDs) in targets where await child.serialThumbnailOrder(for: pageIDs) != nil {
+            return ids.sorted()
+        }
+        return nil
+    }
+
     func currentlySupportsParallelPageLoads(forEntryIDs ids: [Int]) async -> Bool {
         var seen: Set<Int> = []
         // await 中の再組み立てで children の添字が変わるため、先に子の参照を確保する(設計書 §7.4)。
         let sources: [any BookSource] = ids.compactMap { id in
-            guard case .child(let index, _) = locations[id], seen.insert(index).inserted else { return nil }
+            guard case .child(let index, _) = location(for: id), seen.insert(index).inserted else { return nil }
             return children[index]
         }
         for child in sources {
@@ -51,7 +72,22 @@ actor NestedFolderSource: BookSource {
     }
 
     private var buildTask: (task: Task<[PageEntry], any Error>, id: UUID)?
-    private var locations: [Int: PageLocation] = [:]
+    private var buildWaiters: [UUID: UUID] = [:]
+    private struct RegisteredVolume {
+        let sourceIndex: Int
+        let entries: [PageEntry]
+    }
+    private var registeredVolumes: [Int: RegisteredVolume] = [:]
+    private var folderImagesByID: [Int: PageEntry] = [:]
+
+    private func location(for id: Int) -> PageLocation? {
+        if id < Self.nestedIDStride { return folderImagesByID[id].map(PageLocation.folder) }
+        let offset = id % Self.nestedIDStride
+        guard Self.acceptsPageOffset(offset), let volume = registeredVolumes[id / Self.nestedIDStride],
+              volume.entries.indices.contains(offset) else { return nil }
+        return .child(sourceIndex: volume.sourceIndex, entry: volume.entries[offset])
+    }
+
     private var children: [any BookSource] = []
     /// リフロー EPUB 代理エントリの正規化パス → children 添字(全ページ走査と正規化を省く)。
     private var reflowChildByNormalizedPath: [String: Int] = [:]
@@ -78,7 +114,6 @@ actor NestedFolderSource: BookSource {
     private var windowChildren: [ArchiveSource] = []
     private var positionKnown = false
     private var readingPositionSequence: UInt64 = 0
-    private var readingForward = true
     private var windowGeneration = UUID()
     private nonisolated let windowEpoch = OSAllocatedUnfairLock(initialState: UUID())
     private var activeWindowChild: ArchiveSource?
@@ -110,7 +145,7 @@ actor NestedFolderSource: BookSource {
 
     init(folder: FolderSource, unlocker: NestedUnlocker? = nil,
          preferredEngine: ArchiveEngineKind = .kaitokit,
-         engineFactory: ArchiveEngineFactory = .live,
+         engineFactory: ArchiveEngineFactory = .forBook(),
          retryPolicy: AssemblyRetryPolicy = .default) {
         self.url = folder.url
         self.folder = folder
@@ -118,6 +153,103 @@ actor NestedFolderSource: BookSource {
         self.preferredEngine = preferredEngine
         self.engineFactory = engineFactory
         self.retryPolicy = retryPolicy
+    }
+
+    enum OpeningLanding: Sendable {
+        case index(Int), last, path(String), file(URL)
+    }
+
+    struct OpeningVolume: Sendable {
+        let path: String
+        let source: any BookSource
+        let entries: [PageEntry]
+        let initialIndex: Int
+        let allowsTurns: Bool
+    }
+
+    private enum OpeningSlot {
+        case image(PageEntry)
+        case volume(Int, String)
+
+        var sortPath: String {
+            switch self {
+            case .image(let entry): return entry.pathInBook
+            case .volume(_, let path): return path + "/"
+            }
+        }
+
+        func date(for mode: SortMode) -> Date? {
+            guard case .image(let entry) = self else { return nil }
+            switch mode {
+            case .creationDate: return entry.creationDate
+            case .modificationDate: return entry.modificationDate
+            default: return nil
+            }
+        }
+    }
+
+    private struct OpeningRequest {
+        let slots: [OpeningSlot]
+        var cursor = 0
+        var landing: OpeningLanding
+        let sort: SortMode
+        let deliver: @Sendable (OpeningVolume) -> Void
+    }
+    private var previewRequest: OpeningRequest?
+
+    /// 合本の ID と最終登録順を保ったまま、着地に必要な巻を先に一覧する。
+    func requestOpeningVolume(landing: OpeningLanding, sort: SortMode,
+                              deliver: @escaping @Sendable (OpeningVolume) -> Void) async {
+        let candidates = folder.nestedBookCandidates
+        guard buildTask == nil, let images = try? await folder.entries(), buildTask == nil,
+              candidates.count > 1 || !images.isEmpty else { return }
+        let usable = candidates.indices.filter { !folder.splitContinuationCandidateIndices.contains($0) }
+        let loose = images.filter { $0.id < Self.nestedIDStride }
+        let slots: [OpeningSlot]
+        switch landing {
+        case .file(let url):
+            let path = url.standardizedFileURL.path
+            guard let image = loose.first(where: { $0.fileURL?.standardizedFileURL.path == path }) else { return }
+            slots = [.image(image)]
+        case .path(let path):
+            if let image = loose.first(where: { $0.pathInBook == path }) {
+                slots = [.image(image)]
+            } else {
+                guard let i = usable.first(where: { path.hasPrefix(candidates[$0].relativePath + "/") }) else { return }
+                slots = [.volume(i, candidates[i].relativePath)]
+            }
+        case .index, .last:
+            guard sort != .shuffle else { return } // 全体の順列ができるまで番号を決められない。
+            let all = loose.map(OpeningSlot.image) + usable.map { OpeningSlot.volume($0, candidates[$0].relativePath) }
+            // 子ページの登録日は nil。巻を一つのパスで代表させ、直下画像の
+            // 日付と名前の優先順位を完全版と同じ PageSorter に委ねる。
+            let representatives = all.enumerated().map { index, slot in
+                PageEntry(id: index, name: "", pathInBook: slot.sortPath, fileURL: nil,
+                          creationDate: slot.date(for: .creationDate),
+                          modificationDate: slot.date(for: .modificationDate))
+            }
+            var ordered = PageSorter.sorted(representatives, mode: sort).map { all[$0.id] }
+            if case .last = landing { ordered.reverse() }
+            // vol2.zip と vol02.zip などはページ名で巻が交錯する。同じ日付グループ
+            // の曖昧な位置より先は、完全なページパスのソートを待つ。
+            let boundary = ordered.indices.dropLast().first { i in
+                let first = ordered[i], second = ordered[i + 1]
+                if case .image = first, case .image = second { return false }
+                return first.date(for: sort) == second.date(for: sort)
+                    && Self.mayInterleave(first.sortPath, second.sortPath, sort: sort)
+            }
+            slots = boundary.map { Array(ordered.prefix($0)) } ?? ordered
+        }
+        previewRequest = OpeningRequest(slots: slots, landing: landing, sort: sort, deliver: deliver)
+    }
+
+    private static func mayInterleave(_ lhs: String, _ rhs: String, sort: SortMode) -> Bool {
+        let left = lhs.split(separator: "/"), right = rhs.split(separator: "/")
+        let count = min(left.count, right.count)
+        let a = left.prefix(count).joined(separator: "/"), b = right.prefix(count).joined(separator: "/")
+        if sort == .literalName { return a == b }
+        return a.compare(b, options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive, .numeric],
+                         range: nil, locale: .current) == .orderedSame
     }
 
     func entries() async throws -> [PageEntry] {
@@ -140,6 +272,13 @@ actor NestedFolderSource: BookSource {
 
     @discardableResult
     private func buildIfNeeded() async throws -> [PageEntry] {
+        try Task.checkCancellation()
+        // 同じソースを再び要求した場合は、打ち切り中の旧構築の後始末を待つ。
+        if let previous = buildTask, previous.task.isCancelled {
+            _ = await previous.task.result
+            if buildTask?.id == previous.id { buildTask = nil }
+            return try await buildIfNeeded()
+        }
         let running: (task: Task<[PageEntry], any Error>, id: UUID)
         if let buildTask { running = buildTask }
         else {
@@ -147,22 +286,34 @@ actor NestedFolderSource: BookSource {
             running = (Task { try await build(id: id) }, id)
             buildTask = running
         }
-        do { return try await running.task.value }
-        catch {
-            // 合流した古い失敗の後始末が、既に始まった新しい構築を壊さない。
-            if buildTask?.id == running.id {
-                buildTask = nil
-                lastAssemblyFailure = SourceReadFailure.assemblyFailure(in: error)
-            }
-            throw error
+        let waiter = UUID()
+        buildWaiters[waiter] = running.id
+        defer { buildWaiters[waiter] = nil }
+        let result = await withTaskCancellationHandler {
+            await running.task.result
+        } onCancel: {
+            Task { await self.cancelBuildWaiter(waiter, buildID: running.id) }
         }
+        if case .failure(let error) = result, buildTask?.id == running.id {
+            buildTask = nil
+            lastAssemblyFailure = SourceReadFailure.assemblyFailure(in: error)
+        }
+        try Task.checkCancellation()
+        return try result.get()
+    }
+
+    private func cancelBuildWaiter(_ waiter: UUID, buildID: UUID) {
+        guard buildTask?.id == buildID, buildWaiters.removeValue(forKey: waiter) == buildID,
+              !buildWaiters.values.contains(buildID),
+              !hasPageList || lastAssemblyFailure != nil else { return }
+        buildTask?.task.cancel()
     }
 
     /// フォルダの画像と子の本のページを、パス単純順(FolderSource の列挙順)で
     /// 1 冊に組む。ArchiveSource.build と同じ方針。
     /// 子の本(書庫/PDF)のオープンと一覧取得は媒体に応じた幅で並列に行い、
     /// 大量の書庫を含むフォルダのオープン時間を線形から短縮する。
-    /// 登録(id 割当・locations)は従来どおり候補順に直列で行う
+    /// 登録(id 割当・巻の対応表)は従来どおり候補順に直列で行う
     private func build(id: UUID) async throws -> [PageEntry] {
         let images = try await folder.entries()
         preparedImages = images
@@ -184,10 +335,19 @@ actor NestedFolderSource: BookSource {
         }
         // 親で一度だけ照会したボリュームの名前比較規則による結果を使い、子や再試行では照会し直さない。
         skippedOrdinals.formUnion(folder.splitContinuationCandidateIndices)
-        let pendingCandidates = candidates.indices.filter {
+        var pendingCandidates = candidates.indices.filter {
             preparedChildren[$0] == nil && !excludedOrdinals.contains($0) && !skippedOrdinals.contains($0)
         }.map { AssemblyCandidate(ordinal: $0, relativePath: candidates[$0].relativePath,
                                   url: candidates[$0].fileURL) }
+        if let request = previewRequest {
+            var rank: [Int: Int] = [:]
+            for (position, slot) in request.slots.enumerated() {
+                if case .volume(let ordinal, _) = slot { rank[ordinal] = position }
+            }
+            pendingCandidates.sort { rank[$0.ordinal, default: .max] < rank[$1.ordinal, default: .max] }
+        }
+        deliverOpeningVolumeIfReady()
+        defer { previewRequest = nil }
         _ = try await AssemblyPreparation.run(
             candidates: pendingCandidates, total: candidates.count, sourceURL: url, lanes: lanes, policy: policy,
             excludePermanentChildFailures: true,
@@ -212,12 +372,17 @@ actor NestedFolderSource: BookSource {
         let candidates = folder.nestedBookCandidates
         let causes = Dictionary((failure?.failures ?? []).map { ($0.relativePath, $0.cause) },
                                 uniquingKeysWith: { first, _ in first })
-        locations.removeAll()
+        registeredVolumes.removeAll()
+        folderImagesByID.removeAll()
         children.removeAll()
         reflowChildByNormalizedPath.removeAll()
         cardChildren.removeAll()
         hasPageList = true
         var result: [PageEntry] = []
+        let childPageCount = preparedChildren.values.reduce(0) {
+            $0 + min($1.entries.count, Self.nestedIDStride - 1)
+        }
+        result.reserveCapacity(images.count + childPageCount + causes.count)
         var imageIterator = images.makeIterator()
         var pending = imageIterator.next()
         for (position, candidate) in candidates.enumerated() {
@@ -325,7 +490,7 @@ actor NestedFolderSource: BookSource {
     private func appendFolderImage(_ image: PageEntry, into result: inout [PageEntry]) {
         // ネスト id 域(1M 刻み)との衝突を防ぐ(ArchiveSource と同じ切り捨て)
         guard image.id < Self.nestedIDStride else { return }
-        locations[image.id] = .folder(image)
+        folderImagesByID[image.id] = image
         result.append(image)
     }
 
@@ -335,10 +500,10 @@ actor NestedFolderSource: BookSource {
                           ordinal: Int, into result: inout [PageEntry]) {
         children.append(child)
         let sourceIndex = children.count - 1
+        registeredVolumes[ordinal] = RegisteredVolume(sourceIndex: sourceIndex, entries: childEntries)
         for (offset, childEntry) in childEntries.enumerated() {
             // 末尾 ID は欠落カード専用に予約し、画像キャッシュとの衝突を防ぐ(設計書 §7.4)。
             guard let id = Self.realPageID(ordinal: ordinal, offset: offset) else { break }
-            locations[id] = .child(sourceIndex: sourceIndex, entry: childEntry)
             if let reflowURL = childEntry.reflowEPUBURL {
                 let normalized = CanonicalPath.normalize(reflowURL.path)
                 if reflowChildByNormalizedPath[normalized] == nil {
@@ -365,10 +530,10 @@ actor NestedFolderSource: BookSource {
             }
             return image
         }
-        switch locations[entry.id] {
+        switch location(for: entry.id) {
         case .child(let sourceIndex, let childEntry):
             let child = children[sourceIndex]
-            await prepareDisplayChild(at: sourceIndex)
+            await prepareDisplayChild(at: sourceIndex, entry: childEntry)
             // 合本の開始・登録を通さず子だけが表示スプールを始めることを防ぐ。
             return try await PageRequestIntent.$isDisplay.withValue(false) {
                 try await child.image(for: childEntry, maxPixelSize: maxPixelSize)
@@ -381,9 +546,9 @@ actor NestedFolderSource: BookSource {
     }
 
     func loupeImage(for entry: PageEntry, pixelScale: CGFloat) async throws -> CGImage {
-        if case .child(let sourceIndex, let childEntry) = locations[entry.id] {
+        if case .child(let sourceIndex, let childEntry) = location(for: entry.id) {
             let child = children[sourceIndex]
-            await prepareDisplayChild(at: sourceIndex)
+            await prepareDisplayChild(at: sourceIndex, entry: childEntry)
             return try await PageRequestIntent.$isDisplay.withValue(false) {
                 try await child.loupeImage(for: childEntry, pixelScale: pixelScale)
             }
@@ -393,7 +558,7 @@ actor NestedFolderSource: BookSource {
 
     func imageSize(for entry: PageEntry) async -> CGSize? {
         if entry.unreadableVolume != nil { return CGSize(width: 700, height: 1000) }
-        switch locations[entry.id] {
+        switch location(for: entry.id) {
         case .child(let sourceIndex, let childEntry):
             return await children[sourceIndex].imageSize(for: childEntry)
         case .folder(let folderEntry):
@@ -404,10 +569,10 @@ actor NestedFolderSource: BookSource {
     }
 
     func imageData(for entry: PageEntry) async -> Data? {
-        switch locations[entry.id] {
+        switch location(for: entry.id) {
         case .child(let sourceIndex, let childEntry):
             let child = children[sourceIndex]
-            await prepareDisplayChild(at: sourceIndex)
+            await prepareDisplayChild(at: sourceIndex, entry: childEntry)
             return await PageRequestIntent.$isDisplay.withValue(false) {
                 await child.imageData(for: childEntry)
             }
@@ -432,7 +597,7 @@ actor NestedFolderSource: BookSource {
     /// フォルダ合本では現在ページの子だけへ問い合わせ、直下画像には実装名を付けない。
     func archiveEngineKind(for entry: PageEntry) async -> ArchiveEngineKind? {
         if !hasPageList { guard (try? await buildIfNeeded()) != nil else { return nil } }
-        guard case .child(let sourceIndex, let childEntry) = locations[entry.id] else {
+        guard case .child(let sourceIndex, let childEntry) = location(for: entry.id) else {
             return nil
         }
         return await children[sourceIndex].archiveEngineKind(for: childEntry)
@@ -459,7 +624,6 @@ actor NestedFolderSource: BookSource {
         // 通知 Task の配送順が前後しても、新しい窓を古い位置で上書きしない。
         guard sequence > readingPositionSequence else { return }
         readingPositionSequence = sequence
-        readingForward = forward
         let readingIndex = childIndex(for: current)
         let readingArchive = readingIndex.flatMap { children[$0] as? ArchiveSource }
         let neighborEntry = forward ? next : previous
@@ -478,7 +642,13 @@ actor NestedFolderSource: BookSource {
         }
         let targets = [readingArchive, neighborArchive].compactMap { $0 }
         if preparationStarted, mediaProfileApplied, let first = targets.first {
-            _ = await startDisplaySpool(first, generation: windowGeneration)
+            let entry: PageEntry?
+            if readingArchive === first, case .child(_, let currentEntry) = location(for: current.id) {
+                entry = currentEntry
+            } else {
+                entry = nil
+            }
+            _ = await startDisplaySpool(first, generation: windowGeneration, entry: entry)
         }
         guard sequence == readingPositionSequence else { return }
         moveWindow(to: targets)
@@ -502,20 +672,22 @@ actor NestedFolderSource: BookSource {
         if preparationStarted, spoolLimit != nil { scheduleWindow(interactive: true) }
     }
 
-    private func prepareDisplayChild(at index: Int) async {
+    private func prepareDisplayChild(at index: Int, entry: PageEntry) async {
         guard PageRequestIntent.isDisplay, mediaProfileApplied, spoolLimit != nil,
               let child = children[index] as? ArchiveSource else { return }
-        let targets = windowTargets(reading: index, forward: readingForward)
         let generation = windowGeneration
         let wasPreparing = preparationStarted
-        guard await startDisplaySpool(child, generation: generation), generation == windowGeneration else { return }
+        guard await startDisplaySpool(child, generation: generation, entry: entry), generation == windowGeneration else { return }
         preparationStarted = true
-        if !windowChildren.contains(where: { $0 === child }) || !positionKnown { moveWindow(to: targets) }
+        // Only Book knows which volume follows the landing page in the active sort order.
+        if !windowChildren.contains(where: { $0 === child }) || !positionKnown { moveWindow(to: [child]) }
         if !wasPreparing, windowTask == nil { scheduleWindow(interactive: true) }
     }
 
-    private func startDisplaySpool(_ child: ArchiveSource, generation: UUID) async -> Bool {
+    private func startDisplaySpool(_ child: ArchiveSource, generation: UUID, entry: PageEntry? = nil) async -> Bool {
         guard generation == windowGeneration, spoolLimit != nil, mediaProfileApplied else { return false }
+        let demand = await child.totalSpoolDemand()
+        guard generation == windowGeneration, !Task.isCancelled else { return false }
         windowEpoch.withLock { $0 = generation }
         let childID = ObjectIdentifier(child)
         // 窓内に残る隣巻は予算が足りる限り取り消さない(cooViewer-puk8)。
@@ -526,9 +698,7 @@ actor NestedFolderSource: BookSource {
         let others: [ArchiveSource]
         let budget: Int64
         if window.contains(childID), !inWindowOthers.isEmpty {
-            let need = await child.spoolDemandBytes() ?? collectionSpoolBudget
-            guard generation == windowGeneration else { return false }
-            if need <= max(0, budgetKeepingWindow - child.usedSpoolBytes) {
+            if (demand ?? collectionSpoolBudget) <= budgetKeepingWindow {
                 others = outOfWindow
                 budget = budgetKeepingWindow
             } else {
@@ -541,7 +711,8 @@ actor NestedFolderSource: BookSource {
         }
         // 開始できた場合だけ旧窓を取り消す。取消し中の書き込みは予算に残す。
         let epoch = windowEpoch
-        let started = await child.beginSpoolingForDisplay(sizeLimit: budget) {
+        let joiningEntry = mediaProfile.mediaClass == .network ? entry?.id : nil
+        let started = await child.beginSpoolingForDisplay(sizeLimit: min(budget, demand ?? budget), joiningEntry: joiningEntry) {
             epoch.withLock {
                 guard $0 == generation else { return false }
                 for source in others { source.cancelSpoolingForWindow() }
@@ -583,16 +754,8 @@ actor NestedFolderSource: BookSource {
     }
 
     private func childIndex(for entry: PageEntry?) -> Int? {
-        guard let entry, case .child(let index, _) = locations[entry.id] else { return nil }
+        guard let entry, case .child(let index, _) = location(for: entry.id) else { return nil }
         return index
-    }
-
-    /// 読書中の子(書庫なら)と、読む向きで最も近い書庫の子。ページではなく子の順で数え、
-    /// PDF の子を読んでいる間も次の書庫のスプールを先に始める(CV4-1、cooViewer-kjw7)。
-    private func windowTargets(reading index: Int, forward: Bool) -> [ArchiveSource] {
-        let reading = children.indices.contains(index) ? children[index] as? ArchiveSource : nil
-        let neighbor = nearestArchiveChild(from: index + (forward ? 1 : -1), forward: forward)
-        return [reading, neighbor].compactMap { $0 }
     }
 
     /// 起点を含む 2 つの子だけを探し、PDF が続いても遠い子を窓へ引き込まない(CV4-1)。
@@ -653,13 +816,12 @@ actor NestedFolderSource: BookSource {
         let permitted = await child.canBeginSpooling(sizeLimit: collectionSpoolBudget)
         guard generation == windowGeneration, !Task.isCancelled else { return nil }
         guard permitted else { return 0 }
-        let ownBytes = child.usedSpoolBytes
-        let need = await child.spoolDemandBytes() ?? collectionSpoolBudget
+        let demand = await child.totalSpoolDemand() ?? collectionSpoolBudget
         guard generation == windowGeneration, !Task.isCancelled else { return nil }
         // 表示経路は他の子を待たず、追い出しだけを窓の準備係に任せる(設計書 §5)。
         for id in spoolLRU where !window.contains(id) {
             let budget = availableSpoolBudget(for: child)
-            guard need > max(0, budget - ownBytes) else { break }
+            guard demand > budget else { break }
             if let source = spooledChildren[id], !source.hasRunningSpool {
                 await source.discardSpool()
                 guard generation == windowGeneration, !Task.isCancelled else { return nil }
@@ -669,7 +831,7 @@ actor NestedFolderSource: BookSource {
         spoolLRU.removeAll { spooledChildren[$0] == nil }
         let budget = availableSpoolBudget(for: child)
         registerSpool(child, active: false)
-        return budget
+        return min(demand, budget)
     }
 
     private func recordSpool(_ child: ArchiveSource, generation: UUID) async {
@@ -734,6 +896,63 @@ actor NestedFolderSource: BookSource {
         case .excluded: excludedOrdinals.insert(ordinal)
         case .skipped: skippedOrdinals.insert(ordinal)
         }
+        if buildTask?.id == buildID { deliverOpeningVolumeIfReady() }
+    }
+
+    private func deliverOpeningVolumeIfReady() {
+        guard var request = previewRequest else { return }
+        while request.cursor < request.slots.count {
+            let ordinal: Int
+            let path: String
+            switch request.slots[request.cursor] {
+            case .image(let entry):
+                if case .index(let index) = request.landing, index > 0 {
+                    request.landing = .index(index - 1)
+                    request.cursor += 1
+                    continue
+                }
+                previewRequest = nil
+                request.deliver(OpeningVolume(path: "", source: folder, entries: [entry], initialIndex: 0, allowsTurns: false))
+                return
+            case .volume(let index, let volumePath):
+                ordinal = index
+                path = volumePath
+            }
+            guard let prepared = preparedChildren[ordinal] else {
+                if excludedOrdinals.contains(ordinal) || skippedOrdinals.contains(ordinal) {
+                    request.cursor += 1
+                    continue
+                }
+                previewRequest = request
+                return
+            }
+            let count = min(prepared.entries.count, Self.nestedIDStride - 1)
+            if case .index(let index) = request.landing, index >= count {
+                request.landing = .index(index - count)
+                request.cursor += 1
+                continue
+            }
+            previewRequest = nil
+            // 合本に登録する子ページの日付は nil。作成日・変更日順でも、その中の順は名前順。
+            guard count > 0, prepared.entries.allSatisfy({ $0.reflowEPUBURL == nil && $0.unreadableVolume == nil }) else { return }
+            let pages = PageSorter.sorted(Array(prepared.entries.prefix(count)),
+                                         mode: request.sort == .literalName ? .literalName : .name)
+            // 同じパスが複数ある巻では移動先をパスで一意に引き継げない。
+            guard Set(pages.map(\.pathInBook)).count == pages.count else { return }
+            let index: Int
+            switch request.landing {
+            case .index(let target): index = max(0, target)
+            case .last: index = count - 1
+            case .file: return // 実ファイル指定は直下画像の slot にだけ設定する。
+            case .path(let anchor):
+                guard let target = pages.firstIndex(where: { path + "/" + $0.pathInBook == anchor }) else { return }
+                index = target
+            }
+            request.deliver(OpeningVolume(path: path, source: prepared.source, entries: pages,
+                                          initialIndex: index, allowsTurns: request.sort != .shuffle))
+            return
+        }
+        previewRequest = nil
     }
 
     private func notifyAssemblyProgress(_ done: Int, total: Int, buildID: UUID) {
@@ -778,7 +997,7 @@ actor NestedFolderSource: BookSource {
             return url.appendingPathComponent(marker.relativePath, isDirectory: false)
         }
         if !hasPageList { guard (try? await buildIfNeeded()) != nil else { return url } }
-        switch locations[entry.id] {
+        switch location(for: entry.id) {
         case .child(let sourceIndex, _):
             return children[sourceIndex].url
         case .folder(let folderEntry):

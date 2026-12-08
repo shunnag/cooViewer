@@ -82,6 +82,30 @@ final class EPUBAtlasStoreTests: XCTestCase {
         XCTAssertEqual(stubs.map(\.invalidateCount), [0, 0], "方針の変更でアトラスを捨てない")
     }
 
+    func testArchiveContentRevisionSeparatesAtlasesAndKeepsTheReadingKey() async throws {
+        let key = PasswordVault.Key.file(path: "/tmp/outer.zip").nested(entryPath: "book.epub")
+        var created: [EPUBPublication] = []
+        let store = EPUBAtlasStore(makeAtlas: { created.append($0); return AtlasStub(publication: $0) })
+        let metrics = EPUBScreenMetrics(viewportSize: CGSize(width: 600, height: 800), settings: .init())
+        var urls: [URL] = []
+        for text in ["first edition", "second edition"] {
+            let data = Self.epubData(identifier: "unchanged-publisher-id", body: text)
+            let url = try ArchiveEPUBReference.url(key: key, occurrences: [0], data: data)
+            let publication = try EPUBPublication(data: data, displayURL: url)
+            _ = await store.screenPlan(for: url, metrics: metrics, preparsed: publication)
+            urls.append(url)
+            XCTAssertTrue(created.last === publication)
+        }
+        XCTAssertNotEqual(urls[0], urls[1])
+        XCTAssertEqual(urls[0].epubHistoryKey, urls[1].epubHistoryKey)
+        XCTAssertNotEqual(urls[0].epubCensusIdentifier("same"), urls[1].epubCensusIdentifier("same"))
+        XCTAssertNotEqual(ArchiveEPUBReference.thumbnailVersion([(0, urls[0])]),
+                          ArchiveEPUBReference.thumbnailVersion([(0, urls[1])]))
+        let wrong = await store.screenPlan(for: urls[0], metrics: metrics, preparsed: created[1])
+        XCTAssertNil(wrong)
+        XCTAssertEqual(created.count, 2)
+    }
+
     func testScreenPlanUsesMatchingPreparsedPublication() async throws {
         let directory = try TestFixtures.makeTempDir()
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -253,7 +277,7 @@ final class EPUBAtlasStoreTests: XCTestCase {
         XCTAssertEqual(stubs.filter { $0.invalidateCount == 1 }.count, 6)
     }
 
-    /// 設計書 §5: critical(保持上限 0)で別の本の生成が同時に公開されても、受け取り前の
+    /// 設計書 §5: critical(保持上限 1)で別の本の生成が同時に公開されても、受け取り前の
     /// 新しいアトラスを退避して画面計画が nil にならない。使い終えた後は残さず退避する
     func testCriticalPressureKeepsConcurrentlyPublishedAtlasesUntilCallersReceiveThem() async throws {
         let center = NotificationCenter()
@@ -286,8 +310,8 @@ final class EPUBAtlasStoreTests: XCTestCase {
             XCTAssertNotNil(plans[0])
             XCTAssertNotNil(plans[1], "公開済みで受け取り前のアトラスを他の要求が退避しない")
             XCTAssertEqual(stubs.count, 2)
-            XCTAssertEqual(stubs.map(\.invalidateCount), [1, 1],
-                           "上限 0 では使い終えたアトラスを残さない(参照の積み残しがない)")
+            XCTAssertEqual(stubs.map(\.invalidateCount).sorted(), [0, 1],
+                           "使用後は直近の 1 冊だけを残す")
         }
     }
 
@@ -318,8 +342,9 @@ final class EPUBAtlasStoreTests: XCTestCase {
             XCTAssertNotNil(plans[0])
             XCTAssertNotNil(plans[1], "合流した要求も生成直後のアトラスを受け取る")
             XCTAssertEqual(stubs.count, 1, "同じ本の生成は 1 回に合流する")
-            XCTAssertEqual(stubs.first?.invalidateCount, 1,
-                           "両方が使い終えたら上限 0 で退避する(参照の積み残しがない)")
+            _ = await store.screenPlan(for: url, metrics: screenMetrics, preparsed: publication)
+            XCTAssertEqual(stubs.count, 1, "連続する同じ本の要求は同じアトラスを再利用する")
+            XCTAssertEqual(stubs.first?.invalidateCount, 0)
         }
     }
 

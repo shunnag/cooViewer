@@ -21,8 +21,8 @@ enum CollectionPageMapBuilder {
             guard !Task.isCancelled else { return counts }
             // 差替え等で解析済みの本が失効していても、保存値の照合には現在の版が
             // 必要。保存値がある巻だけ再解析し、WebKit を起こさずに検証する。
-            if publication == nil,
-               history.savedReflowCensus(forPath: placeholder.url.path) != nil {
+            if publication == nil, placeholder.url.isFileURL,
+               history.savedReflowCensus(forPath: placeholder.url.epubHistoryKey) != nil {
                 let url = placeholder.url
                 publication = await Task.detached(priority: .userInitiated) {
                     try? await EPUBStagingArea.shared.openPublication(at: url)
@@ -33,7 +33,7 @@ enum CollectionPageMapBuilder {
                CanonicalPath.normalize(publication.url.path)
                 == CanonicalPath.normalize(placeholder.url.path),
                let saved = savedCounts(
-                for: publication, path: placeholder.url.path,
+                for: publication, path: placeholder.url.epubHistoryKey,
                 metrics: metrics, history: history) {
                 // 保存値で埋まる巻はアトラス自体を要求しない。screenPlan は
                 // 内部キャッシュが空だと画面外 WebKit の census を起動する。
@@ -57,7 +57,7 @@ enum CollectionPageMapBuilder {
             .applyingRenditionFlow(publication.metadata.rendition.layout == .roll
                 ? .scrolledContinuous : publication.metadata.rendition.flow).cacheKey
         guard let saved = history.savedReflowCensus(forPath: path, metricsKey: key),
-              saved.releaseIdentifier == publication.metadata.releaseIdentifier,
+              saved.releaseIdentifier == publication.url.epubCensusIdentifier(publication.metadata.releaseIdentifier),
               saved.counts.count == publication.readingOrder.count,
               !saved.counts.isEmpty else { return nil }
         // importCensus と同じく、壊れた保存値をページ対応表へ持ち込まない。

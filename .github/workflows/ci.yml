@@ -198,8 +198,8 @@ jobs:
     timeout-minutes: 30
     env:
       # 通常は次に出荷する版のタグに固定する。未リリースの兄弟変更が要る PR だけ完全なコミット SHA を指定する。
-      KAITOKIT_REF: v0.23.0
-      WASHI_REF: 1.28.0
+      KAITOKIT_REF: v0.25.0
+      WASHI_REF: 1.28.1
     strategy:
       fail-fast: false
       matrix:
@@ -236,8 +236,9 @@ jobs:
             git init "$source"
             git -C "$source" remote add origin "https://github.com/shunnag/$name.git"
             # タグの実体も残し、フレームワークの版とソース revision を導出できるようにする。
-            if ! git -C "$source" fetch --depth 1 origin "+refs/tags/$ref:refs/tags/$ref"; then
-              git -C "$source" fetch --depth 1 origin "$ref"
+            if [[ "$ref" =~ ^[[:xdigit:]]{40}$ ]] || ! git -C "$source" fetch --depth 1 origin "+refs/tags/$ref:refs/tags/$ref"; then
+              # SHA 固定でも git describe が直前の配布タグを解決できるようにする。
+              git -C "$source" fetch --filter=blob:none --tags origin "$ref"
             fi
             git -C "$source" checkout --detach FETCH_HEAD
             echo "$name ($ref): $(git -C "$source" rev-parse HEAD)"

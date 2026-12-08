@@ -132,3 +132,41 @@ final class ReaderInputDispatchTests: XCTestCase {
         }
     }
 }
+
+extension ReaderInputDispatchTests {
+    func testNetworkKeyRepeatWaitsForTheRequestedImageAndFreshPressStillAdvances() async throws {
+        let book = try await Book.open(source: StubSource(sizes: Array(repeating: CGSize(width: 2, height: 4), count: 6)))
+        let suite = "test.cooViewer.repeat." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = SettingsStore(defaults: defaults)
+        settings.pageTurnAnimation = .none
+        let controller = ReaderWindowController(window: nil, settings: settings)
+        controller.bindings = .builtInDefaults
+        controller.replaceBook(book)
+        defer { controller.replaceBook(nil) }
+        book.readMode = .leftToRightSingle
+        await controller.refreshDisplay()
+        XCTAssertEqual(controller.readerViewForInput.pageIDs, [book.entries[0].id])
+
+        func send(repeating: Bool) throws {
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                timestamp: 0, windowNumber: 0, context: nil, characters: " ", charactersIgnoringModifiers: " ",
+                isARepeat: repeating, keyCode: 49))
+            XCTAssertTrue(controller.handleKeyEvent(event))
+        }
+        book.mediaProfile = MediaProfile(mediaClass: .network)
+        try send(repeating: false)
+        XCTAssertEqual(book.currentIndex, 1)
+        try send(repeating: true)
+        XCTAssertEqual(book.currentIndex, 1)
+        try send(repeating: false)
+        XCTAssertEqual(book.currentIndex, 2)
+        await controller.refreshDisplay()
+        try send(repeating: true)
+        XCTAssertEqual(book.currentIndex, 3)
+        book.mediaProfile = MediaProfile(mediaClass: .fastLocal)
+        try send(repeating: true)
+        XCTAssertEqual(book.currentIndex, 4)
+    }
+}

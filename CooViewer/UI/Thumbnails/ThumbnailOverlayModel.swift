@@ -62,6 +62,7 @@ final class ThumbnailOverlayModel: ObservableObject {
     /// 設計書 §5・§7.3: 初回の可視セルを SwiftUI の task 起動順に生成させない。
     /// モデルの近い順の生成で完成したセルから表示し、その波が終われば通常要求へ戻す。
     @Published private(set) var initialPrefetchPending = true
+    @Published private(set) var serialReadyPages: Set<Int>?
     private let thumbnailCacheOverride: ThumbnailCache?
     var thumbnailCache: ThumbnailCache { thumbnailCacheOverride ?? .shared }
 
@@ -484,27 +485,46 @@ final class ThumbnailOverlayModel: ObservableObject {
         // セル追従の目標解像度。先読みとセル表示で同一値=同一バケットにする(vbv)
         let targetPixel = thumbnailTargetPixelSize
         // 設計書 §5: 初回の可視セルはモデルが順番に依頼しても対話レーンを維持する。
-        let initialVisible = initialPrefetchPending
-            ? Set(layout.groups(onScreen: screen).flatMap { $0 }) : []
+        let visible = Set(layout.groups(onScreen: screen).flatMap { $0 })
+        let initialVisible = initialPrefetchPending ? visible : []
         let thumbnailCache = thumbnailCache
+        let archive = source as? any ArchiveThumbnailOrdering
+        if archive != nil { serialReadyPages = [] }
+        else if serialReadyPages != nil { serialReadyPages = nil }
         prefetchTask = Task {
             guard !Task.isCancelled, run == self.prefetchRun else { return }
+            let ordered = await archive?.serialThumbnailOrder(for: targets.map { $0.entry.id })
+            guard !Task.isCancelled, run == self.prefetchRun else { return }
+            if ordered == nil, self.serialReadyPages != nil { self.serialReadyPages = nil }
+            var queue = targets
+            if let ordered {
+                let byID = Dictionary(targets.map { ($0.entry.id, $0) }, uniquingKeysWith: { first, _ in first })
+                let physical = ordered.compactMap { byID[$0] }
+                let shown = physical.filter { visible.contains($0.index) }
+                // 可視分を物理順に出したら、最後の可視ページから末尾へ進み、先頭側は最後に一度だけ補う。
+                if let end = physical.lastIndex(where: { visible.contains($0.index) }) {
+                    queue = shown + physical.suffix(from: end + 1) + physical[..<end].filter { !visible.contains($0.index) }
+                } else { queue = physical }
+            }
             // 常時 prefetchConcurrency 本を維持しつつ 1 件ずつ流し込む。
             // 生成結果の寸法は見開きモードのペア判定へ反映する(旧 isSmallImage)
             await withTaskGroup(of: Void.self) { group in
-                var iterator = targets.makeIterator()
+                var iterator = queue.makeIterator()
                 let fetchOne: @Sendable ((index: Int, entry: PageEntry)) async -> Void = {
                     target in
                     guard !Task.isCancelled else { return }
                     guard let image = await thumbnailCache.thumbnail(
                         for: target.entry, in: source, bookKey: bookKey,
                         targetPixelSize: targetPixel,
-                        urgent: initialVisible.contains(target.index)) else { return }
+                        urgent: initialVisible.contains(target.index) || (ordered != nil && visible.contains(target.index))) else { return }
+                    if ordered != nil, visible.contains(target.index) {
+                        await self.allowSerialThumbnail(target.index, run: run)
+                    }
                     await self.noteThumbnailSize(
                         bookKey: bookKey, index: target.index, entryID: target.entry.id,
                         size: CGSize(width: image.width, height: image.height))
                 }
-                for _ in 0..<concurrency {
+                for _ in 0..<(ordered == nil ? concurrency : 1) {
                     guard let target = iterator.next() else { break }
                     group.addTask { await fetchOne(target) }
                 }
@@ -516,7 +536,13 @@ final class ThumbnailOverlayModel: ObservableObject {
             // 設計書 §7.3: リサイズ・再提示で取り消した古い波は、新しい提示を解放しない。
             guard !Task.isCancelled, run == self.prefetchRun else { return }
             self.initialPrefetchPending = false
+            if self.serialReadyPages != nil { self.serialReadyPages = nil }
         }
+    }
+
+    private func allowSerialThumbnail(_ index: Int, run: Int) {
+        guard run == prefetchRun else { return }
+        serialReadyPages?.insert(index)
     }
 
     /// 生成済みサムネイルの寸法から縦横比を記録する(§4.2.1 の判定材料)。

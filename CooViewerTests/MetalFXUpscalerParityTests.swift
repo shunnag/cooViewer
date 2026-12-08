@@ -13,7 +13,7 @@ import XCTest
 /// 細かい模様と雑音の画像で比べる(一様な色では違いが出ない)
 final class MetalFXUpscalerParityTests: XCTestCase {
     /// sRGB と Display P3 の不透明、半透明(premultipliedLast)、BGRA(premultipliedFirst)、グレーの入力が、
-    /// 単発の拡大(1.5 倍)と段階の拡大(2 倍超)のどちらでも 2.0b57 の手順と 1 階調以内で一致する
+    /// 1.5 倍と 2 倍超の直接対応時のどちらでも 2.0b57 の手順と 1 階調以内で一致する
     func testUpscaleMatchesTheB57Recipe() throws {
         guard let upscaler = MetalFXUpscaler() else { throw XCTSkip("MetalFX が使えない環境") }
         let reference = try XCTUnwrap(B57Reference())
@@ -66,6 +66,24 @@ final class MetalFXUpscalerParityTests: XCTestCase {
         }
     }
 
+    func testThreeRealMetalFXEncodesMatchSeparateCommandBuffers() throws {
+        let accepted = OSAllocatedUnfairLock(initialState: [[Int]]())
+        guard let upscaler = MetalFXUpscaler(supportsStep: { w, h, outW, outH in
+            let allowed = outW <= w * 2 && outH <= h * 2
+            if allowed { accepted.withLock { $0.append([outW, outH]) } }
+            return allowed
+        }) else { throw XCTSkip("MetalFX が使えない環境") }
+        let reference = try XCTUnwrap(B57Reference())
+        let image = try Self.rgbaImage(width: 64, height: 48, space: XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB)),
+                                      translucent: true, seed: 5)
+        let size = CGSize(width: 320, height: 216)
+        let actual = try Self.bytes(XCTUnwrap(upscaler.upscale(image, to: size)))
+        let expected = try Self.bytes(XCTUnwrap(reference.upscale(image, to: size, maximumStep: 2)))
+        XCTAssertEqual(accepted.withLock { $0 }, [[128, 96], [256, 192], [320, 216]])
+        XCTAssertEqual(actual.count, expected.count)
+        XCTAssertLessThanOrEqual(zip(actual, expected).map { abs(Int($0) - Int($1)) }.max() ?? 0, 1)
+    }
+
     // MARK: - 2.0b57 の手順
 
     /// 2.0b57 の MetalFXUpscaler.upscale の写し(手順と設定を変えない。段階ごとにコマンドバッファを完了させる)
@@ -85,7 +103,7 @@ final class MetalFXUpscalerParityTests: XCTestCase {
             ciContext = CIContext(mtlDevice: device, options: [.cacheIntermediates: false])
         }
 
-        func upscale(_ image: CGImage, to target: CGSize) -> CGImage? {
+        func upscale(_ image: CGImage, to target: CGSize, maximumStep: Int? = nil) -> CGImage? {
             guard let size = BitmapDimensions(target) else { return nil }
             let alreadyRGBA8 = image.bitsPerComponent == 8
                 && image.bitsPerPixel == 32
@@ -106,7 +124,8 @@ final class MetalFXUpscalerParityTests: XCTestCase {
                 .SRGB: false,
             ]) else { return nil }
             while current.width < size.width || current.height < size.height {
-                let direct = makeScaler(current.width, current.height, size.width, size.height,
+                let allowed = maximumStep.map { size.width <= current.width * $0 && size.height <= current.height * $0 } ?? true
+                let direct = allowed && makeScaler(current.width, current.height, size.width, size.height,
                                         current.pixelFormat) != nil
                 let stepWidth = direct ? size.width : min(size.width, current.width * 2)
                 let stepHeight = direct ? size.height : min(size.height, current.height * 2)

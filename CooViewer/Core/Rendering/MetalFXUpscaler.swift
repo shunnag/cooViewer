@@ -29,7 +29,12 @@ final class MetalFXUpscaler: @unchecked Sendable {
     private var scalerEntries: [(key: String, scaler: any MTLFXSpatialScaler)] = []
     private static let maxCachedScalers = 4
 
-    init?() {
+    /// 既定は直接倍率を扱えるデバイスの画質を保つ。倍率制限のあるデバイスの
+    /// 複数段経路も同じ実スケーラで検証できるよう、生成可否の境界を注入する。
+    private let supportsStep: @Sendable (Int, Int, Int, Int) -> Bool
+
+    init?(supportsStep: @escaping @Sendable (Int, Int, Int, Int) -> Bool = { _, _, _, _ in true }) {
+        self.supportsStep = supportsStep
         guard let resources = SharedMetalCI.metalResources(),
               MTLFXSpatialScalerDescriptor.supportsDevice(resources.device) else { return nil }
         self.device = resources.device
@@ -42,7 +47,7 @@ final class MetalFXUpscaler: @unchecked Sendable {
     }
 
     /// image を target(ピクセル)へ拡大する。拡大でない場合や失敗時は nil。
-    /// MetalFX Spatial の推奨倍率(≤2 倍)を超える場合は、CGImage への往復を
+    /// 目的寸法のスケーラを直接作れない場合は、CGImage への往復を
     /// せず **テクスチャのまま** ≤2 倍ずつ段階適用する(往復すると
     /// MTKTextureLoader のバイト順解釈で色化けするため。回帰テストあり)。
     /// 段階適用も 1 本のコマンドバッファにまとめてエンコードする。
@@ -157,6 +162,7 @@ final class MetalFXUpscaler: @unchecked Sendable {
     private func acquireScaler(inputWidth: Int, inputHeight: Int,
                                outputWidth: Int, outputHeight: Int,
                                format: MTLPixelFormat) -> (any MTLFXSpatialScaler)? {
+        guard supportsStep(inputWidth, inputHeight, outputWidth, outputHeight) else { return nil }
         let key = "\(inputWidth)x\(inputHeight)->\(outputWidth)x\(outputHeight)-\(format.rawValue)"
         if let index = scalerEntries.firstIndex(where: { $0.key == key }) {
             let entry = scalerEntries.remove(at: index)

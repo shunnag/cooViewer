@@ -45,6 +45,39 @@ final class SRResamplerCancellationTests: XCTestCase {
         }
     }
 
+    func testDisplayJoinsAndPromotesTheExecutingResizeWithoutRepeatingIt() async throws {
+        let started = XCTestExpectation(description: "先読みリサンプルが開始")
+        let release = DispatchSemaphore(value: 0)
+        let captured = OSAllocatedUnfairLock(initialState: [Operation]())
+        let resampler = ImageResampler(pressure: FixedMemoryPressure(), upscaleOverride: { image, _ in
+            if let operation = OperationQueue.current?.operations.first(where: \.isExecuting) {
+                captured.withLock { $0.append(operation) }
+            }
+            started.fulfill()
+            _ = release.wait(timeout: .now() + 5)
+            return image
+        })
+        let image = try image()
+        let target = CGSize(width: 32, height: 32)
+        let prefetch = Task { await resampler.resample(image, to: target, cacheKey: "join", upscaleWithMetalFX: true, priority: .prefetch) }
+        defer { release.signal() }
+        await fulfillment(of: [started], timeout: 3)
+        let operation = try XCTUnwrap(captured.withLock { $0.first })
+        XCTAssertTrue(operation.isExecuting)
+        XCTAssertEqual(operation.qualityOfService, .utility)
+        let display = Task { await resampler.resample(image, to: target, cacheKey: "join", upscaleWithMetalFX: true) }
+        try await waitForWaiters(2, in: resampler)
+        XCTAssertEqual(operation.qualityOfService, .userInitiated)
+        display.cancel()
+        try await waitForWaiters(1, in: resampler)
+        XCTAssertEqual(operation.qualityOfService, .utility)
+        release.signal()
+        let first = await prefetch.value, cancelled = await display.value
+        XCTAssertNotNil(first)
+        XCTAssertNil(cancelled)
+        XCTAssertEqual(captured.withLock { $0.count }, 1)
+    }
+
     func testLastWaiterCancellationReachesInnerWorkAndDoesNotCacheFallback() async throws {
         let inference = Inference()
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

@@ -372,6 +372,7 @@ extension ReaderWindowController {
         snapshot.bookKey = "col:\(folderURL.path)#exp\(plan.entries.count)"
             + "#pps:\(pagesPerScreenKey)"
             + "#\(renderingVariant)"
+            + ArchiveEPUBReference.thumbnailVersion(book?.reflowPlaceholders ?? epubCollectionContext?.reflowPlaceholders ?? [])
         snapshot.currentIndex = currentCell
         snapshot.displayedIndices = [currentCell]
         snapshot.readsFromLeft = readsFromLeft
@@ -418,6 +419,7 @@ extension ReaderWindowController {
         initial.entries = context.entries
         initial.source = context.source
         initial.bookKey = "col:\(context.folderURL.path)#raw\(context.entries.count)"
+            + ArchiveEPUBReference.thumbnailVersion(context.reflowPlaceholders)
         initial.currentIndex = context.entryIndex
         initial.displayedIndices = [context.entryIndex]
         initial.readsFromLeft = epubInputReadsFromLeft

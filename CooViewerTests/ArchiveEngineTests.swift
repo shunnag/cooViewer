@@ -8,6 +8,33 @@ import XCTest
 /// 旧実装の観測値をゴールデンに固定し、KaitoKit の
 /// 書庫エンジン契約を同じ基準で検証する(設計書 §2.4)。
 final class ArchiveEngineTests: XCTestCase {
+    func testSolidHistoryBudgetStopsAtEncryptedAncestorsAndSharesWithinTheBook() throws {
+        let book = ArchiveEngineFactory.forBook()
+        let resources = try XCTUnwrap(book.bookResources)
+        let budget = try XCTUnwrap(resources.solidHistory)
+        let ordinary = book.forContents(sensitive: false)
+        XCTAssertTrue(ordinary.bookResources?.solidHistory === budget)
+        let protected = ordinary.forContents(sensitive: true)
+        XCTAssertNil(protected.bookResources?.solidHistory)
+        XCTAssertTrue(protected.bookResources?.keys === resources.keys)
+        XCTAssertNil(protected.forContents(sensitive: false).bookResources?.solidHistory)
+        XCTAssertFalse(ArchiveEngineFactory.forBook().bookResources?.solidHistory === budget)
+        XCTAssertNil(ArchiveEngineFactory.live.bookResources)
+
+        let file = try bundledFixture("solid", "7z")
+        let data = try Data(contentsOf: file)
+        let first = try XCTUnwrap(ordinary.openFile(.kaitokit, file.path, .primary))
+        let inner = try XCTUnwrap(protected.openData(.kaitokit, data, .primary))
+        let worker = try XCTUnwrap(inner.reopened(role: .extractor(poolSize: 2)))
+        let last = first.numberOfEntries() - 1
+        XCTAssertGreaterThan(last, 0)
+        for index in [last, 0, last] {
+            let bytes = try XCTUnwrap(first.contents(ofEntry: index))
+            XCTAssertEqual(inner.contents(ofEntry: index), bytes)
+            XCTAssertEqual(worker.contents(ofEntry: index), bytes)
+        }
+    }
+
     private enum StubOpenError: Error {
         case rejected
     }

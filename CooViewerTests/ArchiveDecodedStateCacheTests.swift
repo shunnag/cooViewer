@@ -30,6 +30,17 @@ final class ArchiveDecodedStateCacheTests: XCTestCase {
         }
     }
 
+    func testBudgetStoppedBackgroundVolumeDoesNotEvictDisplayedDecoder() async {
+        let cache = ArchiveDecodedStateCache(limit: 1)
+        let displayed = DecoderOwner(), neighbor = DecoderOwner()
+        await cache.recordUse(displayed)
+        await cache.recordUse(neighbor, background: true)
+        let displayedReleases = await displayed.releases
+        let neighborReleases = await neighbor.releases
+        XCTAssertEqual(displayedReleases, 0)
+        XCTAssertEqual(neighborReleases, 1)
+    }
+
     func testOldestIdleOwnerIsStillEvicted() async {
         let cache = ArchiveDecodedStateCache(limit: 1)
         let first = DecoderOwner(), second = DecoderOwner()

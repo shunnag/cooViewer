@@ -92,6 +92,20 @@ final class SettingsStore {
     var openLastFolder: Bool { defaults.bool(forKey: "OpenLastFolder") }
     var openRecentLimit: Int { defaults.integer(forKey: "OpenRecentLimit") }
 
+    static let bookWindowSizeKey = "BookWindowSize"
+
+    static func bookWindowSize(from value: String?) -> NSSize? {
+        guard let value else { return nil }
+        let size = NSSizeFromString(value)
+        guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0
+        else { return nil }
+        return size
+    }
+
+    var bookWindowSize: NSSize? {
+        Self.bookWindowSize(from: defaults.string(forKey: Self.bookWindowSizeKey))
+    }
+
     /// 起動ウインドウ状態(設計書 §2.4)。0=常にウインドウ(既定)、
     /// 1=常に全画面、2=前回の状態。範囲外の保存値・入力値は 0 に戻す。
     var launchWindowMode: Int {
@@ -468,6 +482,14 @@ final class SettingsStore {
         case automatic = 0
         case always = 1
         case never = 2
+
+        var override: Bool? {
+            switch self {
+            case .automatic: nil
+            case .always: true
+            case .never: false
+            }
+        }
     }
 
     var archiveSpoolPolicy: SpoolPolicy {

@@ -28,6 +28,10 @@ final class EPUBParseCoalescer {
         at url: URL,
         preparsed: EPUBPublication? = nil
     ) async -> Result<EPUBPublication, any Error> {
+        if !url.isFileURL {
+            guard let preparsed, preparsed.url == url else { return .failure(BookSourceError.unreadable(url)) }
+            return .success(preparsed)
+        }
         let key = CanonicalPath.normalize(url.path)
         // cooViewer-oxr.42: 設計書 §2.4 の合本代理ページは生成時の解析結果を
         // 保持する。同じ実体なら解析キューへ載せず、そのインスタンスを渡す。

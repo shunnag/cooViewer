@@ -28,7 +28,7 @@ extension ReaderWindowController: EPUBReaderViewDelegate {
 
     /// 兄弟走査・Finder 表示などのための「現在の本」のファイル URL
     /// (画像本と EPUB の両モード対応)
-    var currentBookFileURL: URL? { epubBookURL ?? book?.source.url }
+    var currentBookFileURL: URL? { epubBookURL?.epubContainingFile ?? book?.source.url }
 
     // MARK: - 表示切替
 
@@ -70,10 +70,11 @@ extension ReaderWindowController: EPUBReaderViewDelegate {
 
         unloadImageBookForEPUB(fromSlideshow: fromSlideshow)
         endEPUBSession()  // EPUB → EPUB でも旧本の保存と後片付けを同じ順で行う
+        if collectionContext == nil { applyBookWindowSize() }
         collectionNavigation.returnPending = false
         // 永続層は Washi 非依存のタプルを返すため、復元位置と同じく境界で
         // EPUBLocator を直接構築する(matchingLocator 経路は導入しない)
-        let bookmarks = history.savedReflowBookmarks(forPath: url.path)
+        let bookmarks = history.savedReflowBookmarks(forPath: url.epubHistoryKey)
             .map { bookmark in
                 (bookmark.name, EPUBLocator(
                     spineIndex: bookmark.spineIndex,
@@ -122,7 +123,7 @@ extension ReaderWindowController: EPUBReaderViewDelegate {
         // plannedEPUBSettings のセッション引き継ぎ値を残す(cooViewer-0dh)
         session.isConfiguringView = true
         syncEPUBViewSettings()
-        if let saved = history.savedReflowColumnMode(forPath: url.path),
+        if let saved = history.savedReflowColumnMode(forPath: url.epubHistoryKey),
            let mode = EPUBColumnMode(rawValue: saved) {
             var restored = view.settings
             restored.columnMode = mode
@@ -143,17 +144,18 @@ extension ReaderWindowController: EPUBReaderViewDelegate {
         // Washi 側が採用し、同一寸法での再オープンで再実測を省く(整合検証は
         // importCensus 側。不一致なら無視され通常どおり再実測する)
         let matchingCensus = history.savedReflowCensus(
-            forPath: url.path, metricsKey: preferredCensusMetricsKey)
+            forPath: url.epubHistoryKey, metricsKey: preferredCensusMetricsKey)
         if let saved = matchingCensus
-            ?? history.savedReflowCensus(forPath: url.path) {
+            ?? history.savedReflowCensus(forPath: url.epubHistoryKey),
+           saved.releaseIdentifier == url.epubCensusIdentifier(publication.metadata.releaseIdentifier) {
             view.importCensus(EPUBCensusRecord(
                 metricsKey: saved.metricsKey, counts: saved.counts,
-                releaseIdentifier: saved.releaseIdentifier))
+                releaseIdentifier: publication.metadata.releaseIdentifier))
         }
         session.isConfiguringView = false
         // コレクション経由では「本」はコレクション自体(開いた時点で記録済み)。
         // 子 EPUB で最近使った本を埋めない
-        if collectionContext == nil {
+        if collectionContext == nil, url.isFileURL {
             history.noteOpened(path: url.path)
         }
         installEPUBKeyMonitorIfNeeded()
@@ -186,9 +188,9 @@ extension ReaderWindowController: EPUBReaderViewDelegate {
                              epoch: Int) async -> EPUBLocator? {
         guard settings.goToLastPageMode < 2 else { return nil }
         // 復元ゲートの実在確認はメインアクター外(上限内なら I/O なし)
-        let inRecents = await history.isWithinRecentLimit(path: url.path)
+        let inRecents = await history.isWithinRecentLimit(path: url.epubContainingFile.path)
         guard epubPresentEpoch == epoch else { return nil }
-        guard let saved = history.savedReflowPosition(forPath: url.path, inRecents: inRecents)
+        guard let saved = history.savedReflowPosition(forPath: url.epubHistoryKey, inRecents: inRecents)
         else { return nil }
         let locator = EPUBLocator(spineIndex: saved.spineIndex,
                                   progression: saved.progression,
@@ -471,10 +473,10 @@ extension ReaderWindowController: EPUBReaderViewDelegate {
         let locator = epubView.currentLocator
         let census = epubView.exportCensus().map {
             ReflowCensusSnapshot(metricsKey: $0.metricsKey, counts: $0.counts,
-                                releaseIdentifier: $0.releaseIdentifier)
+                                releaseIdentifier: session.url.epubCensusIdentifier($0.releaseIdentifier))
         }
         let result = history.saveReflowBook(
-            path: session.url.path, snapshot: .init(
+            path: session.url.epubHistoryKey, snapshot: .init(
                 position: .init(spineIndex: locator.spineIndex,
                                 progression: locator.progression, idref: locator.idref),
                 columnMode: epubView.settings.columnMode.rawValue,
@@ -492,7 +494,7 @@ extension ReaderWindowController: EPUBReaderViewDelegate {
     func saveEPUBBookmarks() {
         guard let session = epubSession else { return }
         history.noteReflowBookmarks(
-            path: session.url.path,
+            path: session.url.epubHistoryKey,
             bookmarks: session.bookmarks.map { bookmark in
                 (bookmark.name, bookmark.locator.spineIndex,
                  bookmark.locator.progression, bookmark.locator.idref)
@@ -938,25 +940,20 @@ extension ReaderWindowController: EPUBReaderViewDelegate {
     private func handleEPUBKeyEvent(_ event: NSEvent) -> Bool {
         // ⌘付きはメニューのキーイクイバレントに任せる(+Input.swift と同じ)
         guard !event.modifierFlags.contains(.command) else { return false }
-        guard let character = event.charactersIgnoringModifiers?.first else {
-            return false
-        }
         // サムネイルオーバーレイ表示中の Esc は一覧を閉じる(画像本の
         // handleKeyEvent と同じ特例。Esc は未割当で resolveKey には載らないため
         // ここで先取りしないと WKWebView へ抜けてビープする。監査 #3)
-        if isThumbnailOverlayVisible, character == "\u{1B}" {
+        if isThumbnailOverlayVisible, event.charactersIgnoringModifiers == "\u{1B}" {
             hideThumbnailOverlay()
             return true
         }
-        let modifiers = LegacyModifier.encode(keyEvent: event)
         // EPUB にフィットモードの概念はない。探索順は [keyMode2, keyNormal]
         // (fitMode 1 と同じ): PageUp/PageDown/Home/End/↑↓ の既定バインドは
         // Mode2 側にしか無く、keyNormal だけでは一切届かない。スクロール
         // 閲覧系(Mode2)の割当がリフローの操作感に最も近い。
         // readsFromLeft は実効綴じ方向(コレクション文脈ではコレクション設定)
         guard let binding = bindings.resolveKey(
-            character: character, modifiers: modifiers,
-            fitMode: 1, readsFromLeft: epubInputReadsFromLeft),
+            event: event, fitMode: 1, readsFromLeft: epubInputReadsFromLeft),
             let action = binding.action else { return false }
         if performEPUB(action, value: binding.value, leftHalf: nil) { return true }
         // 割当はあるが EPUB では非対応: フォーカス位置(WKWebView か
@@ -1096,7 +1093,7 @@ extension ReaderWindowController: EPUBReaderViewDelegate {
             // 戻る不具合 = cooViewer-0dh の修正)
             if let epubBookURL {
                 history.noteReflowColumnMode(
-                    path: epubBookURL.path,
+                    path: epubBookURL.epubHistoryKey,
                     columnMode: epubView.settings.columnMode.rawValue)
             }
         case .toggleSlideshow:
@@ -1115,7 +1112,7 @@ extension ReaderWindowController: EPUBReaderViewDelegate {
             // EPUB にページ単位のファイルは無いので本体を表示
             // (メニューの showInFinderMenu と同じ。書庫/PDF の §4.13 と同型)
             guard let epubBookURL else { return false }
-            NSWorkspace.shared.activateFileViewerSelecting([epubBookURL])
+            NSWorkspace.shared.activateFileViewerSelecting([epubBookURL.epubContainingFile])
         case .enlargeViewMode:
             // EPUB では「表示の拡大」=フォント倍率(ピンチと同じ)
             epubView?.adjustFontScale(by: 0.1)
@@ -1393,8 +1390,8 @@ extension ReaderWindowController: EPUBReaderViewDelegate {
         // オフスクリーン再実測を省き、N/M・ページバーを即出す
         if let url = epubBookURL, let record = view.exportCensus() {
             history.noteReflowCensus(
-                path: url.path, metricsKey: record.metricsKey,
-                counts: record.counts, releaseIdentifier: record.releaseIdentifier)
+                path: url.epubHistoryKey, metricsKey: record.metricsKey,
+                counts: record.counts, releaseIdentifier: url.epubCensusIdentifier(record.releaseIdentifier))
         }
     }
 

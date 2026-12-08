@@ -1,8 +1,7 @@
 import Foundation
 
 enum PageSorter {
-    /// 指定モードでソートする。旧実装同様、どのモードでも
-    /// まず名前順(Finder 互換自然順)に正規化してから適用する。
+    /// 日付が同じページ・日付のないページは Finder 互換の自然な名前順に並べる。
     /// シャッフルは旧実装の「非決定的比較器によるソート」を廃し
     /// Fisher-Yates で行う(設計書 §2.4)。
     static func sorted(
@@ -10,48 +9,34 @@ enum PageSorter {
         mode: SortMode,
         using generator: inout some RandomNumberGenerator
     ) -> [PageEntry] {
-        if mode == .literalName {
-            // 単純な名前ソート: 数値解釈やロケール照合を行わない文字コード順
-            return entries.sorted { $0.pathInBook < $1.pathInBook }
+        func byName(_ lhs: PageEntry, _ rhs: PageEntry) -> Bool {
+            lhs.pathInBook.localizedStandardCompare(rhs.pathInBook) == .orderedAscending
         }
-        // Finder 互換自然順(旧 finderCompareS ≒ localizedStandardCompare。仕様書 §4.4.3)
-        var result = entries.sorted {
-            $0.pathInBook.localizedStandardCompare($1.pathInBook) == .orderedAscending
+        func byDate(_ key: (PageEntry) -> Date?) -> [PageEntry] {
+            entries.sorted { lhs, rhs in
+                switch (key(lhs), key(rhs)) {
+                case let (a?, b?) where a != b: return a < b
+                case (_?, nil): return true
+                case (nil, _?): return false
+                default: return byName(lhs, rhs)
+                }
+            }
         }
         switch mode {
-        case .name, .literalName:
-            break
+        case .literalName: return entries.sorted { $0.pathInBook < $1.pathInBook }
+        case .name: return entries.sorted(by: byName)
+        case .creationDate: return byDate { $0.creationDate }
+        case .modificationDate: return byDate { $0.modificationDate }
         case .shuffle:
-            result.shuffle(using: &generator)
-        case .creationDate:
-            result = stableSort(result) { $0.creationDate }
-        case .modificationDate:
-            result = stableSort(result) { $0.modificationDate }
+            var sorted = entries.sorted(by: byName)
+            sorted.shuffle(using: &generator)
+            return sorted
         }
-        return result
     }
 
     static func sorted(_ entries: [PageEntry], mode: SortMode) -> [PageEntry] {
         var generator = SystemRandomNumberGenerator()
         return sorted(entries, mode: mode, using: &generator)
-    }
-
-    /// 日付なしエントリは末尾(名前順維持)。Swift の sorted は安定ソートではないため
-    /// インデックスを添えて安定化する。
-    private static func stableSort(
-        _ entries: [PageEntry],
-        by key: (PageEntry) -> Date?
-    ) -> [PageEntry] {
-        entries.enumerated().sorted { lhs, rhs in
-            switch (key(lhs.element), key(rhs.element)) {
-            case let (l?, r?):
-                if l != r { return l < r }
-                return lhs.offset < rhs.offset
-            case (_?, nil): return true
-            case (nil, _?): return false
-            case (nil, nil): return lhs.offset < rhs.offset
-            }
-        }.map(\.element)
     }
 }
 
