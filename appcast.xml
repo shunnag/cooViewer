@@ -10,6 +10,59 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
         <language>en</language>
         <!-- make-appcast.sh inserts new items below -->
         <item>
+            <title>cooViewer 2.0b59</title>
+            <pubDate>Tue, 08 Dec 2026 06:42:46 +0000</pubDate>
+            <sparkle:version>2059</sparkle:version>
+            <sparkle:shortVersionString>2.0b59</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+            <link>https://github.com/shunnag/cooViewer/releases/tag/v2.0b59</link>
+            <sparkle:fullReleaseNotesLink>https://github.com/shunnag/cooViewer/releases/tag/v2.0b59</sparkle:fullReleaseNotesLink>
+            <description><![CDATA[<style>
+:root { color-scheme: light dark; }
+body { font: 14px -apple-system, sans-serif; line-height: 1.6; color: #24292f; background: #fff; }
+a { color: #0969da; }
+table { border-collapse: collapse; margin: 1em 0; width: 100%; }
+th, td { border: 1px solid #d0d7de; padding: 6px 10px; text-align: left; }
+th { background: #f6f8fa; }
+code, pre { font-family: ui-monospace, monospace; font-size: 0.9em; background: #f6f8fa; }
+code { padding: 0.15em 0.3em; border-radius: 3px; overflow-wrap: anywhere; }
+pre { padding: 12px; border-radius: 6px; overflow-x: auto; }
+pre code { padding: 0; overflow-wrap: normal; }
+@media (prefers-color-scheme: dark) {
+  body { color: #e6edf3; background: #0d1117; }
+  a { color: #79c0ff; }
+  th, td { border-color: #484f58; }
+  th, code, pre { background: #161b22; }
+}
+</style>
+<p dir="auto">本を開くたびに適用する読書ウインドウの大きさを、設定で指定できるようになりました。希望の大きさに調整し、設定の「一般」で「現在の読書ウインドウのサイズを保存」を選ぶと、次に本を開いたときから使われます。登録したサイズは同じ画面で解除できます。<a href="https://github.com/shunnag/cooViewer/issues/86" data-hovercard-type="issue" data-hovercard-url="/shunnag/cooViewer/issues/86/hovercard">Issue #86</a></p>
+<h2 dir="auto">読書と表示</h2>
+<ul dir="auto">
+<li>多くの書庫を合本で開くとき、全巻の一覧がそろう前に読み始められるようにしました。SMB上の合成試験では、2,000巻・24万ページを組み立てた直後のメモリ使用量が951 MiBから606 MiBになりました。</li>
+<li>通信の遅い書庫で送りキーを押し続けたとき、読み込み中のページを飛び越えにくくしました。solid RAR・7zでは、展開中のページに移動した場合や直前のページに戻った場合の待ち時間を短縮しました。</li>
+<li>日本語のかな入力中も、読書用に割り当てた Z・X・C・D などの英字キーを使えます。入れ子の書庫内にあるリフロー型EPUBを開き、読書位置を復元できるようにもなりました。</li>
+<li>リフロー型EPUBで、ウインドウの大きさを変えた後に表を含む章のページ数が変動する問題を修正しました。Unicodeのファイル名を使うEPUBでは、本文へのリンクの解決も改善しました。アニメーション画像と網点処理では、画像サイズが大きい場合のメモリ使用量を抑えました。</li>
+</ul>
+<h2 dir="auto">書庫</h2>
+<ul dir="auto">
+<li>古いAmigaのLHA書庫で通常ファイルがフォルダとして表示される問題と、内容が揃っている書庫が途中で切れたと判定される問題を修正しました。</li>
+<li>CAB の Quantum 圧縮を展開できるようになりました。古い書庫のペルシャ語・アイスランド語・ベトナム語の名前に対応し、複数の文字コードで異なる名前に読めるときの判定を改善しました。</li>
+<li>分割RAR5の次巻を調べる際のネットワーク読み取りを削減しました。暗号化書庫では、同じ本を開いている複数の読み取り処理で鍵導出の上限を共有します。</li>
+</ul>
+<h2 dir="auto">同梱</h2>
+<p dir="auto">KaitoKit 0.25.0、Washi 1.28.1、Sparkle 2.10.1。macOS 26以降のApple Silicon Macに対応します。</p>
+<h2 dir="auto">1.x に戻す場合 / Reverting to 1.x</h2>
+<p dir="auto">2.0 は初回起動時に 1.x の設定・履歴・しおりを取り込み、旧データはその時点の内容で残します。1.x はそのまま起動できますが、2.0 で進めた読書位置や追加したしおりは 1.x には反映されません。</p>
+<p dir="auto">データを完全に消して初期状態へ戻したい場合だけ、アプリを終了してから次を実行してください。<strong>1.x のデータも消えます。</strong></p>
+<p dir="auto">2.0 imports 1.x data once and leaves the legacy data unchanged. You can still run 1.x, but reading positions and bookmarks added in 2.0 do not carry back. Only if you want to reset everything, quit the app and run the following commands. <strong>This also erases 1.x data.</strong></p>
+<div class="highlight highlight-source-shell" dir="auto"><pre class="notranslate">defaults delete jp.coo.cooViewer
+rm -rf <span class="pl-k">~</span>/Library/Application<span class="pl-cce">\ </span>Support/jp.coo.cooViewer
+rm -rf <span class="pl-k">~</span>/Library/Caches/jp.coo.cooViewer</pre></div>
+<p><a href="https://github.com/shunnag/cooViewer/releases/tag/v2.0b59">GitHub のリリースページ</a></p>
+]]></description>
+            <enclosure url="https://github.com/shunnag/cooViewer/releases/download/v2.0b59/cooViewer-2.0b59.zip" sparkle:edSignature="CF01mbyAKQaGRe96OsCaJ1ch4I/OLSLBW+HeCWzNvrB8OK8Pk/lf+F0LeHWx8LeyXchc+CJaCnfxLmODSbHiDg==" length="10118344" type="application/octet-stream"/>
+        </item>
+        <item>
             <title>cooViewer 2.0b58</title>
             <pubDate>Tue, 01 Dec 2026 01:36:23 +0000</pubDate>
             <sparkle:version>2058</sparkle:version>
@@ -889,6 +942,6 @@ rm -rf <span class="pl-k">~</span>/Library/Caches/jp.coo.cooViewer</pre></div>
         </item>
     </channel>
 </rss><!-- sparkle-signatures:
-edSignature: +KRkArrtHdiQKBb4YWhNiDyxerks6P+CS7dkjUzKgtvTONwfp94OigVyrxQ4nHmJFS+3lRgAp7Kr7+mZvqQoCQ==
-length: 73788
+edSignature: 1EJAvHEAE58E4oXNJSMEsy11wLNgjnz2UJ+v0vZyIw31Hto+AqmgLXQLAzAxcbWqqvYRLvzmZnUiHnxWrSmiBw==
+length: 79416
 -->
