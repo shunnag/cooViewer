@@ -41,7 +41,7 @@ actor NestedFolderSource: ArchiveThumbnailOrdering {
     func serialThumbnailOrder(for ids: [Int]) async -> [Int]? {
         var buckets: [Int: [Int]] = [:]
         for id in ids {
-            if case .child(let index, let entry) = locations[id] { buckets[index, default: []].append(entry.id) }
+            if case .child(let index, let entry) = location(for: id) { buckets[index, default: []].append(entry.id) }
         }
         let targets = buckets.compactMap { index, pageIDs in
             (children[index] as? any ArchiveThumbnailOrdering).map { ($0, pageIDs) }
@@ -56,7 +56,7 @@ actor NestedFolderSource: ArchiveThumbnailOrdering {
         var seen: Set<Int> = []
         // await 中の再組み立てで children の添字が変わるため、先に子の参照を確保する(設計書 §7.4)。
         let sources: [any BookSource] = ids.compactMap { id in
-            guard case .child(let index, _) = locations[id], seen.insert(index).inserted else { return nil }
+            guard case .child(let index, _) = location(for: id), seen.insert(index).inserted else { return nil }
             return children[index]
         }
         for child in sources {
@@ -73,7 +73,21 @@ actor NestedFolderSource: ArchiveThumbnailOrdering {
 
     private var buildTask: (task: Task<[PageEntry], any Error>, id: UUID)?
     private var buildWaiters: [UUID: UUID] = [:]
-    private var locations: [Int: PageLocation] = [:]
+    private struct RegisteredVolume {
+        let sourceIndex: Int
+        let entries: [PageEntry]
+    }
+    private var registeredVolumes: [Int: RegisteredVolume] = [:]
+    private var folderImagesByID: [Int: PageEntry] = [:]
+
+    private func location(for id: Int) -> PageLocation? {
+        if id < Self.nestedIDStride { return folderImagesByID[id].map(PageLocation.folder) }
+        let offset = id % Self.nestedIDStride
+        guard Self.acceptsPageOffset(offset), let volume = registeredVolumes[id / Self.nestedIDStride],
+              volume.entries.indices.contains(offset) else { return nil }
+        return .child(sourceIndex: volume.sourceIndex, entry: volume.entries[offset])
+    }
+
     private var children: [any BookSource] = []
     /// リフロー EPUB 代理エントリの正規化パス → children 添字(全ページ走査と正規化を省く)。
     private var reflowChildByNormalizedPath: [String: Int] = [:]
@@ -299,7 +313,7 @@ actor NestedFolderSource: ArchiveThumbnailOrdering {
     /// 1 冊に組む。ArchiveSource.build と同じ方針。
     /// 子の本(書庫/PDF)のオープンと一覧取得は媒体に応じた幅で並列に行い、
     /// 大量の書庫を含むフォルダのオープン時間を線形から短縮する。
-    /// 登録(id 割当・locations)は従来どおり候補順に直列で行う
+    /// 登録(id 割当・巻の対応表)は従来どおり候補順に直列で行う
     private func build(id: UUID) async throws -> [PageEntry] {
         let images = try await folder.entries()
         preparedImages = images
@@ -358,12 +372,17 @@ actor NestedFolderSource: ArchiveThumbnailOrdering {
         let candidates = folder.nestedBookCandidates
         let causes = Dictionary((failure?.failures ?? []).map { ($0.relativePath, $0.cause) },
                                 uniquingKeysWith: { first, _ in first })
-        locations.removeAll()
+        registeredVolumes.removeAll()
+        folderImagesByID.removeAll()
         children.removeAll()
         reflowChildByNormalizedPath.removeAll()
         cardChildren.removeAll()
         hasPageList = true
         var result: [PageEntry] = []
+        let childPageCount = preparedChildren.values.reduce(0) {
+            $0 + min($1.entries.count, Self.nestedIDStride - 1)
+        }
+        result.reserveCapacity(images.count + childPageCount + causes.count)
         var imageIterator = images.makeIterator()
         var pending = imageIterator.next()
         for (position, candidate) in candidates.enumerated() {
@@ -471,7 +490,7 @@ actor NestedFolderSource: ArchiveThumbnailOrdering {
     private func appendFolderImage(_ image: PageEntry, into result: inout [PageEntry]) {
         // ネスト id 域(1M 刻み)との衝突を防ぐ(ArchiveSource と同じ切り捨て)
         guard image.id < Self.nestedIDStride else { return }
-        locations[image.id] = .folder(image)
+        folderImagesByID[image.id] = image
         result.append(image)
     }
 
@@ -481,10 +500,10 @@ actor NestedFolderSource: ArchiveThumbnailOrdering {
                           ordinal: Int, into result: inout [PageEntry]) {
         children.append(child)
         let sourceIndex = children.count - 1
+        registeredVolumes[ordinal] = RegisteredVolume(sourceIndex: sourceIndex, entries: childEntries)
         for (offset, childEntry) in childEntries.enumerated() {
             // 末尾 ID は欠落カード専用に予約し、画像キャッシュとの衝突を防ぐ(設計書 §7.4)。
             guard let id = Self.realPageID(ordinal: ordinal, offset: offset) else { break }
-            locations[id] = .child(sourceIndex: sourceIndex, entry: childEntry)
             if let reflowURL = childEntry.reflowEPUBURL {
                 let normalized = CanonicalPath.normalize(reflowURL.path)
                 if reflowChildByNormalizedPath[normalized] == nil {
@@ -511,7 +530,7 @@ actor NestedFolderSource: ArchiveThumbnailOrdering {
             }
             return image
         }
-        switch locations[entry.id] {
+        switch location(for: entry.id) {
         case .child(let sourceIndex, let childEntry):
             let child = children[sourceIndex]
             await prepareDisplayChild(at: sourceIndex)
@@ -527,7 +546,7 @@ actor NestedFolderSource: ArchiveThumbnailOrdering {
     }
 
     func loupeImage(for entry: PageEntry, pixelScale: CGFloat) async throws -> CGImage {
-        if case .child(let sourceIndex, let childEntry) = locations[entry.id] {
+        if case .child(let sourceIndex, let childEntry) = location(for: entry.id) {
             let child = children[sourceIndex]
             await prepareDisplayChild(at: sourceIndex)
             return try await PageRequestIntent.$isDisplay.withValue(false) {
@@ -539,7 +558,7 @@ actor NestedFolderSource: ArchiveThumbnailOrdering {
 
     func imageSize(for entry: PageEntry) async -> CGSize? {
         if entry.unreadableVolume != nil { return CGSize(width: 700, height: 1000) }
-        switch locations[entry.id] {
+        switch location(for: entry.id) {
         case .child(let sourceIndex, let childEntry):
             return await children[sourceIndex].imageSize(for: childEntry)
         case .folder(let folderEntry):
@@ -550,7 +569,7 @@ actor NestedFolderSource: ArchiveThumbnailOrdering {
     }
 
     func imageData(for entry: PageEntry) async -> Data? {
-        switch locations[entry.id] {
+        switch location(for: entry.id) {
         case .child(let sourceIndex, let childEntry):
             let child = children[sourceIndex]
             await prepareDisplayChild(at: sourceIndex)
@@ -578,7 +597,7 @@ actor NestedFolderSource: ArchiveThumbnailOrdering {
     /// フォルダ合本では現在ページの子だけへ問い合わせ、直下画像には実装名を付けない。
     func archiveEngineKind(for entry: PageEntry) async -> ArchiveEngineKind? {
         if !hasPageList { guard (try? await buildIfNeeded()) != nil else { return nil } }
-        guard case .child(let sourceIndex, let childEntry) = locations[entry.id] else {
+        guard case .child(let sourceIndex, let childEntry) = location(for: entry.id) else {
             return nil
         }
         return await children[sourceIndex].archiveEngineKind(for: childEntry)
@@ -728,7 +747,7 @@ actor NestedFolderSource: ArchiveThumbnailOrdering {
     }
 
     private func childIndex(for entry: PageEntry?) -> Int? {
-        guard let entry, case .child(let index, _) = locations[entry.id] else { return nil }
+        guard let entry, case .child(let index, _) = location(for: entry.id) else { return nil }
         return index
     }
 
@@ -971,7 +990,7 @@ actor NestedFolderSource: ArchiveThumbnailOrdering {
             return url.appendingPathComponent(marker.relativePath, isDirectory: false)
         }
         if !hasPageList { guard (try? await buildIfNeeded()) != nil else { return url } }
-        switch locations[entry.id] {
+        switch location(for: entry.id) {
         case .child(let sourceIndex, _):
             return children[sourceIndex].url
         case .folder(let folderEntry):

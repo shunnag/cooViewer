@@ -402,6 +402,7 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         self.persistenceKey = persistenceKey
         self.memberOccurrences = memberOccurrences ?? Array(repeating: 0, count: persistenceKey.components.dropFirst().count)
         self.preferredEngine = preferredEngine
+        let engineFactory = engineFactory.forContents(sensitive: sensitive)
         self.engineFactory = engineFactory
         self.retryPolicy = retryPolicy
         self.powerState = powerState
@@ -486,6 +487,7 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         self.persistenceKey = persistenceKey
         self.memberOccurrences = memberOccurrences ?? Array(repeating: 0, count: persistenceKey.components.dropFirst().count)
         self.preferredEngine = preferredEngine
+        let engineFactory = engineFactory.forContents(sensitive: sensitive)
         self.engineFactory = engineFactory
         self.retryPolicy = retryPolicy
         self.powerState = powerState
@@ -838,6 +840,11 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         defer { isBuilding = false }
         let candidates = Array(nestedCandidates.prefix(Self.maxNestedChildren))
         excludedCount = nestedCandidates.count - candidates.count
+        if candidates.isEmpty && nestedRoots.isEmpty {
+            // Enumeration already produced the final order and the native entry IDs.
+            try Task.checkCancellation()
+            return outerImages
+        }
         let root = nestedTempRoot()
         // 準備係は detached Task で走るため、注入値をここで捕まえて渡す。
         let availableCapacity: @Sendable (URL) -> Int64? = Self.testingNestedAvailableCapacity ?? { directory in

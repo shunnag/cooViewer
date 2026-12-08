@@ -219,18 +219,20 @@ final class KaitoKitEngine: ArchiveEngine {
 
     /// 生成窓口は errno を保持する。protocol の旧 failable init は偽エンジン向けに残す。
     static func open(file path: String, role: ArchiveReaderRole, password: String? = nil,
-                     keyDerivationScope: ArchiveKeyDerivationScope? = nil) throws -> KaitoKitEngine {
+                     bookResources: ArchiveBookResources? = nil) throws -> KaitoKitEngine {
         var opts = Self.options(role: role)
         opts.password = password
-        opts.keyDerivationScope = keyDerivationScope
+        opts.keyDerivationScope = bookResources?.keys
+        opts.solidHistoryBudget = bookResources?.solidHistory
         return try KaitoKitEngine(file: path, options: opts)
     }
 
     static func open(data: Data, role: ArchiveReaderRole, password: String? = nil,
-                     keyDerivationScope: ArchiveKeyDerivationScope? = nil) throws -> KaitoKitEngine {
+                     bookResources: ArchiveBookResources? = nil) throws -> KaitoKitEngine {
         var opts = Self.options(role: role)
         opts.password = password
-        opts.keyDerivationScope = keyDerivationScope
+        opts.keyDerivationScope = bookResources?.keys
+        opts.solidHistoryBudget = bookResources?.solidHistory
         return try KaitoKitEngine(data: data, options: opts)
     }
 
@@ -373,6 +375,7 @@ final class KaitoKitEngine: ArchiveEngine {
         // KaitoKit の reopen(options:) は開いた時点と異なるパスワード指定を拒否し、
         // 元のパスワードを自動継承する。ヘッダ暗号化書庫で開いた時点の password だけ引き継ぐ。
         executionOptions.keyDerivationScope = options.keyDerivationScope
+        executionOptions.solidHistoryBudget = options.solidHistoryBudget
         executionOptions.password = options.password
         // 設計書 §5 の展開係予算と open 時点の電力・入力遅延方針を適用する。
         // lazyLocalHeaders や rar5QuickOpenPolicy も設定変更で異なり得るが、reopen は変更を許さない。
@@ -398,6 +401,12 @@ final class KaitoKitEngine: ArchiveEngine {
     }
 }
 
+/// Display and extraction workers from the same book share both budgets.
+struct ArchiveBookResources: Sendable {
+    let keys = ArchiveKeyDerivationScope()
+    var solidHistory: ParallelDecodeMemoryBudget?
+}
+
 /// KaitoKit の生成窓口。テストでは open 失敗や列挙失敗を注入できる。
 /// クロージャは不変で、生成した非スレッド安全な実体を呼び出し側 actor が所有する。
 struct ArchiveEngineFactory: Sendable {
@@ -410,6 +419,7 @@ struct ArchiveEngineFactory: Sendable {
     typealias PasswordDataOpener = @Sendable (ArchiveEngineKind, Data, ArchiveReaderRole, String?) throws
         -> (any ArchiveEngine)?
 
+    private(set) var bookResources: ArchiveBookResources?
     let openFile: FileOpener
     let openData: DataOpener
     let openFileWithPassword: PasswordFileOpener
@@ -430,28 +440,39 @@ struct ArchiveEngineFactory: Sendable {
         self.openDataWithPassword = openDataWithPassword
     }
 
-    static let live = ArchiveEngineFactory(keyDerivationScope: nil)
+    static let live = ArchiveEngineFactory(bookResources: nil)
 
     /// A book's display, spool, nested and fallback readers share one memory-only budget.
     static func forBook() -> ArchiveEngineFactory {
-        ArchiveEngineFactory(keyDerivationScope: ArchiveKeyDerivationScope())
+        let bytes = MemoryBudgetPolicy.effectiveLimit(configured: 8 << 20,
+            level: MemoryPressureMonitor.shared.memoryPressureLevel)
+        let budget = ParallelDecodeMemoryBudget(capacity: UInt64(bytes))
+        return ArchiveEngineFactory(bookResources: ArchiveBookResources(solidHistory: budget))
     }
 
-    private init(keyDerivationScope: ArchiveKeyDerivationScope?) {
+    /// A plain inner archive extracted from an encrypted ancestor inherits its parent's privacy.
+    func forContents(sensitive: Bool) -> Self {
+        guard sensitive, var resources = bookResources, resources.solidHistory != nil else { return self }
+        resources.solidHistory = nil
+        return Self(bookResources: resources)
+    }
+
+    private init(bookResources: ArchiveBookResources?) {
         self.init(
             openFileWithPassword: { kind, path, role, password in
                 switch kind {
                 case .kaitokit:
-                    try KaitoKitEngine.open(file: path, role: role, password: password, keyDerivationScope: keyDerivationScope)
+                    try KaitoKitEngine.open(file: path, role: role, password: password, bookResources: bookResources)
                 }
             },
             openDataWithPassword: { kind, data, role, password in
                 switch kind {
                 case .kaitokit:
-                    try KaitoKitEngine.open(data: data, role: role, password: password, keyDerivationScope: keyDerivationScope)
+                    try KaitoKitEngine.open(data: data, role: role, password: password, bookResources: bookResources)
                 }
             }
         )
+        self.bookResources = bookResources
     }
 }
 
