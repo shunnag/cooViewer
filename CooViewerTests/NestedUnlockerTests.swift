@@ -45,6 +45,25 @@ final class NestedUnlockerTests: XCTestCase {
         }
     }
 
+    func testFixedReadLimitSkipsOnlyThatChildWithoutRetryingThePassword() async throws {
+        let prompts = PromptCounter(answer: nil)
+        let unlocker = NestedUnlocker(provider: { name, attempt in await prompts.provide(name, attempt) },
+                                      knownPasswords: ["known"])
+        let limited = MockEncryptedSource(password: "known", fixedOutcome: .limitExceeded)
+        let key = PasswordVault.Key.file(path: limited.url.path)
+        let included = try await unlocker.unlockForAssembly(limited, name: "limited.zip", persistenceKey: key)
+        let next = MockEncryptedSource(password: "known")
+        let opened = try await unlocker.unlockForAssembly(next, name: "next.zip", persistenceKey: key)
+        let tries = await limited.checkCount
+        let questions = await prompts.count
+        let skipped = await unlocker.sawSkippedChild
+        XCTAssertFalse(included)
+        XCTAssertTrue(opened)
+        XCTAssertTrue(skipped)
+        XCTAssertEqual(tries, 1)
+        XCTAssertEqual(questions, 0)
+    }
+
     func testAutomaticFailuresStopAfterEightChildren() async {
         let unlocker = NestedUnlocker(knownPasswords: ["a", "b"])
         var checks = 0

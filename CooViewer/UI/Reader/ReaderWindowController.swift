@@ -1614,6 +1614,12 @@ final class ReaderWindowController: NSWindowController {
                     source: source,
                     reason: String(localized: "Too many failed password attempts."))
                 return
+            case .limitExceeded:
+                guard await waitForRetryFeedback(generation: generation) else { return }
+                endOpeningProgress(generation: generation)
+                presentLockedPlaceholder(source: source,
+                    reason: String(localized: "This archive exceeds the reading limits."))
+                return
             case .unreadable:
                 guard await waitForRetryFeedback(generation: generation) else { return }
                 // 読めない本も開けなかった本と同じ空の状態で見せ、次の本へ進める
@@ -2361,6 +2367,7 @@ final class ReaderWindowController: NSWindowController {
         case unlocked
         case cancelled
         case attemptsExceeded
+        case limitExceeded
         /// 保存パスワードの検証プローブが二度続けて読めなかった(cooViewer-3tfd)
         case unreadable
     }
@@ -2464,6 +2471,8 @@ final class ReaderWindowController: NSWindowController {
                 // 保存済み=同意済み。同じパスワードのネスト子にも保存を展延
                 await source.notePasswordSaveConsent(saved)
                 return .unlocked
+            case .limitExceeded:
+                return .limitExceeded
             case .unreadable:
                 // 正否が判っていないので保存パスワードは残し、ダイアログも出さない
                 return .unreadable
@@ -2506,6 +2515,8 @@ final class ReaderWindowController: NSWindowController {
             case .rejected:
                 attemptsLeft -= 1
                 prompt = String(localized: "Wrong password. \(attemptsLeft) attempts left.")
+            case .limitExceeded:
+                return .limitExceeded
             case .unreadable:
                 // 正否が判っていないので試行回数は消費せず、原因を伝えて再入力を待つ
                 prompt = String(localized:

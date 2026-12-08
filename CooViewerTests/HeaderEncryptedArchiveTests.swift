@@ -62,8 +62,8 @@ final class HeaderEncryptedArchiveTests: XCTestCase {
     }
 
     /// StuffIt X の暗号化カタログで鍵導出が上限を超える書庫は、パスワードの正否を判定できないため
-    /// 「誤パスワード」にせず unreadable を返す(設計書 §2.4、cooViewer-3tfd)。
-    func testStuffItXEncryptedCatalogOverKDFLimitIsUnreadableNotRejected() async throws {
+    /// 「誤パスワード」にせず limitExceeded を返す(設計書 §2.4、cooViewer-3tfd)。
+    func testStuffItXEncryptedCatalogReportsTheWorkLimit() async throws {
         let url = try fixture("kaitokit-stuffitx-catalog65536.sitx")
         ArchiveEngineDiagnostics.resetForTesting()
         let source = try ArchiveSource(url: url, persistenceKey: .file(path: url.path))
@@ -73,7 +73,7 @@ final class HeaderEncryptedArchiveTests: XCTestCase {
         XCTAssertTrue(locked.isEmpty)
         for password in ["x", "password"] {
             let check = await source.checkAndSetPassword(password)
-            XCTAssertEqual(check, .unreadable, password)
+            XCTAssertEqual(check, .limitExceeded, password)
         }
         let after = try await source.entries()
         XCTAssertTrue(after.isEmpty)
@@ -83,8 +83,8 @@ final class HeaderEncryptedArchiveTests: XCTestCase {
     }
 
     /// 解錠の再オープンが読取上限で失敗した場合、ファイル入力(mmap)とメモリ入力のどちらでも
-    /// unreadable を返し、試行ごとのオープンは一回で終える(cooViewer-3tfd、cooViewer-p2r1)。
-    func testHeaderUnlockLimitExceededIsUnreadableForFileAndMemoryInput() async throws {
+    /// limitExceeded を返し、試行ごとのオープンは一回で終える(cooViewer-3tfd、cooViewer-p2r1)。
+    func testHeaderUnlockReportsFixedLimitForFileAndMemoryInput() async throws {
         let dir = try TestFixtures.makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let url = dir.appendingPathComponent("limit.7z")
@@ -109,7 +109,7 @@ final class HeaderEncryptedArchiveTests: XCTestCase {
             let encrypted = await source.isEncrypted()
             XCTAssertTrue(encrypted)
             let check = await source.checkAndSetPassword("secret")
-            XCTAssertEqual(check, .unreadable)
+            XCTAssertEqual(check, .limitExceeded)
             XCTAssertEqual(calls.withLock { $0 }, ["secret"])
             let pages = try await source.entries()
             XCTAssertTrue(pages.isEmpty)

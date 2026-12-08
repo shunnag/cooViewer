@@ -4728,6 +4728,16 @@
         }
       }
     },
+    "This archive exceeds the reading limits.": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この書庫は読み込み上限を超えています。"
+          }
+        }
+      }
+    },
     "This archive could not be read. Check the connection and enter the password again.": {
       "localizations": {
         "ja": {

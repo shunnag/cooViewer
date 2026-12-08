@@ -134,6 +134,9 @@ actor NestedUnlocker {
                     consecutiveAutomaticFailures = 0
                     sawUnlockedChild = true
                     return .unlocked
+                case .limitExceeded:
+                    sawSkippedChild = true
+                    return .skipped
                 case .unreadable:
                     return .unreadable
                 case .rejected:
@@ -151,6 +154,9 @@ actor NestedUnlocker {
                     consecutiveAutomaticFailures = 0
                     sawUnlockedChild = true
                     return .unlocked
+                case .limitExceeded:
+                    sawSkippedChild = true
+                    return .skipped
                 case .unreadable:
                     return .unreadable
                 case .rejected:
@@ -187,6 +193,9 @@ actor NestedUnlocker {
                 }
                 sawUnlockedChild = true
                 return .unlocked
+            case .limitExceeded:
+                sawSkippedChild = true
+                return .skipped
             case .unreadable:
                 // 検証未了の回答を再試行でも使い、再入力は求めない。保存は成功時だけ行う(設計書 §2.4、§7.4)。
                 addKnown(answer.password)

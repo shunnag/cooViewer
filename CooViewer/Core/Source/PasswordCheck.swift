@@ -11,6 +11,8 @@ enum PasswordCheck: Sendable, Equatable {
     /// 環境要因でプローブを読めず、正否を判定できなかった。
     /// 呼び出し側は試行回数を消費せず、保存パスワードも消さない
     case unreadable
+    /// The archive exceeds a fixed read or decoding limit. Another password cannot raise it.
+    case limitExceeded
 }
 
 /// 保存パスワードの自動試行方針(設計書 §2.4、cooViewer-3tfd)。

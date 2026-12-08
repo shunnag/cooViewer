@@ -513,7 +513,7 @@ extension PasswordCheck {
         if error is CancellationError { return .unreadable }
         if case .io? = error as? KaitoError { return .unreadable }
         // 読取上限はパスワードの正否を示さないため、誤入力として再試行させない。
-        if case .limitExceeded? = error as? KaitoError { return .unreadable }
+        if case .limitExceeded? = error as? KaitoError { return .limitExceeded }
         return .rejected
     }
 }

@@ -93,12 +93,12 @@ final class PasswordCheckTests: XCTestCase {
         XCTAssertFalse(reused)
     }
 
-    func testProbeLimitExceededIsUnreadable() async throws {
+    func testProbeLimitExceededIsTerminal() async throws {
         let passwords = OSAllocatedUnfairLock(initialState: [String]())
         let source = try makeSource(failure: KaitoError.limitExceeded("probe"),
             unlocker: NestedUnlocker(), passwords: passwords)
         let check = await source.checkAndSetPassword("pw")
-        XCTAssertEqual(check, .unreadable)
+        XCTAssertEqual(check, .limitExceeded)
     }
 
     func testProbeCancellationIsUnreadable() async throws {
@@ -142,7 +142,7 @@ final class PasswordCheckTests: XCTestCase {
         XCTAssertEqual(passwords.withLock { $0 }, ["pw", "pw"])
     }
 
-    /// 分類の純関数: io・取消・読取上限は unreadable
+    /// 分類の純関数: io・取消と恒久的な読取上限を区別する
     func testClassifyProbeFailure() {
         XCTAssertEqual(PasswordCheck.classifyProbeFailure(KaitoError.io(ENXIO)), .unreadable)
         XCTAssertEqual(PasswordCheck.classifyProbeFailure(CancellationError()), .unreadable)
@@ -150,7 +150,7 @@ final class PasswordCheckTests: XCTestCase {
         XCTAssertEqual(PasswordCheck.classifyProbeFailure(KaitoError.truncated), .rejected)
         XCTAssertEqual(PasswordCheck.classifyProbeFailure(KaitoError.checksumMismatch(entry: 1)), .rejected)
         XCTAssertEqual(PasswordCheck.classifyProbeFailure(KaitoError.malformed("x")), .rejected)
-        XCTAssertEqual(PasswordCheck.classifyProbeFailure(KaitoError.limitExceeded("x")), .unreadable)
+        XCTAssertEqual(PasswordCheck.classifyProbeFailure(KaitoError.limitExceeded("x")), .limitExceeded)
         XCTAssertEqual(PasswordCheck.classifyProbeFailure(KaitoError.unsupportedMethod("x")), .rejected)
         XCTAssertEqual(PasswordCheck.classifyProbeFailure(BookSourceError.pageLoadFailed("x")), .rejected)
     }
@@ -208,6 +208,7 @@ final class PasswordCheckTests: XCTestCase {
     func testSavedPasswordPolicyRetriesOnceOnlyAfterUnreadable() async {
         let cases: [(script: [PasswordCheck], expected: PasswordCheck, calls: Int)] = [
             ([.accepted], .accepted, 1),
+            ([.limitExceeded], .limitExceeded, 1),
             ([.rejected], .rejected, 1),
             ([.unreadable, .accepted], .accepted, 2),
             ([.unreadable, .rejected], .rejected, 2),
