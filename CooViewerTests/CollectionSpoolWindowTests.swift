@@ -531,6 +531,38 @@ final class CollectionSpoolWindowTests: XCTestCase {
         XCTAssertEqual(c.probes[1].state.withLock { $0.reopenCalls }, 1)
     }
 
+    func testGrowingBudgetResumesCurrentWithoutCancellingFullyFundedNeighbor() async throws {
+        let neighborReading = expectation(description: "隣の巻が最初のエントリを展開中")
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let page = Int64(1 << 19)
+        let c = try await collection(2, pagesPerChild: 4,
+            declaredSizes: [[page, 6 * page, page, page], [page, page, page, page]]) { child, entry in
+                if child == 1, entry == 0 {
+                    neighborReading.fulfill()
+                    _ = release.wait(timeout: .now() + 5)
+                }
+            }
+        await c.note(0)
+        await c.source.beginBackgroundPreparation(spoolSizeLimit: 4 * page)
+        await fulfillment(of: [neighborReading], timeout: 3)
+        let current = await c.source.archiveChild(for: c.page(0))!
+        let neighbor = await c.source.archiveChild(for: c.page(1))!
+        let partial = await current.spoolStats()
+        XCTAssertEqual(partial.spooled, 1)
+        let epoch = neighbor.spoolCancelEpoch
+        await c.source.configureSpooling(sizeLimit: 16 * page)
+        let deadline = ContinuousClock.now + .seconds(3)
+        while !current.hasFinishedSpool && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertTrue(current.hasFinishedSpool)
+        XCTAssertEqual(neighbor.spoolCancelEpoch, epoch, "読書中の巻と隣の巻が共に入るときは隣の展開を続ける")
+        release.signal()
+        _ = await c.source.waitForSpoolCompletion()
+        XCTAssertEqual(c.probes[1].state.withLock { $0.spoolReads }, [0, 1, 2, 3])
+    }
+
     func testLandingSpoolDoesNotRestartWhenWindowBudgetDiffers() async throws {
         let started = expectation(description: "着地先の二枚目で停止")
         let release = DispatchSemaphore(value: 0)

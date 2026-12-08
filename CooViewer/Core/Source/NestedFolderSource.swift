@@ -516,6 +516,8 @@ actor NestedFolderSource: BookSource {
 
     private func startDisplaySpool(_ child: ArchiveSource, generation: UUID) async -> Bool {
         guard generation == windowGeneration, spoolLimit != nil, mediaProfileApplied else { return false }
+        let demand = await child.totalSpoolDemand()
+        guard generation == windowGeneration, !Task.isCancelled else { return false }
         windowEpoch.withLock { $0 = generation }
         let childID = ObjectIdentifier(child)
         // 窓内に残る隣巻は予算が足りる限り取り消さない(cooViewer-puk8)。
@@ -526,9 +528,7 @@ actor NestedFolderSource: BookSource {
         let others: [ArchiveSource]
         let budget: Int64
         if window.contains(childID), !inWindowOthers.isEmpty {
-            let need = await child.spoolDemandBytes() ?? collectionSpoolBudget
-            guard generation == windowGeneration else { return false }
-            if need <= max(0, budgetKeepingWindow - child.usedSpoolBytes) {
+            if (demand ?? collectionSpoolBudget) <= budgetKeepingWindow {
                 others = outOfWindow
                 budget = budgetKeepingWindow
             } else {
@@ -541,7 +541,7 @@ actor NestedFolderSource: BookSource {
         }
         // 開始できた場合だけ旧窓を取り消す。取消し中の書き込みは予算に残す。
         let epoch = windowEpoch
-        let started = await child.beginSpoolingForDisplay(sizeLimit: budget) {
+        let started = await child.beginSpoolingForDisplay(sizeLimit: min(budget, demand ?? budget)) {
             epoch.withLock {
                 guard $0 == generation else { return false }
                 for source in others { source.cancelSpoolingForWindow() }
@@ -653,13 +653,12 @@ actor NestedFolderSource: BookSource {
         let permitted = await child.canBeginSpooling(sizeLimit: collectionSpoolBudget)
         guard generation == windowGeneration, !Task.isCancelled else { return nil }
         guard permitted else { return 0 }
-        let ownBytes = child.usedSpoolBytes
-        let need = await child.spoolDemandBytes() ?? collectionSpoolBudget
+        let demand = await child.totalSpoolDemand() ?? collectionSpoolBudget
         guard generation == windowGeneration, !Task.isCancelled else { return nil }
         // 表示経路は他の子を待たず、追い出しだけを窓の準備係に任せる(設計書 §5)。
         for id in spoolLRU where !window.contains(id) {
             let budget = availableSpoolBudget(for: child)
-            guard need > max(0, budget - ownBytes) else { break }
+            guard demand > budget else { break }
             if let source = spooledChildren[id], !source.hasRunningSpool {
                 await source.discardSpool()
                 guard generation == windowGeneration, !Task.isCancelled else { return nil }
@@ -669,7 +668,7 @@ actor NestedFolderSource: BookSource {
         spoolLRU.removeAll { spooledChildren[$0] == nil }
         let budget = availableSpoolBudget(for: child)
         registerSpool(child, active: false)
-        return budget
+        return min(demand, budget)
     }
 
     private func recordSpool(_ child: ArchiveSource, generation: UUID) async {

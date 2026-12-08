@@ -1177,7 +1177,7 @@ actor ArchiveSource: BookSource {
             guard !Task.isCancelled else { return nil }
             // zip 爆弾対策: 宣言展開サイズが上限超のエントリは展開しない
             guard !exceedsPerPageDecodeLimit(index) else { return nil }
-            return primaryContents(ofEntry: index)
+            return await readUnspooledData(at: index)
         case nil:
             // 一覧構築(build)前に呼ばれた場合の逃げ道。最上位書庫の
             // エントリ番号としてそのまま解釈する(ネスト id 域は 1M 以上
@@ -1189,8 +1189,17 @@ actor ArchiveSource: BookSource {
             guard !Task.isCancelled else { return nil }
             // zip 爆弾対策: 宣言展開サイズが上限超のエントリは展開しない
             guard !exceedsPerPageDecodeLimit(index) else { return nil }
-            return primaryContents(ofEntry: index)
+            return await readUnspooledData(at: index)
         }
+    }
+
+    private func readUnspooledData(at index: Int32) async -> Data? {
+        if let (slot, extractor) = acquirePrefixExtractor(for: Int(index)) {
+            let data = await extractor.contents(ofEntry: index)
+            releaseExtractor(slot)
+            return data
+        }
+        return primaryContents(ofEntry: index)
     }
 
     nonisolated func image(for entry: PageEntry, maxPixelSize: Int?) async throws -> CGImage {
@@ -1299,13 +1308,22 @@ actor ArchiveSource: BookSource {
         return .data(extracted)
     }
 
+    /// 末尾から走査中の solid 書庫で先頭側をすぐ表示する場合、再展開を1つの専用係へ任せる。
+    /// 主 actor は書き込み済みのページを返し、末尾側の展開係の完了を受け取り続けられる。
+    private func acquirePrefixExtractor(for id: Int) -> (Int, ArchiveEntryExtractor)? {
+        guard case .serial = parallelMode, spoolIsActive, spoolWorker != nil,
+              spoolOrderPosition < spoolTailCount, let offset = spoolOrderOffsets[id],
+              offset >= spoolTailCount else { return nil }
+        return acquireIdleOrGrownExtractor(poolSize: 1)
+    }
+
     /// 展開係の貸し出し。perEntry は空き優先、byGroup は同一グループを同じ係へ
-    /// 寄せる(グループ内直列・グループ間並列)。serial は貸し出さない
+    /// 寄せる(グループ内直列・グループ間並列)。serial は末尾走査中の先頭側表示だけに貸す。
     private func acquireExtractor(for entryID: Int) -> (Int, ArchiveEntryExtractor)? {
         let poolSize = extractorPoolSizing(powerState.shouldConserveEnergy)
         switch parallelMode {
         case .serial:
-            return nil
+            return acquirePrefixExtractor(for: entryID)
         case .perEntry:
             return acquireIdleOrGrownExtractor(poolSize: poolSize)
         case .byGroup(let groupOf):
@@ -1507,7 +1525,7 @@ actor ArchiveSource: BookSource {
     /// 稼働中のスプールの上限だけをその場で変える。開始・停止・昇格はしない(CV3-4)。
     func adjustRunningSpoolLimit(_ sizeLimit: Int64) {
         guard case .running(let task) = spoolState, !task.isCancelled else { return }
-        updateSpoolLimit(sizeLimit)
+        updateSpoolLimit(min(sizeLimit, totalSpoolDemand() ?? sizeLimit))
     }
 
     private func updateSpoolLimit(_ sizeLimit: Int64) {
@@ -2152,15 +2170,23 @@ actor ArchiveSource: BookSource {
 
     func spoolDemandBytes() -> Int64? {
         guard let archive else { return 0 }
+        let overhead: Int64 = spoolEncrypted || headerLocked || archive.isEncrypted() || password != nil || contentIsSensitive ? 28 : 0
         var result: Int64 = 0
         for entry in outerImages where !spooledIDs.contains(entry.id) && !skippedSpoolIDs.contains(entry.id) {
             let index = Int32(entry.id)
             guard archive.entryHasSize(index) else { return nil }
             let size = archive.uncompressedSize(ofEntry: index)
-            guard size >= 0, size <= Int64.max - result else { return nil }
-            result += size
+            if size > Self.perPageDecodeSizeLimit { continue }
+            guard size >= 0, size + overhead <= Int64.max - result else { return nil }
+            result += size + overhead
         }
         return result
+    }
+
+    /// 書庫全体に実際に必要な容量。サイズ不明なら窓の残予算まで許す。
+    func totalSpoolDemand() -> Int64? {
+        guard let remaining = spoolDemandBytes(), remaining <= Int64.max - spooledBytes else { return nil }
+        return spooledBytes + remaining
     }
 
     /// スプール完了を待つ(テスト・診断用)。一時停止時も取消し中の復号器の終了まで待つ。

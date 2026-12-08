@@ -814,17 +814,61 @@ final class ArchiveSourceTests: XCTestCase {
         let data = await source.imageData(for: pages[5])
         await Self.waitForWaiters(1, source: source)
         XCTAssertEqual(data, probe.data)
-        XCTAssertEqual(probe.state.withLock { $0.primaryReads }, [10, 11])
-        XCTAssertEqual(probe.state.withLock { $0.spoolReads }, [5], "末尾走査中の後退は新しい主エンジンで直ちに読む")
+        XCTAssertEqual(probe.state.withLock { $0.primaryReads }, [10, 11, 5])
+        let prefixHelpers = await source.extractorCount
+        XCTAssertEqual(prefixHelpers, 1, "末尾走査中の後退は独立した係で直ちに読む")
         release.signal()
         let next = await leading.value
         XCTAssertEqual(next, probe.data)
         XCTAssertEqual(data, probe.data)
         await source.waitForSpoolCompletion()
-        XCTAssertEqual(probe.state.withLock { $0.primaryReads }, [10] + Array(Int32(11)..<16) + Array(Int32(0)..<11))
-        XCTAssertEqual(probe.state.withLock { $0.spoolReads }, [5], "末尾の走査と後退は別のエンジンが所有する")
+        XCTAssertEqual(probe.state.withLock { $0.primaryReads }, [10, 11, 5] + Array(Int32(12)..<16) + Array(Int32(0)..<11))
+        XCTAssertEqual(probe.state.withLock { $0.spoolReads }, [])
         let waiters = await source.spoolWaiterCount
         XCTAssertEqual(waiters, 0)
+    }
+
+    func testSlowBackwardReadLeavesSpooledPagesResponsive() async throws {
+        for raw in [true, false] {
+            let scanning = expectation(description: "末尾側の2枚目で待つ")
+            let backward = expectation(description: "先頭側の長い再展開を開始")
+            let served = expectation(description: "別の保存済みページはすぐ返る")
+            let releaseScan = DispatchSemaphore(value: 0)
+            let releaseRead = DispatchSemaphore(value: 0)
+            defer { releaseScan.signal(); releaseRead.signal() }
+            let once = OSAllocatedUnfairLock(initialState: false)
+            let blockBackward: @Sendable (Int32) -> Void = { id in
+                if id == 0, once.withLock({ if $0 { return false }; $0 = true; return true }) {
+                    backward.fulfill()
+                    _ = releaseRead.wait(timeout: .now() + 5)
+                }
+            }
+            let probe = SpoolEngineProbe(beforeSpoolRead: blockBackward, beforePrimaryRead: { id in
+                blockBackward(id)
+                if id == 3 { scanning.fulfill(); _ = releaseScan.wait(timeout: .now() + 5) }
+            })
+            let source = try Self.spoolSource(groups: [0, 0, 0, 0], probe: probe)
+            let pages = try await source.entries()
+            _ = await source.imageData(for: pages[1])
+            await source.beginSpooling(sizeLimit: 1 << 30)
+            await fulfillment(of: [scanning], timeout: 3)
+            let read = Task {
+                if raw { _ = await source.imageData(for: pages[0]) }
+                else { _ = try await source.image(for: pages[0], maxPixelSize: nil) }
+            }
+            await fulfillment(of: [backward], timeout: 3)
+            let stored = Task {
+                let data = await source.imageData(for: pages[2])
+                XCTAssertEqual(data, probe.data)
+                served.fulfill()
+            }
+            await fulfillment(of: [served], timeout: 1)
+            releaseRead.signal()
+            releaseScan.signal()
+            try await read.value
+            await stored.value
+            await source.waitForSpoolCompletion()
+        }
     }
 
     func testFirstDisplayStartsSerialSpoolBeforeRouting() async throws {
@@ -1674,7 +1718,7 @@ final class ArchiveSourceTests: XCTestCase {
         let release = DispatchSemaphore(value: 0)
         defer { release.signal() }
         let probe = SpoolEngineProbe(onRelease: { released.fulfill() }) { index in
-            if index == 0 {
+            if index == 1 {
                 started.fulfill()
                 XCTAssertEqual(release.wait(timeout: .now() + 10), .success)
             }
@@ -1682,12 +1726,23 @@ final class ArchiveSourceTests: XCTestCase {
         var source: ArchiveSource? = try Self.spoolSource(groups: [0, 0, 0, 0], probe: probe)
         await source?.beginSpooling(sizeLimit: 1 << 30)
         await fulfillment(of: [started], timeout: 3)
+        let spool = await source?.spoolDirectoryForTesting
+        let directory = try XCTUnwrap(spool)
         weak let weakSource = source
         source = nil
+        XCTAssertNil(weakSource)
+        // 一つ目は保存済み、二つ目はまだ復号器の中。deinit の非同期削除に実行機会を与える。
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: directory.appendingPathComponent("0").path))
         release.signal()
         await fulfillment(of: [released], timeout: 3)
         XCTAssertNil(weakSource)
         XCTAssertEqual(probe.state.withLock { $0.liveSpoolEngines }, 0)
+        let deadline = ContinuousClock.now + .seconds(3)
+        while FileManager.default.fileExists(atPath: directory.path), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
     }
 
     private static func spoolSource(groups: [Int32], probe: SpoolEngineProbe, sensitive: Bool = false) throws -> ArchiveSource {
