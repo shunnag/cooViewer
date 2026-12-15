@@ -312,7 +312,7 @@ PR の全検査が通った merge checkout の `HEAD^{tree}` を 7 日間記録�
 毎週月曜 21:17 UTC の定期実行は全検査します。
 
 CI の KaitoKit / Washi は `.github/workflows/ci.yml` のジョブ環境変数
-`KAITOKIT_REF` / `WASHI_REF` で出荷版に固定します(2.0b59 は `v0.25.0` / `1.28.1`)。
+`KAITOKIT_REF` / `WASHI_REF` で出荷版に固定します(2.0b60 は `v0.26.0` / `1.28.1`)。
 タグ・ブランチ・完全なコミット SHA を指定でき、取得後のコミットをログに残します。
 未リリースの兄弟変更が必要な PR では該当 SHA を指定します。cooViewer が別の版を同梱する際は
 必ずこの参照も更新してください。ローカルの兄弟チェックアウトと CI で共有する版の単一の正は
@@ -516,6 +516,9 @@ StuffIt 統合時(2026-09-13)の旧エンジンとの比較記録は
    埋め込む。本文も feed 全体の署名で保護し、ブラウザ用には `fullReleaseNotesLink` と
    `<link>` を使う。`SURequireSignedFeed` が有効な 2.0b50 以降は未署名のリンク先ノートを
    拒否するため、動的な GitHub ページを `releaseNotesLink` に指定しない。
+   2.0b60 以降は `SURequireFeedBundleIdentifier` も有効。`channel` 直下の
+   `sparkle:bundleIdentifier` は `jp.coo.cooViewer` 1 件だけとし、署名前に ZIP 内の
+   アプリの `CFBundleIdentifier` と照合する。インストーラパッケージでの更新は無効。
    macOS 26 の Markdown 表示は GFM の表を落とすため HTML を使い、表・コード・ダークモードの
    スタイルを外部リソースに依存せず埋め込む(署名必須の feed では外部読み込みが遮断される)。
    `Scripts/make-appcast.sh --notes-html <version> [notes.md]` で署名せず HTML を確認できる。

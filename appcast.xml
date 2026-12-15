@@ -8,6 +8,7 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
         <title>cooViewer</title>
         <description>cooViewer updates</description>
         <language>en</language>
+        <sparkle:bundleIdentifier>jp.coo.cooViewer</sparkle:bundleIdentifier>
         <!-- make-appcast.sh inserts new items below -->
         <item>
             <title>cooViewer 2.0b59</title>
@@ -942,6 +943,6 @@ rm -rf <span class="pl-k">~</span>/Library/Caches/jp.coo.cooViewer</pre></div>
         </item>
     </channel>
 </rss><!-- sparkle-signatures:
-edSignature: 1EJAvHEAE58E4oXNJSMEsy11wLNgjnz2UJ+v0vZyIw31Hto+AqmgLXQLAzAxcbWqqvYRLvzmZnUiHnxWrSmiBw==
-length: 79416
+edSignature: LUUq9VvmM+8oOPtOcznV1Jkuykyu1nCzx0siA8FMChSnLGfxkVz0L9xN+flBmz6T/G5Q9gXvgSWiBA1l9sNhBw==
+length: 79494
 -->

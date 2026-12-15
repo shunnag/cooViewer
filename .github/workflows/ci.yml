@@ -54,6 +54,9 @@ jobs:
           import xml.etree.ElementTree as ET
           sparkle = '{http://www.andymatuschak.org/xml-namespaces/sparkle}'
           root = ET.parse('appcast.xml').getroot()
+          identifiers = root.findall('channel/' + sparkle + 'bundleIdentifier')
+          if [element.text for element in identifiers] != ['jp.coo.cooViewer']:
+              sys.exit('::error::The signed appcast must specify the cooViewer bundle identifier exactly once.')
           for notes in root.iter(sparkle + 'releaseNotesLink'):
               if not notes.get(sparkle + 'edSignature', '').strip():
                   sys.exit('::error::Unsigned sparkle:releaseNotesLink is rejected by signed-feed clients; use inline description and fullReleaseNotesLink.')
@@ -198,7 +201,7 @@ jobs:
     timeout-minutes: 30
     env:
       # 通常は次に出荷する版のタグに固定する。未リリースの兄弟変更が要る PR だけ完全なコミット SHA を指定する。
-      KAITOKIT_REF: v0.25.0
+      KAITOKIT_REF: v0.26.0
       WASHI_REF: 1.28.1
     strategy:
       fail-fast: false

@@ -10,6 +10,10 @@
 	<true/>
 	<key>SURequireSignedFeed</key>
 	<true/>
+	<key>SURequireFeedBundleIdentifier</key>
+	<true/>
+	<key>SUAllowsPackageUpdates</key>
+	<false/>
 	<key>SUPublicEDKey</key>
 	<string>Uv/vfCACTENgdAolafjMCY9fDZO6VOex/GM1sa5vCks=</string>
 	<key>CFBundleDocumentTypes</key>
