@@ -1106,5 +1106,7 @@ Sparkle の feed 署名(`SURequireSignedFeed`)はインラインの `<descriptio
 release notes の HTML 本文と metadata の改変を防ぐ。2.0b50 以降では未署名のリンク先ノートも
 拒否されるため、動的な GitHub ページの `releaseNotesLink` は使わず、ブラウザ用の
 `fullReleaseNotesLink` に置き換える。`SUVerifyUpdateBeforeExtraction` は展開前の更新検証を要求する。
+2.0b60 以降は Sparkle 2.11 の `SURequireFeedBundleIdentifier` で署名済み feed を
+`jp.coo.cooViewer` に限定し、使用しないパッケージ形式の更新は `SUAllowsPackageUpdates` で無効にする。
 任意コードの配布と downgrade は既に enclosure 署名と installer の
 降版検査で防いでいる。feed 署名は鍵の漏洩とリポジトリへの書き込み権限そのものを守らない。

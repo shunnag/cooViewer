@@ -136,6 +136,16 @@ if [[ "$ZIP_VERSION" != "$VERSION" || "$ZIP_BUILD" != "$BUILD" ]]; then
     exit 1
 fi
 
+ZIP_ID="$(unzip -p "$ZIP" cooViewer.app/Contents/Info.plist | plutil -extract CFBundleIdentifier raw -)"
+python3 - "$ZIP_ID" <<'EOF'
+import sys
+import xml.etree.ElementTree as ET
+sparkle = '{http://www.andymatuschak.org/xml-namespaces/sparkle}'
+identifiers = ET.parse('appcast.xml').findall('channel/' + sparkle + 'bundleIdentifier')
+if not sys.argv[1] or [element.text for element in identifiers] != [sys.argv[1]]:
+    sys.exit(f'error: appcast must contain exactly one bundle identifier matching the zip ({sys.argv[1]})')
+EOF
+
 SIGN_UPDATE="Frameworks/Sparkle-dist/bin/sign_update"
 if [[ ! -x "$SIGN_UPDATE" ]]; then
     echo "error: $SIGN_UPDATE not found. Build once (or run Scripts/fetch-sparkle.sh)." >&2
