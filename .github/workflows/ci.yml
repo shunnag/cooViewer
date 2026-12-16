@@ -202,7 +202,7 @@ jobs:
     env:
       # 通常は次に出荷する版のタグに固定する。未リリースの兄弟変更が要る PR だけ完全なコミット SHA を指定する。
       KAITOKIT_REF: v0.26.0
-      WASHI_REF: 1.28.1
+      WASHI_REF: 1.29.0
     strategy:
       fail-fast: false
       matrix:
