@@ -16,9 +16,6 @@ import Foundation
 actor MLNoiseReducer {
     static let shared = MLNoiseReducer()
 
-    /// 同意ダイアログに表示する概算サイズ
-    static let modelSizeDescription = "1.2 MB"
-
     private let installer = MLModelInstaller(
         specification: .init(
             downloadURL: URL(string:

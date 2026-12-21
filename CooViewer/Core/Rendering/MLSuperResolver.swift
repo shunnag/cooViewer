@@ -26,8 +26,6 @@ import UniformTypeIdentifiers
 actor MLSuperResolver {
     static let shared = MLSuperResolver()
 
-    /// 同意ダイアログに表示する概算サイズ
-    static let modelSizeDescription = "9 MB"
     /// この長辺(px)を超える元画像は処理しない(タイル数と時間が伸び
     /// すぎるため「強」へフォールバックさせる)。十分に大きい画像は
     /// そもそも超解像の恩恵が小さい

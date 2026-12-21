@@ -964,9 +964,10 @@ final class BookTests: XCTestCase {
         let display = await book.image(at: 0)
         XCTAssertEqual(display?.height, 50)   // 長辺 100 → 50
         XCTAssertEqual(display?.width, 35)
-        let full = await book.fullResolutionImage(at: 0)
-        XCTAssertEqual(full?.width, 70)       // 原寸はキャップを介さない
-        XCTAssertEqual(full?.height, 100)
+        // 原寸表示(viewOriginal)と同じ読み方。原寸はキャップを介さない
+        let full = try await book.source.image(for: book.entries[0], maxPixelSize: nil)
+        XCTAssertEqual(full.width, 70)
+        XCTAssertEqual(full.height, 100)
     }
 
     func testBrokenPageReportsNilImageAndStaysSingle() async throws {

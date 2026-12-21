@@ -71,7 +71,8 @@ final class Book {
     }
     var bookmarks: [PageBookmark] = []
 
-    /// 表示用デコードの長辺上限(px)。原寸表示は fullResolutionImage(at:) を使う
+    /// 表示用デコードの長辺上限(px)。原寸表示は source.image(for:maxPixelSize: nil)、
+    /// ルーペは source.loupeImage(for:pixelScale:) で、この上限を介さず読む
     /// (設計書「キャッシュ・先読み設計」)。nil で無制限。
     private(set) var displayPixelCap: Int? = ReadingResourceDefaults.displayPixelCap
 
@@ -541,12 +542,6 @@ final class Book {
             }
         }
         return result
-    }
-
-    /// 原寸表示・書き出し用: キャッシュと表示上限を介さずフル解像度でデコードする。
-    func fullResolutionImage(at index: Int) async -> CGImage? {
-        guard entries.indices.contains(index) else { return nil }
-        return try? await source.image(for: entries[index], maxPixelSize: nil)
     }
 
     /// ページ寸法の索引(entry.id → 寸法)。ヘッダ読みやデコード結果から
