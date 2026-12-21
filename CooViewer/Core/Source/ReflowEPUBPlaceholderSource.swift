@@ -22,6 +22,8 @@ struct ReflowEPUBPlaceholderSource: BookSource {
 
     var supportsDateSort: Bool { false }
 
+    /// テスト用の入口: ファイルの解析から組む。
+    /// アプリは init(validatedReflowPublication:url:) だけを使う
     init(url: URL) async throws {
         guard let publication = try? await EPUBStagingArea.shared.openPublication(at: url)
         else {
@@ -30,8 +32,8 @@ struct ReflowEPUBPlaceholderSource: BookSource {
         try self.init(publication: publication, url: url)
     }
 
-    /// コレクション列挙時に解析済みの Publication を受け取り、OCF/package を
-    /// 読み直さず代理ページへ保持する(cooViewer-oxr.42、設計書 §2.4)。
+    /// テスト用の入口: 解析済みの Publication が代理ページの対象かを確かめてから組む。
+    /// アプリではこの判定を NestedFolderSource が済ませる
     init(publication: EPUBPublication, url: URL) throws {
         guard !publication.isDRMProtected else {
             throw BookSourceError.unreadable(url)
@@ -45,6 +47,8 @@ struct ReflowEPUBPlaceholderSource: BookSource {
     }
 
     /// 呼び出し側で画像のみ判定を済ませたコレクション構築経路。
+    /// コレクション列挙時に解析済みの Publication を受け取り、OCF/package を
+    /// 読み直さず代理ページへ保持する(cooViewer-oxr.42、設計書 §2.4)。
     init(validatedReflowPublication publication: EPUBPublication, url: URL) {
         self.url = url
         self.publication = publication

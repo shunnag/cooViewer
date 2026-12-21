@@ -167,6 +167,8 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         spoolReservation.withLock { $0.bytes + $0.inFlight }
     }
 
+    /// テスト用: 読書中の子を対話優先で展開し直す必要があるか(未完了で、取消し済み・未開始・
+    /// 対話優先でないのいずれか)。先読みが読書中の子を取り消さないことの確認に使う
     nonisolated var needsInteractiveSpoolPreparation: Bool {
         spoolReservation.withLock { !$0.finished && ($0.cancelled || $0.task == nil || $0.task!.isCancelled || !$0.interactive) }
     }
@@ -539,7 +541,6 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         case returnedNil(ArchiveEngineKind, String)
         case threw(ArchiveEngineKind, String, String)
         case invalidEntryCount(ArchiveEngineKind, Int32)
-        case missingEntryName(ArchiveEngineKind, Int32)
 
         var description: String {
             switch self {
@@ -549,8 +550,6 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
                 "\(kind.displayName) の \(route) オープンに失敗しました: \(message)"
             case .invalidEntryCount(let kind, let count):
                 "\(kind.displayName) が不正なエントリ数 \(count) を返しました"
-            case .missingEntryName(let kind, let index):
-                "\(kind.displayName) がエントリ \(index) を列挙できませんでした"
             }
         }
     }
@@ -648,8 +647,7 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
             retainedData = nil
         }
         let enumerated = try enumerateEntries(
-            archive, nestingDepth: nestingDepth, kind: kind,
-            requireCompleteNames: false)
+            archive, nestingDepth: nestingDepth, kind: kind)
         return OpenedArchive(
             archive: archive, kind: kind, sourceData: retainedData,
             enumerated: enumerated)
@@ -661,8 +659,7 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
     ) throws -> OpenedArchive {
         let archive = try open(data: data, kind: kind, factory: factory, password: password)
         let enumerated = try enumerateEntries(
-            archive, nestingDepth: nestingDepth, kind: kind,
-            requireCompleteNames: false)
+            archive, nestingDepth: nestingDepth, kind: kind)
         return OpenedArchive(
             archive: archive, kind: kind, sourceData: data,
             enumerated: enumerated)
@@ -709,7 +706,7 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
     /// 画像以外のファイルと macOS メタデータ(__MACOSX/、._*)も除外する。
     private static func enumerateEntries(
         _ archive: any ArchiveEngine, nestingDepth: Int,
-        kind: ArchiveEngineKind, requireCompleteNames: Bool
+        kind: ArchiveEngineKind
     ) throws -> EnumeratedEntries {
         var images: [PageEntry] = []
         var candidates: [(index: Int32, path: String)] = []
@@ -718,9 +715,6 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         guard count >= 0 else { throw EngineOpenError.invalidEntryCount(kind, count) }
         for index in 0..<count {
             guard let name = archive.name(ofEntry: index) else {
-                if requireCompleteNames {
-                    throw EngineOpenError.missingEntryName(kind, index)
-                }
                 // 名前を取得できないエントリだけを除外し、残りのページを残す(設計書 §2.4)。
                 logger.warning(
                     "\(kind.displayName, privacy: .public) skipped entry \(index) with no name")
