@@ -321,8 +321,8 @@ final class ReaderWindowController: NSWindowController {
     private var bubbleHoverIndex = -1
     /// ホバーサムネイルの進行中/待機中ジョブ(スクラブで EPUB のオフスクリーン
     /// レンダー FIFO にジョブを積み残さないよう、常に in-flight 1 本+最新 1 本
-    /// にコアレスする。配達ガードだけでは「結果」しか捨てられない)
-    private var bubbleThumbnailInFlight = false
+    /// にコアレスする。配達ガードだけでは「結果」しか捨てられない)。
+    /// bubbleThumbnailTask が nil でない間が in-flight
     private var bubbleThumbnailTask: (id: UUID, task: Task<Void, Never>)?
     private var bubbleThumbnailPending: (key: Int, request: () async -> CGImage?)?
 
@@ -439,7 +439,6 @@ final class ReaderWindowController: NSWindowController {
     var currentArchiveSource: ArchiveSource? { book?.source as? ArchiveSource }
     /// 再計画は止めても、新計画に残るページ処理は別の所有者で保つ(設計書 §5)。
     private var preresampleTask: Task<Void, Never>?
-    private var decodedRetentionTask: Task<Void, Never>?
     private var animationTasks: [UUID: Task<Void, Never>] = [:]
     private(set) var imageBookUnloadTask: Task<Void, Never>?
     let preresampleJobs = PreresampleJobs()
@@ -1100,13 +1099,6 @@ final class ReaderWindowController: NSWindowController {
             windowLongEdgePixels: edge,
             userCap: settings.displayPixelCap,
             usesUserCap: usesUserCap)
-    }
-
-    /// キャップの再評価。上がった(ウインドウ拡大・原寸表示切替)なら
-    /// 低解像度キャッシュを捨てて現スプレッドを再デコードする
-    func updateDisplayPixelCapIfNeeded() async {
-        guard let book else { return }
-        _ = book.updateDisplayPixelCap(currentDisplayPixelCap())
     }
 
     func setUpContentViews(in window: NSWindow) {
@@ -2594,7 +2586,6 @@ final class ReaderWindowController: NSWindowController {
             animationTasks.removeAll()
             bubbleThumbnailTask = nil
             bubbleThumbnailPending = nil
-            bubbleThumbnailInFlight = false
             bubbleHoverIndex = -1
             pageBarBubble.isHidden = true
             let pending = imageBookUnloadTask
@@ -2894,8 +2885,6 @@ final class ReaderWindowController: NSWindowController {
 
     /// 設計書 §5、§7.3: 常駐索引を同期照会して ImageResampler の LRU を温めずに不要入力を解放する。
     private func scheduleDecodedOriginalRetention() {
-        decodedRetentionTask?.cancel()
-        decodedRetentionTask = nil
         guard let book, readerView.allowsResampledDisplay else { return }
         updateResampledDisplayContext(book: book)
         let candidates = book.decodedRetentionCandidates()
@@ -2930,8 +2919,6 @@ final class ReaderWindowController: NSWindowController {
     /// 本・窓・表示先の失効では、計画と所有するページ処理の両方を止める(設計書 §5、§7.3)。
     @discardableResult
     private func cancelPreresampling() -> Task<Void, Never> {
-        decodedRetentionTask?.cancel()
-        decodedRetentionTask = nil
         preresampleRun += 1
         preresampleTask?.cancel()
         preresampleTask = nil
@@ -3279,17 +3266,15 @@ final class ReaderWindowController: NSWindowController {
     }
 
     private func pumpBubbleThumbnail() {
-        guard !bubbleThumbnailInFlight,
+        guard bubbleThumbnailTask == nil,
               let pending = bubbleThumbnailPending else { return }
         bubbleThumbnailPending = nil
-        bubbleThumbnailInFlight = true
         let id = UUID()
         let task = Task { [weak self] in
             let image = await pending.request()
             // 取消し済みの旧本が、新しい本のプレビュー待機を解除しないよう同一性を照合する(設計書 §7.3)。
             guard let self, self.bubbleThumbnailTask?.id == id, !Task.isCancelled else { return }
             self.bubbleThumbnailTask = nil
-            self.bubbleThumbnailInFlight = false
             if self.bubbleHoverIndex == pending.key, let image {
                 self.bubbleImageView.image = NSImage(
                     cgImage: image,
