@@ -500,7 +500,9 @@ final class BookHistoryStore {
     }
 
     /// 閉じる/切替時に表示中ページを記録(§7.2, §7.3)。
-    /// pagePath はそのページの本の中の相対パス(照合用)
+    /// pagePath はそのページの本の中の相対パス(照合用)。
+    /// アプリは saveImageBook で保存し、これは位置と最近の一覧だけを書くテスト用の入口
+    /// (位置の反映は同じ applyImagePosition。表示名・設定・URL ブックマークは書かない)
     func noteClosed(path rawPath: String, pageIndex: Int, pagePath: String? = nil) {
         let path = normalize(rawPath)
         updateState(forNormalizedPath: path) { state in
@@ -520,7 +522,10 @@ final class BookHistoryStore {
     /// forceRememberBeyondRecents: コレクション(合本)経由の子 EPUB 用。
     /// 子は意図的に recents へ入れないため、復元ゲート(inRecents ||
     /// rememberBeyondRecents)を書込時に通しておかないと保存が永遠に
-    /// 復元されない(§7.3 write-time 意味論の継承)
+    /// 復元されない(§7.3 write-time 意味論の継承)。
+    /// アプリは saveReflowBook で保存し、これはテストとベンチ
+    /// (Scripts/bench/book-state.swift)用の入口(位置の反映は同じ applyReflowPosition。
+    /// 段組み・しおり・実測ページ数は書かない)
     func noteClosedReflow(path rawPath: String, spineIndex: Int,
                           progression: Double, idref: String? = nil,
                           forceRememberBeyondRecents: Bool = false) {

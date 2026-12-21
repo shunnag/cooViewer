@@ -42,20 +42,6 @@ enum MouseBindingCatalog {
         }
     }
 
-    /// カタログに現れない行(修飾キー付き・方向ドラッグ・その他ボタン等)の
-    /// 添字。カタログが写すのは「修飾なしの先頭一致」だけなので、同一トリガの
-    /// 重複 2 行目以降もここに列挙され、既存データは UI から欠落しない
-    static func otherRowIndices(in bindings: [MouseBinding]) -> [Int] {
-        var seenCatalog = Set<Int>()
-        return bindings.indices.filter { index in
-            let binding = bindings[index]
-            guard binding.modifiers == 0, allButtons.contains(binding.button),
-                  !seenCatalog.contains(binding.button) else { return true }
-            seenCatalog.insert(binding.button)
-            return false
-        }
-    }
-
     /// 上書きセットに行が無い=基本セットから継承されるカタログボタン
     /// (解決順のフォールバック §5.3 をそのまま表示に写す)
     static func inheritedButtons(override bindings: [MouseBinding]) -> [Int] {
