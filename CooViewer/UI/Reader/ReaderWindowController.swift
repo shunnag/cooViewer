@@ -4002,14 +4002,20 @@ final class ReaderWindowController: NSWindowController {
     // MARK: - フルスクリーンのカーソル自動非表示(仕様書 §3.3)
 
     func windowDidEnterFullScreen(_ notification: Notification) {
-        SettingsStore.shared.lastWindowWasFullscreen = true
+        settings.lastWindowWasFullscreen = true
         scheduleCursorHide()
+        // 出入りの記録は適用する設定に含まれず、上の書込では何も組み直されない。遷移中のリサイズ通知にも頼らず、
+        // 最終の寸法で表示キャップ・先読みの深さ・EPUB ルーペを合わせる(cooViewer-b4xr、設計書 §5)
         refreshDisplayIfCapRaised()
+        refreshEPUBLoupeSnapshot()
     }
 
     func windowDidExitFullScreen(_ notification: Notification) {
-        SettingsStore.shared.lastWindowWasFullscreen = false
+        settings.lastWindowWasFullscreen = false
         cursorHideTimer.cancel()
+        // 入ったときと同じく、最終の寸法で合わせ直す
+        refreshDisplayIfCapRaised()
+        refreshEPUBLoupeSnapshot()
     }
 
     func noteMouseMoved() {

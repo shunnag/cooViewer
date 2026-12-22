@@ -69,18 +69,66 @@ final class ReaderSettingsApplyTests: XCTestCase {
     /// 先読みの深さは表示寸法からも決まる。リサイズの後は設定の書込を待たずに組み直す(設計書 §5)
     func testResizeRecomputesPrefetchDepthWithoutASettingsWrite() async throws {
         let reader = try await makeReader()
+        let controller = reader.controller
+        try await assertRecomputesPrefetchDepth(reader) {
+            controller.windowDidEndLiveResize(
+                Notification(name: NSWindow.didEndLiveResizeNotification, object: controller.window))
+        }
+        // ズームのようなライブでないリサイズは終了の通知が来ない
+        try await assertRecomputesPrefetchDepth(reader) {
+            controller.windowDidResize(Notification(name: NSWindow.didResizeNotification, object: controller.window))
+        }
+    }
+
+    /// 全画面の出入りの記録(LastWindowWasFullscreen)は控えの外なので、最終の寸法での組み直しは自分で行う
+    func testFullScreenTransitionsRecomputePrefetchDepthWithoutASettingsWrite() async throws {
+        let reader = try await makeReader()
+        let controller = reader.controller
+        try await assertRecomputesPrefetchDepth(reader) {
+            controller.windowDidEnterFullScreen(
+                Notification(name: NSWindow.didEnterFullScreenNotification, object: controller.window))
+        }
+        XCTAssertTrue(controller.settings.lastWindowWasFullscreen)
+        try await assertRecomputesPrefetchDepth(reader) {
+            controller.windowDidExitFullScreen(
+                Notification(name: NSWindow.didExitFullScreenNotification, object: controller.window))
+        }
+        XCTAssertFalse(controller.settings.lastWindowWasFullscreen)
+    }
+
+    private func assertRecomputesPrefetchDepth(_ reader: Reader, line: UInt = #line,
+                                               after event: () -> Void) async throws {
         reader.controller.applySettings()
         await reader.controller.refreshDisplay()
         await settle()
-        XCTAssertFalse(reader.controller.readerViewForInput.images.isEmpty)
+        XCTAssertFalse(reader.controller.readerViewForInput.images.isEmpty, line: line)
         let depth = reader.book.prefetchAhead
-
         reader.book.prefetchAhead = 99
-        reader.controller.windowDidEndLiveResize(
-            Notification(name: NSWindow.didEndLiveResizeNotification, object: reader.controller.window))
-
+        event()
         let recomputed = await waitUntil { reader.book.prefetchAhead == depth }
-        XCTAssertTrue(recomputed)
+        XCTAssertTrue(recomputed, line: line)
+    }
+
+    /// 本や EPUB モードの出入りだけでも、ページ番号とバーの有無を次の反映で合わせる
+    func testIndicatorsFollowTheDisplayedContextWithoutASettingChange() async throws {
+        let reader = try await makeReader()
+        let controller = reader.controller
+        func assertVisible(label: Bool, bar: Bool, line: UInt = #line) {
+            controller.applySettings()
+            XCTAssertEqual(!controller.pageLabel.isHidden, label, "ページ番号", line: line)
+            XCTAssertEqual(!reader.pageBar.isHidden, bar, "ページバー", line: line)
+        }
+        assertVisible(label: true, bar: true)
+        controller.replaceBook(nil)
+        assertVisible(label: false, bar: false)
+        // 全文の実測が済むまで EPUB の番号は出せないが、バーは本全体の進捗を示す
+        controller.epubSession = try makeEPUBSession()
+        assertVisible(label: false, bar: true)
+        controller.epubSession?.end()
+        controller.epubSession = nil
+        assertVisible(label: false, bar: false)
+        controller.replaceBook(try await Book.open(source: SettingsProbeSource()))
+        assertVisible(label: true, bar: true)
     }
 
     // MARK: - 控えの範囲
@@ -228,6 +276,30 @@ final class ReaderSettingsApplyTests: XCTestCase {
         reader.defaults.set(true, forKey: "ShowPageBar")
         controller.applySettings()
         XCTAssertFalse(controller.pageLabel.isHidden)
+        XCTAssertFalse(reader.pageBar.isHidden)
+    }
+
+    /// 自動で隠れた後の切り替えも、マウスを動かさずに反映する(仕様書 §3.4)
+    func testIndicatorAutoHideAppliesLive() async throws {
+        let reader = try await makeReader()
+        let controller = reader.controller
+        for key in ["PageNumAutoHide", "PageBarAutoHide"] { reader.defaults.set(true, forKey: key) }
+        controller.applySettings()
+        XCTAssertFalse(controller.pageLabel.isHidden)
+        controller.noteMouseMovedForIndicators()
+        let hidden = await waitUntil { controller.pageLabel.isHidden && reader.pageBar.isHidden }
+        XCTAssertTrue(hidden)
+
+        reader.defaults.set(false, forKey: "PageNumAutoHide")
+        controller.applySettings()
+        XCTAssertFalse(controller.pageLabel.isHidden)
+        XCTAssertTrue(reader.pageBar.isHidden)
+        reader.defaults.set(false, forKey: "PageBarAutoHide")
+        controller.applySettings()
+        XCTAssertFalse(reader.pageBar.isHidden)
+        reader.defaults.set(true, forKey: "PageNumAutoHide")
+        controller.applySettings()
+        XCTAssertTrue(controller.pageLabel.isHidden)
         XCTAssertFalse(reader.pageBar.isHidden)
     }
 
