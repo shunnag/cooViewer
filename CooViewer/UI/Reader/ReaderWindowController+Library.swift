@@ -423,16 +423,13 @@ extension ReaderWindowController {
             return
         }
         if book.moveNext() == .hitEnd {
-            switch settings.loopCheck {
-            case 0:
+            switch settings.loopPolicy.atEnd {
+            case .wrap:
                 book.goToFirst()
-            case 1, 2:
-                openAdjacentBook(forward: true, fromSlideshow: true)
+            case .openAdjacent(let openLast):
+                openAdjacentBook(forward: true, openLast: openLast, fromSlideshow: true)
                 return
-            case 3:
-                stopSlideshow()
-                return
-            default:
+            case .stop:
                 stopSlideshow()
                 return
             }

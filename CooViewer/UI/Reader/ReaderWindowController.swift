@@ -3628,7 +3628,9 @@ final class ReaderWindowController: NSWindowController {
         }
     }
 
-    private func showPrevious() {
+    /// 前ページへ戻る。landAtEnd(ページ内スクロールで先頭を超えたとき)は、
+    /// PrevPageMode=1 ならページ末尾から表示する(仕様書 §6.1)
+    func showPrevious(landAtEnd: Bool = false) {
         guard let book else { return }
         Task {
             let result = await book.movePrevious()
@@ -3637,6 +3639,9 @@ final class ReaderWindowController: NSWindowController {
             case .moved:
                 pendingTurnForward = false
                 await refreshDisplay()
+                if landAtEnd, book === self.book, settings.prevPageMode == 1 {
+                    readerView.scrollToEnd()
+                }
             case .hitStart:
                 handleStartOfBook()
             case .hitEnd, .superseded:
@@ -3653,8 +3658,8 @@ final class ReaderWindowController: NSWindowController {
             openAdjacentBook(forward: true)
             return
         }
-        switch settings.loopCheck {
-        case 0:
+        switch settings.loopPolicy.atEnd {
+        case .wrap:
             book.goToFirst()
             // 先頭が合本内リフロー EPUB 代理なら、前方ループは「先頭巻を最初から」
             // 開く(保存位置の復元・確認ダイアログをバイパス)。EPUB 側の巻末ラップ
@@ -3663,10 +3668,9 @@ final class ReaderWindowController: NSWindowController {
             collectionNavigation.arrivalForward = true
             collectionNavigation.arrivalAtFirst = true
             Task { await refreshDisplay() }
-        case 1, 2:
-            // 前方は 1/2 とも「次の本の先頭」(仕様書 §4.3.4)
-            openAdjacentBook(forward: true)
-        default:
+        case .openAdjacent(let openLast):
+            openAdjacentBook(forward: true, openLast: openLast)
+        case .stop:
             break
         }
     }
@@ -3677,8 +3681,8 @@ final class ReaderWindowController: NSWindowController {
             openAdjacentBook(forward: false)
             return
         }
-        switch settings.loopCheck {
-        case 0:
+        switch settings.loopPolicy.atStart {
+        case .wrap:
             Task {
                 // 巻頭ループで同じ合本の末尾へ戻る。末尾が代理 EPUB のとき
                 // 後退到達として末尾から開く(監査 #1。設定なしだと先頭で開く)
@@ -3686,13 +3690,9 @@ final class ReaderWindowController: NSWindowController {
                 guard await book.goToLast(), book === self.book else { return }
                 await refreshDisplay()
             }
-        case 1:
-            // 前の本の先頭へ(GoToLastPage 復元が働き得る。仕様書 §4.3.4)
-            openAdjacentBook(forward: false)
-        case 2:
-            // 前の本を必ず末尾から(復元バイパス。仕様書 §4.3.4)
-            openAdjacentBook(forward: false, openLast: true)
-        default:
+        case .openAdjacent(let openLast):
+            openAdjacentBook(forward: false, openLast: openLast)
+        case .stop:
             break
         }
     }
@@ -3700,27 +3700,6 @@ final class ReaderWindowController: NSWindowController {
     /// ジャンプ系アクション後の再表示(+Input.swift から使用)
     func refreshAfterJump() {
         Task { await refreshDisplay() }
-    }
-
-    /// 前ページへ戻り、PrevPageMode=1 ならページ末尾から表示(仕様書 §6.1)
-    func performPreviousFromEnd() {
-        guard let book else { return }
-        Task {
-            let result = await book.movePrevious()
-            guard book === self.book else { return }
-            switch result {
-            case .moved:
-                pendingTurnForward = false
-                await refreshDisplay()
-                if book === self.book, settings.prevPageMode == 1 {
-                    readerView.scrollToEnd()
-                }
-            case .hitStart:
-                handleStartOfBook()
-            case .hitEnd, .superseded:
-                break
-            }
-        }
     }
 
     // MARK: - メニューアクション

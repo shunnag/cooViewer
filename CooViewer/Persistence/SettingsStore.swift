@@ -81,8 +81,8 @@ final class SettingsStore {
         set { defaults.set(newValue.rawValue, forKey: "SortMode") }
     }
 
-    /// 端超え動作(仕様書 §4.3.4): 0=ループ/1=次の本の先頭/2=前は末尾から/3=何もしない
-    var loopCheck: Int { defaults.integer(forKey: "LoopCheck") }
+    /// 端超え動作(仕様書 §4.3.4)。値の意味は LoopPolicy だけが持つ
+    var loopPolicy: LoopPolicy { LoopPolicy(storedValue: defaults.integer(forKey: "LoopCheck")) }
 
     /// 最終ページ復元(仕様書 §7.3): 0=確認/1=自動/2=無効
     var goToLastPageMode: Int { defaults.integer(forKey: "GoToLastPage") }

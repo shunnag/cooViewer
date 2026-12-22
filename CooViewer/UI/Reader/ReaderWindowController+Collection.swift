@@ -155,34 +155,29 @@ extension ReaderWindowController {
                              fromSlideshow: Bool = false) {
         guard (0..<context.entryCount).contains(index) else {
             if forward {
-                switch settings.loopCheck {
-                case 0:
+                switch settings.loopPolicy.atEnd {
+                case .wrap:
                     // 巻末ループは画像本の goToFirst と同じく「先頭から」
                     // (保存位置の復元は通さない)
                     openCollectionEntry(context: context, at: 0,
                                         forward: true, atFirst: true,
                                         fromSlideshow: fromSlideshow)
-                case 1, 2:
+                case .openAdjacent(let openLast):
                     collectionNavigation.returnPending = true
-                    openAdjacentBook(forward: true, fromSlideshow: fromSlideshow)
-                case 3:
-                    if fromSlideshow { stopSlideshow() }
-                default:
+                    openAdjacentBook(forward: true, openLast: openLast, fromSlideshow: fromSlideshow)
+                case .stop:
                     if fromSlideshow { stopSlideshow() }
                 }
             } else {
-                switch settings.loopCheck {
-                case 0: openCollectionEntry(
+                switch settings.loopPolicy.atStart {
+                case .wrap: openCollectionEntry(
                     context: context, at: context.entryCount - 1, forward: false,
                     fromSlideshow: fromSlideshow)
-                case 1:
+                case .openAdjacent(let openLast):
                     collectionNavigation.returnPending = true
-                    openAdjacentBook(forward: false, fromSlideshow: fromSlideshow)
-                case 2:
-                    collectionNavigation.returnPending = true
-                    openAdjacentBook(forward: false, openLast: true,
+                    openAdjacentBook(forward: false, openLast: openLast,
                                      fromSlideshow: fromSlideshow)
-                default: break
+                case .stop: break
                 }
             }
             return

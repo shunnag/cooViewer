@@ -1272,21 +1272,18 @@ extension ReaderWindowController: EPUBReaderViewDelegate {
         }
         // 巻末/巻頭超えは画像本と同じループ設定に従う(仕様書 §4.3.4)
         if forward {
-            switch settings.loopCheck {
-            case 0: view.goToBookStart()
-            case 1, 2:
-                openAdjacentBook(forward: true, fromSlideshow: slideshowTimer != nil)
-            case 3:
-                if slideshowTimer != nil { stopSlideshow() }
-            default:
+            switch settings.loopPolicy.atEnd {
+            case .wrap: view.goToBookStart()
+            case .openAdjacent(let openLast):
+                openAdjacentBook(forward: true, openLast: openLast, fromSlideshow: slideshowTimer != nil)
+            case .stop:
                 if slideshowTimer != nil { stopSlideshow() }
             }
         } else {
-            switch settings.loopCheck {
-            case 0: view.goToBookEnd()
-            case 1: openAdjacentBook(forward: false)
-            case 2: openAdjacentBook(forward: false, openLast: true)
-            default: break
+            switch settings.loopPolicy.atStart {
+            case .wrap: view.goToBookEnd()
+            case .openAdjacent(let openLast): openAdjacentBook(forward: false, openLast: openLast)
+            case .stop: break
             }
         }
     }
