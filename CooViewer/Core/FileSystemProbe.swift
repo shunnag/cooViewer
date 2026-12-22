@@ -39,6 +39,8 @@ protocol FileSystemProbing: Sendable {
 /// 呼び出しが占めるスレッドは最大でも幅ぶんに収まる。
 struct BlockingProbeQueue: Sendable {
     let label: String
+    /// 同時に走らせる呼び出しの数
+    let width: Int
     private let queue: OperationQueue
     /// underlyingQueue は unowned(unsafe) なので、ここで保持する
     private let dispatchQueue: DispatchQueue
@@ -49,6 +51,7 @@ struct BlockingProbeQueue: Sendable {
 
     init(label: String, width: Int) {
         self.label = label
+        self.width = width
         dispatchQueue = DispatchQueue(label: label, qos: .userInitiated, attributes: .concurrent)
         queue = OperationQueue()
         queue.name = label

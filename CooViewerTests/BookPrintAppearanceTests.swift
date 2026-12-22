@@ -17,6 +17,7 @@ final class BookPrintAppearanceTests: XCTestCase {
         XCTAssertEqual(book.printAppearanceTag, "")
         XCTAssertEqual(book.renderKey, cacheKey)
         XCTAssertEqual(book.pageKey(forEntryID: 3), "\(cacheKey)#3")
+        XCTAssertEqual(Book.pageKey(renderKey: "\(cacheKey)~tag", entryID: 3), "\(cacheKey)~tag#3")
 
         var renderKeys: Set<String> = [book.renderKey]
         for level in PrintAppearanceLevel.allCases {

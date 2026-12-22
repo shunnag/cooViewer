@@ -33,17 +33,15 @@ final class MouseBindingCatalogTests: XCTestCase {
         XCTAssertFalse(bindings[0].switchAction)
     }
 
-    func testOtherRowsKeepModifiedAndDuplicateEntries() {
-        // 修飾キー付き・方向ドラッグ・重複 2 行目はカタログ外として列挙され、
-        // 既存データが UI から欠落しない
-        let bindings = [
-            row(0, 0),                                   // カタログ(左クリック)
-            row(1, 0, LegacyModifier.shift),             // 修飾キー付き
-            row(6, 1, LegacyModifier.dragLeft),          // 方向ドラッグ
-            row(7, 0),                                   // 左クリックの重複 2 行目
-            row(41, 0, LegacyModifier.drag),             // 方向不問ドラッグ
-        ]
-        XCTAssertEqual(MouseBindingCatalog.otherRowIndices(in: bindings), [1, 2, 3, 4])
+    /// 同じ番号でもキーとは入替の対象が違う(マウスの 6 は次のページ、0 は左右で分岐する系)
+    func testReassignFollowsTheMouseSwapPairs() {
+        for number in ActionNames.allMouseActionNumbers {
+            var binding = row(6, 0, sw: true)
+            binding.reassign(to: number)
+            XCTAssertEqual(binding.legacyActionNumber, number)
+            XCTAssertEqual(binding.switchAction, ActionNames.mouseSwitchActionEligible.contains(number),
+                           "action \(number)")
+        }
     }
 
     func testInheritedButtonsAreCatalogMinusOverrides() {

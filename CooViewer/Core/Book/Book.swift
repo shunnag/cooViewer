@@ -71,7 +71,8 @@ final class Book {
     }
     var bookmarks: [PageBookmark] = []
 
-    /// 表示用デコードの長辺上限(px)。原寸表示は fullResolutionImage(at:) を使う
+    /// 表示用デコードの長辺上限(px)。原寸表示は source.image(for:maxPixelSize: nil)、
+    /// ルーペは source.loupeImage(for:pixelScale:) で、この上限を介さず読む
     /// (設計書「キャッシュ・先読み設計」)。nil で無制限。
     private(set) var displayPixelCap: Int? = ReadingResourceDefaults.displayPixelCap
 
@@ -79,6 +80,10 @@ final class Book {
     /// 描いた画素を名指すキー(リサンプル・超解像・ルーペ)には renderKey を使い、
     /// これを直接読むのは renderKey とサムネイル(網点処理の対象外)だけにする(設計書 §5)
     let cacheKey: String
+
+    /// 本の状態ストアの鍵。open などがメインアクターの外で作った値を持つ。それを通らない本
+    /// (状態を保存しない空のプレースホルダ・撮影用の本・テスト)だけ、最初に使うときに作る
+    private(set) lazy var historyKey = BookHistoryKey(resolving: source.url.path)
 
     /// 網点処理の段階(設計書 §5)。切っているときは nil。本を作るときの設定の値で始め、
     /// updatePrintAppearance でだけ変える
@@ -88,7 +93,10 @@ final class Book {
     /// 描いた画素の同一性キー(cacheKey + 印)。ページキャッシュの外で画素を名指すキーはすべてここから作る
     var renderKey: String { cacheKey + printAppearanceTag }
     /// 表示・先読み・保持で共通のページキー "<renderKey>#<entry.id>"(印は '#' を含まない)
-    func pageKey(forEntryID id: Int) -> String { "\(renderKey)#\(id)" }
+    func pageKey(forEntryID id: Int) -> String { Self.pageKey(renderKey: renderKey, entryID: id) }
+    /// 待機をまたぐ処理が、画像を取ったときに控えた renderKey でキーを作る入口。先読み中の入力の保護は
+    /// 文字列の一致に頼るため、Book と ReaderWindowController で同じ書式を使う(設計書 §5)
+    static func pageKey(renderKey: String, entryID: Int) -> String { "\(renderKey)#\(entryID)" }
     /// 網点処理の設定を変えるたびに進める。image(at:) は待つ前後で比べ、旧い印の画素を返さない(設計書 §5)
     private(set) var renderEpoch = 0
     /// この本が使った renderKey。閉じるとき、すべての原寸中間画像の保持条件を外す
@@ -148,7 +156,7 @@ final class Book {
 
     private var decodedPageInfo: [Int: DecodedPageInfo] = [:]
     private var resampleLayouts: [Int: [Int]] = [:]
-    private var resampledDisplayContext: String?
+    private var resampledDisplayContext: AnyHashable?
     private var evictedResampleKeys: [Int: String] = [:]
     private(set) var spreadLayoutRevision = 0
 
@@ -181,6 +189,7 @@ final class Book {
         let tag = PrintAppearanceTag.tag(for: printAppearance)
         printAppearanceTag = tag
         usedRenderKeys = [prepared.cacheKey + tag]
+        if let key = prepared.historyKey { historyKey = key }
     }
 
     static func open(source: any BookSource, sortMode: SortMode = .name,
@@ -192,20 +201,30 @@ final class Book {
         // 名前順ソート(2 万件で約 100ms)と本ファイルの stat(NAS では数 ms、
         // 死んだマウントでは SMB タイムアウトまで)はメインアクターを止めない
         // よう別タスクで済ませる
-        let url = source.url
-        let prepared = await Task.detached(priority: .userInitiated) {
-            let identity = await probe.identity(at: url)
-            return prepare(url: url, entries: entries, sortMode: sortMode,
-                           identity: identity, sorter: sorter)
-        }.value
+        let prepared = await prepareOffMain(url: source.url, entries: entries, sortMode: sortMode,
+                                            probe: probe, sorter: sorter)
         return Book(source: source, prepared: prepared, sortMode: sortMode,
                     cacheByteLimit: cacheByteLimit, sorter: sorter, printAppearance: printAppearance)
+    }
+
+    /// init に渡す計算を、本ファイルの stat と状態ストアの鍵の解決も含めてメインアクターの外で済ませる
+    static func prepareOffMain(url: URL, entries: [PageEntry], sortMode: SortMode,
+                               probe: any FileSystemProbing,
+                               sorter: any PageSorting = StandardPageSorter()) async -> PreparedEntries {
+        await Task.detached(priority: .userInitiated) {
+            let identity = await probe.identity(at: url)
+            var prepared = prepare(url: url, entries: entries, sortMode: sortMode,
+                                   identity: identity, sorter: sorter)
+            prepared.historyKey = await BookHistoryKey.resolve(for: url.path)
+            return prepared
+        }.value
     }
 
     /// init に渡す「メインアクター外で済ませておく計算」の結果
     struct PreparedEntries: Sendable {
         let sortedEntries: [PageEntry]
         let cacheKey: String
+        var historyKey: BookHistoryKey? = nil
 
         /// 開けなかった本の空プレースホルダ用。ページが無いのでキャッシュキーは
         /// 使われず、stat を省いてメインアクター上で即座に作れる
@@ -357,13 +376,21 @@ final class Book {
     func updateDisplayColorTarget(_ target: DisplayColorTarget) -> Bool {
         guard target != decodeColorTarget else { return false }
         decodeColorTarget = target
+        invalidateDecodedPages(stoppingPlan: false)
+        return true
+    }
+
+    /// 復号条件の変更で、旧い条件の画像・寸法・省略情報を捨てる(設計書 §5)。進行中の読み込みには
+    /// 合流させない: 新規要求は新しい条件で作り直し、旧タスクの結果は登録世代の照合で捨てられる。
+    /// どれか一つでも欠けると旧い画像が残るため、条件を増やすときもここを通す。
+    /// stoppingPlan は走っている先読みの計画も止める(updatePrintAppearance の説明を参照)
+    private func invalidateDecodedPages(stoppingPlan: Bool) {
         stateRevision &+= 1
         cache.removeAll()
         decodedPageInfo.removeAll()
         evictedResampleKeys.removeAll()
-        declineQueuedPrefetchLoads()
+        if stoppingPlan { cancelPrefetch() } else { declineQueuedPrefetchLoads() }
         inFlightLoads.removeAll()
-        return true
     }
 
     /// 網点処理の設定を変える(設計書 §5)。updateDisplayColorTarget と同じく、ページキャッシュと
@@ -381,12 +408,7 @@ final class Book {
         printAppearanceTag = PrintAppearanceTag.tag(for: level)
         usedRenderKeys.insert(renderKey)
         renderEpoch &+= 1
-        stateRevision &+= 1
-        cache.removeAll()
-        decodedPageInfo.removeAll()
-        evictedResampleKeys.removeAll()
-        cancelPrefetch()
-        inFlightLoads.removeAll()
+        invalidateDecodedPages(stoppingPlan: true)
         if !isClosed { releaseStrongIntermediates(bookKey: previousRenderKey) }
         return true
     }
@@ -543,12 +565,6 @@ final class Book {
         return result
     }
 
-    /// 原寸表示・書き出し用: キャッシュと表示上限を介さずフル解像度でデコードする。
-    func fullResolutionImage(at index: Int) async -> CGImage? {
-        guard entries.indices.contains(index) else { return nil }
-        return try? await source.image(for: entries[index], maxPixelSize: nil)
-    }
-
     /// ページ寸法の索引(entry.id → 寸法)。ヘッダ読みやデコード結果から
     /// 埋まり、見開き判定(縦横比)をデコードなしで行えるようにする
     private var pageSizeCache: [Int: CGSize] = [:]
@@ -570,17 +586,36 @@ final class Book {
         return nil
     }
 
+    /// 寸法が判っているページの見開き候補判定(仕様書 §4.2.1)。本の配置条件はここだけで渡し、
+    /// 判定ごとの条件の渡し漏れで、再配置が現在ページを含まない見開きに着地するズレを防ぐ。
+    /// 巻の代理ページは寸法によらず単独なので、呼び出し側が寸法を取る前に isStandalone で外す
+    private func isSmall(size: CGSize, at index: Int) -> Bool {
+        PageLayout.isSmall(size: size, index: index,
+                           marks: marks, singleSetting: singleSetting,
+                           coverSingle: coverSingleFirst,
+                           comicSingleIndices: comicSingleIndices)
+    }
+
+    /// 巻の代理ページを単独にし、EPUB 入場や欠落の案内を隣の画像へ埋め込まない(仕様書 §4.17、設計書 §7.4、§2.4)。
+    /// 寸法の照会より先に見て、代理ページのヘッダ I/O を待たない
+    private func isStandalone(at index: Int) -> Bool {
+        entries.indices.contains(index) && entries[index].isStandalonePage
+    }
+
     /// サイズ索引による見開き候補判定。寸法が取れなければ nil(従来判定へ)
     private func isSmallFromIndex(at index: Int) async -> Bool? {
-        // 巻の代理ページを単独にし、EPUB 入場や欠落の案内を隣の画像へ埋め込まない(仕様書 §4.17、設計書 §7.4、§2.4)。
-        if entries.indices.contains(index), entries[index].isStandalonePage {
-            return false
-        }
+        if isStandalone(at: index) { return false }
         guard let size = await pageSize(at: index) else { return nil }
-        return PageLayout.isSmall(size: size, index: index,
-                                  marks: marks, singleSetting: singleSetting,
-                                  coverSingle: coverSingleFirst,
-                                  comicSingleIndices: comicSingleIndices)
+        return isSmall(size: size, at: index)
+    }
+
+    /// 既に判っている寸法だけの見開き候補判定。ヘッダ I/O も復号済み画像の照会もしない(設計書 §5)。
+    /// 寸法が未知なら nil、範囲外は組む相手がないので false
+    private func isSmallIfKnown(at index: Int) -> Bool? {
+        guard entries.indices.contains(index) else { return false }
+        if isStandalone(at: index) { return false }
+        guard let size = pageSizeCache[entries[index].id] else { return nil }
+        return isSmall(size: size, at: index)
     }
 
     /// 表示デコード上限の更新。上げた場合は低解像度の既存キャッシュを破棄する
@@ -589,31 +624,15 @@ final class Book {
         guard cap != displayPixelCap else { return false }
         let raised = (cap ?? Int.max) > (displayPixelCap ?? Int.max)
         displayPixelCap = cap
-        if raised {
-            stateRevision &+= 1
-            cache.removeAll()
-            decodedPageInfo.removeAll()
-            evictedResampleKeys.removeAll()
-            // 旧キャップで進行中のデコードには合流させない(新規要求は
-            // 新キャップで作り直す。旧タスクの結果は登録世代の照合で捨てられる)
-            declineQueuedPrefetchLoads()
-            inFlightLoads.removeAll()
-        }
+        if raised { invalidateDecodedPages(stoppingPlan: false) }
         return raised
     }
 
     private func isSmall(_ image: CGImage?, at index: Int) -> Bool {
         // 寸法索引がなくても巻の代理ページを単独に保つ(設計書 §7.4、§2.4)。
-        if entries.indices.contains(index), entries[index].isStandalonePage {
-            return false
-        }
+        if isStandalone(at: index) { return false }
         guard let image else { return false }
-        return PageLayout.isSmall(
-            size: CGSize(width: image.width, height: image.height),
-            index: index, marks: marks, singleSetting: singleSetting,
-            coverSingle: coverSingleFirst,
-            comicSingleIndices: comicSingleIndices
-        )
+        return isSmall(size: CGSize(width: image.width, height: image.height), at: index)
     }
 
     /// 現在位置のスプレッドを確定する(仕様書 §4.2.4 の見開き判定を再現)。
@@ -649,7 +668,8 @@ final class Book {
     }
 
     /// 設計書 §5: 表示条件が変わったら先読みの省略情報も失効させ、旧サイズで復号を抑止しない。
-    func updateResampledDisplayContext(_ context: String?) {
+    /// 条件の中身は表示側が決め、ここでは等値だけを比べる。nil は完成画像だけでは表示できない状態。
+    func updateResampledDisplayContext(_ context: AnyHashable?) {
         guard context != resampledDisplayContext else { return }
         resampledDisplayContext = context
         evictedResampleKeys.removeAll()
@@ -675,16 +695,9 @@ final class Book {
         guard !isClosed, resampledDisplayContext != nil, entries.indices.contains(currentIndex) else { return nil }
         var indices = [currentIndex]
         if readMode.isSpread, currentIndex + 1 < entries.count {
-            func small(_ index: Int) -> Bool? {
-                if entries[index].isStandalonePage { return false }
-                guard let size = pageSizeCache[entries[index].id] else { return nil }
-                return PageLayout.isSmall(size: size, index: index, marks: marks,
-                    singleSetting: singleSetting, coverSingle: coverSingleFirst,
-                    comicSingleIndices: comicSingleIndices)
-            }
-            let first = small(currentIndex)
+            let first = isSmallIfKnown(at: currentIndex)
             if first != false {
-                let second = small(currentIndex + 1)
+                let second = isSmallIfKnown(at: currentIndex + 1)
                 guard first != nil, second != nil else { return nil }
                 if first == true, second == true { indices.append(currentIndex + 1) }
             }
@@ -781,7 +794,7 @@ final class Book {
     /// 忙しい描画 actor をページ表示で待たず、close では全更新の排出後に条件を外す(設計書 §5、§7.3)。
     private func scheduleStrongIntermediateRetention() {
         let bookKey = renderKey
-        let pageKeys = Set(strongIntermediateRetentionIndices().map { "\(bookKey)#\(entries[$0].id)" })
+        let pageKeys = Set(strongIntermediateRetentionIndices().map { Self.pageKey(renderKey: bookKey, entryID: entries[$0].id) })
         retainStrongIntermediates(bookKey: bookKey, pageKeys: pageKeys)
     }
 
@@ -805,17 +818,9 @@ final class Book {
 
     /// ヘッダ I/O を増やさず、既知の配置だけで原寸中間画像の保持範囲を絞る(設計書 §5)。
     private func strongIntermediateRetentionIndices() -> Range<Int> {
-        func small(_ index: Int) -> Bool? {
-            guard entries.indices.contains(index) else { return false }
-            if entries[index].isStandalonePage { return false }
-            guard let size = pageSizeCache[entries[index].id] else { return nil }
-            return PageLayout.isSmall(size: size, index: index, marks: marks,
-                singleSetting: singleSetting, coverSingle: coverSingleFirst,
-                comicSingleIndices: comicSingleIndices)
-        }
         func pair(_ first: Int, _ second: Int) -> Bool? {
             guard readMode.isSpread else { return false }
-            let a = small(first), b = small(second)
+            let a = isSmallIfKnown(at: first), b = isSmallIfKnown(at: second)
             if a == false || b == false { return false }
             return a == true && b == true ? true : nil
         }
@@ -1068,17 +1073,10 @@ final class Book {
         // 不明なページは縦長サイズを仮定して通常判定に流す
         func assumedSmall(at index: Int) async -> Bool {
             // 再配置でも代理ページを隣の画像へ吸収させない(設計書 §7.4、§2.4)。
-            if entries.indices.contains(index), entries[index].isStandalonePage {
-                return false
-            }
+            if isStandalone(at: index) { return false }
             let size = await pageSize(at: index) ?? CGSize(width: 70, height: 100)
-            // comicSingleIndices を渡す(isSmallFromIndex/isSmall と対称に):
-            // 再アンカーの歩き直しでも ComicInfo の DoublePage/FrontCover を尊重し、
-            // 設定切替で現在ページを含まないスプレッド先頭に着地するズレを防ぐ
-            return PageLayout.isSmall(size: size, index: index, marks: marks,
-                                      singleSetting: singleSetting,
-                                      coverSingle: coverSingleFirst,
-                                      comicSingleIndices: comicSingleIndices)
+            // 再アンカーの歩き直しでも ComicInfo の DoublePage/FrontCover を尊重する
+            return isSmall(size: size, at: index)
         }
         var start = 0
         while start < target {
@@ -1418,18 +1416,19 @@ final class Book {
                 if parallel {
                     await withTaskGroup(of: Void.self) { group in
                         var iterator = targets.makeIterator()
-                        for _ in 0..<width {
-                            if let target = iterator.next() {
-                                let load = self?.beginPrefetchImageLoad(at: target)
-                                group.addTask { _ = await load?.value }
+                        // 読み込みの要らないページ(大半はキャッシュ済み)は子タスクにせず読み飛ばし、
+                        // 並列幅には実際の読み込みだけを数える。
+                        @MainActor func addNextLoad() {
+                            while !Task.isCancelled, let target = iterator.next() {
+                                guard let load = self?.beginPrefetchImageLoad(at: target) else { continue }
+                                group.addTask { _ = await load.value }
+                                return
                             }
                         }
+                        for _ in 0..<width { addNextLoad() }
                         while await group.next() != nil {
                             if Task.isCancelled { break }
-                            if let target = iterator.next() {
-                                let load = self?.beginPrefetchImageLoad(at: target)
-                                group.addTask { _ = await load?.value }
-                            }
+                            addNextLoad()
                         }
                     }
                 } else {

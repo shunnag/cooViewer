@@ -23,10 +23,11 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
     /// ヘッダ暗号化書庫(RAR5 -hp / 7z -mhe / StuffIt X 等)では解除前のみ nil(cooViewer-p2r1)。
     private var archive: (any ArchiveEngine)?
     private var headerLocked = false
+    /// 書庫を開く実装は KaitoKit のみ(設計書 §2.4)。ログと失敗理由の表示名にも使う。
+    private static let engineKind = ArchiveEngineKind.kaitokit
     /// このソースを実際に開いた実装。ファイル情報と診断表示に使う。
-    nonisolated let archiveEngineKind: ArchiveEngineKind
-    /// ネスト子と展開係も同じエンジンで生成する。
-    private let preferredEngine: ArchiveEngineKind
+    nonisolated var archiveEngineKind: ArchiveEngineKind { Self.engineKind }
+    /// ネスト子と展開係も同じ窓口で生成する。
     private let engineFactory: ArchiveEngineFactory
     private let retryPolicy: AssemblyRetryPolicy
     private let powerState: any PowerStateProviding
@@ -167,6 +168,8 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         spoolReservation.withLock { $0.bytes + $0.inFlight }
     }
 
+    /// テスト用: 読書中の子を対話優先で展開し直す必要があるか(未完了で、取消し済み・未開始・
+    /// 対話優先でないのいずれか)。先読みが読書中の子を取り消さないことの確認に使う
     nonisolated var needsInteractiveSpoolPreparation: Bool {
         spoolReservation.withLock { !$0.finished && ($0.cancelled || $0.task == nil || $0.task!.isCancelled || !$0.interactive) }
     }
@@ -185,7 +188,12 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
     var spoolWaiterCount: Int { spoolWaiters.count }
     var spoolDirectoryForTesting: URL? { spoolDirectory }
     var nestedArchivesForTesting: [ArchiveSource] { children.compactMap { $0 as? ArchiveSource } }
+    var nestedRootsForTesting: [URL] { nestedRoots }
+    var primaryCursorForTesting: Int? { primaryCursor }
     private var recentRawData: [(id: Int, data: Data)] = []
+    /// 主書庫で読み終え、actor の外で書き込んでいるページ。読み取りの間に並んだ同じページの要求は書き込みの
+    /// 完了より先に届くため、これで応えないと低速媒体や solid の先頭からもう一度読んでしまう(cooViewer-b4xr.9)。
+    private var pageBeingSpooled: (id: Int, data: Data)?
     private var primaryHasDecodedState = false
     private var isBuilding = false
 
@@ -217,7 +225,7 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
     private static let comicInfoSizeLimit: Int64 = 16 << 20
 
     /// ネストページの id 基数(最上位のエントリ番号と衝突しない大きさ)
-    private static let nestedIDStride = 1_000_000
+    private static let nestedIDStride = PageEntry.nestedIDStride
 
     nonisolated func prefetchVolumeKey(for entry: PageEntry) -> Int { entry.id / Self.nestedIDStride }
 
@@ -389,7 +397,6 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
     /// コンパイル時に防ぐため)
     init(url: URL, nestingDepth: Int = 0, unlocker: NestedUnlocker? = nil,
          persistenceKey: PasswordVault.Key, sensitive: Bool = false, memberOccurrences: [Int]? = nil,
-         preferredEngine: ArchiveEngineKind = .kaitokit,
          engineFactory: ArchiveEngineFactory = .forBook(),
          retryPolicy: AssemblyRetryPolicy = .default,
          powerState: any PowerStateProviding = PowerStateMonitor.shared,
@@ -397,55 +404,19 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
          extractorPoolSizing: @escaping @Sendable (Bool) -> Int = {
              ArchiveSource.extractorPoolSize(conserveEnergy: $0)
          }) throws {
-        self.url = url
-        self.hasSyntheticURL = false
-        self.contentIsSensitive = sensitive
-        self.nestingDepth = nestingDepth
-        self.unlocker = unlocker ?? NestedUnlocker()
-        self.persistenceKey = persistenceKey
-        self.memberOccurrences = memberOccurrences ?? Array(repeating: 0, count: persistenceKey.components.dropFirst().count)
-        self.preferredEngine = preferredEngine
-        let engineFactory = engineFactory.forContents(sensitive: sensitive)
-        self.engineFactory = engineFactory
-        self.retryPolicy = retryPolicy
-        self.powerState = powerState
-        self.extractorPoolSizing = extractorPoolSizing
         // ローカル固定ボリュームの単一ファイル書庫は mmap 経由で開く(open+全列挙が
         // 実測 −30%: 中央ディレクトリ走査の syscall・stdio シーク破棄が消える。
         // cooViewer-01h)。sourceData に載せることで展開プールも同じマップを共有し
         // 再オープンの I/O も消える。マップ中の切り詰めは SIGBUS になり得る残余
         // リスク(mappedIfSafe+ローカル限定が緩和策。エントリ数一致検証は従来通り)。
         // マップ不可ならファイル経路を使い、解析不能なら診断を記録して一度再試行する。
-        // ヘッダ暗号化書庫(RAR5 -hp / 7z -mhe / StuffIt X 等)は passwordRequired で待機状態に入り、
-        // checkAndSetPassword でパスワード付き再オープンする(cooViewer-p2r1)。
         let mapped: Data? = Self.shouldMemoryMap(url: url)
             ? (try? Data(contentsOf: url, options: .mappedIfSafe)) : nil
-        do {
-            let opened = try Self.open(
-                url: url, mappedData: mapped, nestingDepth: nestingDepth,
-                preferredEngine: preferredEngine, factory: engineFactory, password: nil)
-            self.archive = opened.archive
-            self.archiveEngineKind = opened.kind
-            self.sourceData = opened.sourceData
-            self.outerImages = opened.enumerated.images
-            self.nestedCandidates = opened.enumerated.candidates
-            self.comicInfoEntryIndex = opened.enumerated.comicInfo
-            self.parallelMode = Self.computeParallelMode(
-                archive: opened.archive, images: opened.enumerated.images,
-                fileExtension: url.pathExtension)
-        } catch where Self.isHeaderPasswordRequired(error) {
-            self.archive = nil
-            self.headerLocked = true
-            self.archiveEngineKind = preferredEngine
-            self.sourceData = mapped
-            self.outerImages = []
-            self.nestedCandidates = []
-            self.comicInfoEntryIndex = nil
-            self.parallelMode = .serial
-        }
-        self.ownsNestedSpoolPool = nestedSpoolPool == nil
-        let needsPool = headerLocked ? true : !nestedCandidates.isEmpty
-        self.nestedSpoolPool = nestedSpoolPool ?? (needsPool ? NestedArchiveSpoolPool() : nil)
+        try self.init(
+            input: .file(url, mapped: mapped), nestingDepth: nestingDepth, unlocker: unlocker ?? NestedUnlocker(),
+            persistenceKey: persistenceKey, sensitive: sensitive, memberOccurrences: memberOccurrences,
+            engineFactory: engineFactory, retryPolicy: retryPolicy, powerState: powerState,
+            nestedSpoolPool: nestedSpoolPool, extractorPoolSizing: extractorPoolSizing)
     }
 
     /// mmap で開いてよい書庫か(cooViewer-01h)。条件は保守的に:
@@ -474,7 +445,6 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
     /// 使われる(disk は決して読まない)。sensitive は常に true(暗号化祖先由来)
     init(data: Data, name: String, nestingDepth: Int, unlocker: NestedUnlocker,
          persistenceKey: PasswordVault.Key, sensitive: Bool = true, memberOccurrences: [Int]? = nil,
-         preferredEngine: ArchiveEngineKind = .kaitokit,
          engineFactory: ArchiveEngineFactory = .forBook(),
          retryPolicy: AssemblyRetryPolicy = .default,
          powerState: any PowerStateProviding = PowerStateMonitor.shared,
@@ -482,14 +452,61 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
          extractorPoolSizing: @escaping @Sendable (Bool) -> Int = {
              ArchiveSource.extractorPoolSize(conserveEnergy: $0)
          }) throws {
-        self.url = URL(fileURLWithPath: name)
-        self.hasSyntheticURL = true
+        try self.init(
+            input: .memory(data, name: name), nestingDepth: nestingDepth, unlocker: unlocker,
+            persistenceKey: persistenceKey, sensitive: sensitive, memberOccurrences: memberOccurrences,
+            engineFactory: engineFactory, retryPolicy: retryPolicy, powerState: powerState,
+            nestedSpoolPool: nestedSpoolPool, extractorPoolSizing: extractorPoolSizing)
+    }
+
+    /// 書庫の入力。ファイルにはマップ済みのデータを添えられる。メモリ入力は実ファイルを持たず、
+    /// 名前は表示と型判定にだけ使う。
+    private enum ArchiveInput {
+        case file(URL, mapped: Data?)
+        case memory(Data, name: String)
+
+        /// メモリ入力の URL は合成で、disk は決して読まない。
+        var url: URL {
+            switch self {
+            case .file(let url, _): url
+            case .memory(_, let name): URL(fileURLWithPath: name)
+            }
+        }
+        /// 失敗の診断に残す名前。
+        var label: String {
+            switch self {
+            case .file(let url, _): url.path
+            case .memory(_, let name): name
+            }
+        }
+        var data: Data? {
+            switch self {
+            case .file(_, let mapped): mapped
+            case .memory(let data, _): data
+            }
+        }
+        var fileExtension: String {
+            switch self {
+            case .file(let url, _): url.pathExtension
+            case .memory(_, let name): (name as NSString).pathExtension
+            }
+        }
+    }
+
+    /// 両方の入口に共通の初期化。ヘッダ暗号化書庫(RAR5 -hp / 7z -mhe / StuffIt X 等)は
+    /// passwordRequired で待機状態に入り、checkAndSetPassword でパスワード付き再オープンする(cooViewer-p2r1)。
+    private init(input: ArchiveInput, nestingDepth: Int, unlocker: NestedUnlocker,
+                 persistenceKey: PasswordVault.Key, sensitive: Bool, memberOccurrences: [Int]?,
+                 engineFactory: ArchiveEngineFactory, retryPolicy: AssemblyRetryPolicy,
+                 powerState: any PowerStateProviding, nestedSpoolPool: NestedArchiveSpoolPool?,
+                 extractorPoolSizing: @escaping @Sendable (Bool) -> Int) throws {
+        self.url = input.url
+        self.hasSyntheticURL = if case .memory = input { true } else { false }
         self.contentIsSensitive = sensitive
         self.nestingDepth = nestingDepth
         self.unlocker = unlocker
         self.persistenceKey = persistenceKey
         self.memberOccurrences = memberOccurrences ?? Array(repeating: 0, count: persistenceKey.components.dropFirst().count)
-        self.preferredEngine = preferredEngine
         let engineFactory = engineFactory.forContents(sensitive: sensitive)
         self.engineFactory = engineFactory
         self.retryPolicy = retryPolicy
@@ -497,22 +514,19 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         self.extractorPoolSizing = extractorPoolSizing
         do {
             let opened = try Self.open(
-                data: data, name: name, nestingDepth: nestingDepth,
-                preferredEngine: preferredEngine, factory: engineFactory, password: nil)
+                input, nestingDepth: nestingDepth, factory: engineFactory, password: nil)
             self.archive = opened.archive
-            self.archiveEngineKind = opened.kind
             self.sourceData = opened.sourceData
             self.outerImages = opened.enumerated.images
             self.nestedCandidates = opened.enumerated.candidates
             self.comicInfoEntryIndex = opened.enumerated.comicInfo
             self.parallelMode = Self.computeParallelMode(
                 archive: opened.archive, images: opened.enumerated.images,
-                fileExtension: (name as NSString).pathExtension)
+                fileExtension: input.fileExtension)
         } catch where Self.isHeaderPasswordRequired(error) {
             self.archive = nil
             self.headerLocked = true
-            self.archiveEngineKind = preferredEngine
-            self.sourceData = data
+            self.sourceData = input.data
             self.outerImages = []
             self.nestedCandidates = []
             self.comicInfoEntryIndex = nil
@@ -530,27 +544,24 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
 
     private struct OpenedArchive {
         let archive: any ArchiveEngine
-        let kind: ArchiveEngineKind
         let sourceData: Data?
         let enumerated: EnumeratedEntries
     }
 
     private enum EngineOpenError: Error, CustomStringConvertible {
-        case returnedNil(ArchiveEngineKind, String)
-        case threw(ArchiveEngineKind, String, String)
-        case invalidEntryCount(ArchiveEngineKind, Int32)
-        case missingEntryName(ArchiveEngineKind, Int32)
+        case returnedNil(String)
+        case threw(String, String)
+        case invalidEntryCount(Int32)
 
         var description: String {
-            switch self {
-            case .returnedNil(let kind, let route):
-                "\(kind.displayName) が \(route) から書庫を開けませんでした"
-            case .threw(let kind, let route, let message):
-                "\(kind.displayName) の \(route) オープンに失敗しました: \(message)"
-            case .invalidEntryCount(let kind, let count):
-                "\(kind.displayName) が不正なエントリ数 \(count) を返しました"
-            case .missingEntryName(let kind, let index):
-                "\(kind.displayName) がエントリ \(index) を列挙できませんでした"
+            let engine = ArchiveSource.engineKind.displayName
+            return switch self {
+            case .returnedNil(let route):
+                "\(engine) が \(route) から書庫を開けませんでした"
+            case .threw(let route, let message):
+                "\(engine) の \(route) オープンに失敗しました: \(message)"
+            case .invalidEntryCount(let count):
+                "\(engine) が不正なエントリ数 \(count) を返しました"
             }
         }
     }
@@ -575,155 +586,103 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         return true
     }
 
-    /// ファイル入力を KaitoKit で開き、生成・列挙失敗は unreadable にする(設計書 §2.4)。
-    private static func open(url: URL, mappedData: Data?, nestingDepth: Int,
-                             preferredEngine: ArchiveEngineKind,
+    /// 入力を KaitoKit で開き、生成・列挙失敗は unreadable にする(設計書 §2.4)。
+    private static func open(_ input: ArchiveInput, nestingDepth: Int,
                              factory: ArchiveEngineFactory,
                              password: String?) throws -> OpenedArchive {
         do {
-            return try attemptOpen(
-                url: url, mappedData: mappedData, nestingDepth: nestingDepth,
-                kind: preferredEngine, factory: factory, password: password)
+            let (archive, retainedData) = try openEngine(input, factory: factory, password: password)
+            let enumerated = try enumerateEntries(archive, nestingDepth: nestingDepth)
+            return OpenedArchive(
+                archive: archive, sourceData: retainedData,
+                enumerated: enumerated)
         } catch {
             // 互換 API はキャンセルも nil にするため、診断へ記録する前に区別する。
             if error is CancellationError || Task.isCancelled { throw CancellationError() }
             if SourceReadFailure.mustPropagate(error) { throw error }
             if Self.isPasswordError(error) { throw error }
-            let message = "\(url.path): \(String(describing: error))"
+            let message = "\(input.label): \(String(describing: error))"
             ArchiveEngineDiagnostics.recordError(message: message)
             logger.error("Archive open failed: \(message)")
             if Self.preservesUnlockFailure(error, password: password) { throw error }
-            throw BookSourceError.unreadable(url)
+            throw BookSourceError.unreadable(input.url)
         }
     }
 
-    /// メモリ入力を開く。実ファイルを持たないため file 再試行はせず、暗号化祖先の平文を disk へ戻さない。
-    private static func open(data: Data, name: String, nestingDepth: Int,
-                             preferredEngine: ArchiveEngineKind,
-                             factory: ArchiveEngineFactory,
-                             password: String?) throws -> OpenedArchive {
-        let displayURL = URL(fileURLWithPath: name)
-        do {
-            return try attemptOpen(
-                data: data, nestingDepth: nestingDepth,
-                kind: preferredEngine, factory: factory, password: password)
-        } catch {
-            if error is CancellationError || Task.isCancelled { throw CancellationError() }
-            if SourceReadFailure.mustPropagate(error) { throw error }
-            if Self.isPasswordError(error) { throw error }
-            let message = "\(name): \(String(describing: error))"
-            ArchiveEngineDiagnostics.recordError(message: message)
-            logger.error("Archive open failed: \(message)")
-            if Self.preservesUnlockFailure(error, password: password) { throw error }
-            throw BookSourceError.unreadable(displayURL)
-        }
-    }
-
-    private static func attemptOpen(
-        url: URL, mappedData: Data?, nestingDepth: Int,
-        kind: ArchiveEngineKind, factory: ArchiveEngineFactory,
-        password: String?
-    ) throws -> OpenedArchive {
-        let archive: any ArchiveEngine
-        let retainedData: Data?
-        if let mappedData {
+    /// 入力に応じてエンジンを作り、展開係と共有するデータを添えて返す。file: での再試行はマップした
+    /// ファイルだけ。メモリ入力は実ファイルを持たないため再試行せず、暗号化祖先の平文を disk へ戻さない。
+    private static func openEngine(
+        _ input: ArchiveInput, factory: ArchiveEngineFactory, password: String?
+    ) throws -> (archive: any ArchiveEngine, retainedData: Data?) {
+        switch input {
+        case .memory(let data, _):
+            return (try open(data: data, factory: factory, password: password), data)
+        case .file(let url, mapped: nil):
+            return (try open(file: url.path, factory: factory, password: password), nil)
+        case .file(let url, let mappedData?):
             do {
-                archive = try open(data: mappedData, kind: kind, factory: factory, password: password)
-                retainedData = mappedData
+                return (try open(data: mappedData, factory: factory, password: password), mappedData)
             } catch {
                 if error is CancellationError || Task.isCancelled { throw CancellationError() }
                 // ヘッダ暗号化の passwordRequired / wrongPassword と解錠時の読取上限は mmap 失敗ではないため再試行しない。
                 if Self.isPasswordError(error) || Self.preservesUnlockFailure(error, password: password) { throw error }
                 // エンジンに関係なく mmap の解析失敗だけを file: で一度再試行する。
-                // 列挙はこの catch の外で行い、列挙失敗では再試行しない(設計書 §2.4)。
+                // 列挙は呼び出し側で行い、列挙失敗では再試行しない(設計書 §2.4)。
                 let message = "\(url.path): \(String(describing: error))"
                 ArchiveEngineDiagnostics.recordRetry(message: message)
                 logger.info(
-                    "\(kind.displayName, privacy: .public) mmap open failed; retrying file once: \(message)")
-                archive = try open(file: url.path, kind: kind, factory: factory, password: password)
-                retainedData = nil
+                    "\(Self.engineKind.displayName, privacy: .public) mmap open failed; retrying file once: \(message)")
+                return (try open(file: url.path, factory: factory, password: password), nil)
             }
-        } else {
-            archive = try open(file: url.path, kind: kind, factory: factory, password: password)
-            retainedData = nil
         }
-        let enumerated = try enumerateEntries(
-            archive, nestingDepth: nestingDepth, kind: kind,
-            requireCompleteNames: false)
-        return OpenedArchive(
-            archive: archive, kind: kind, sourceData: retainedData,
-            enumerated: enumerated)
     }
 
-    private static func attemptOpen(
-        data: Data, nestingDepth: Int, kind: ArchiveEngineKind,
-        factory: ArchiveEngineFactory, password: String?
-    ) throws -> OpenedArchive {
-        let archive = try open(data: data, kind: kind, factory: factory, password: password)
-        let enumerated = try enumerateEntries(
-            archive, nestingDepth: nestingDepth, kind: kind,
-            requireCompleteNames: false)
-        return OpenedArchive(
-            archive: archive, kind: kind, sourceData: data,
-            enumerated: enumerated)
+    private static func open(file path: String, factory: ArchiveEngineFactory,
+                             password: String?) throws -> any ArchiveEngine {
+        try openNormalizingErrors(route: "file", password: password) {
+            try factory.openFileWithPassword(path, .primary, password)
+        }
     }
 
-    private static func open(file path: String, kind: ArchiveEngineKind,
-                             factory: ArchiveEngineFactory,
-                             password: String?) throws
-        -> any ArchiveEngine {
+    private static func open(data: Data, factory: ArchiveEngineFactory,
+                             password: String?) throws -> any ArchiveEngine {
+        try openNormalizingErrors(route: "data", password: password) {
+            try factory.openDataWithPassword(data, .primary, password)
+        }
+    }
+
+    /// 環境要因・パスワード・解錠時の読取上限は元の型のまま通し、残りは入口の名前を付けて包む。
+    private static func openNormalizingErrors(
+        route: String, password: String?, _ open: () throws -> (any ArchiveEngine)?
+    ) throws -> any ArchiveEngine {
         do {
-            guard let archive = try factory.openFileWithPassword(kind, path, .primary, password) else {
-                throw EngineOpenError.returnedNil(kind, "file")
-            }
+            guard let archive = try open() else { throw EngineOpenError.returnedNil(route) }
             return archive
         } catch let error as EngineOpenError {
             throw error
         } catch {
             if SourceReadFailure.mustPropagate(error) || Self.isPasswordError(error)
                 || Self.preservesUnlockFailure(error, password: password) { throw error }
-            throw EngineOpenError.threw(kind, "file", String(describing: error))
+            throw EngineOpenError.threw(route, String(describing: error))
         }
     }
 
-    private static func open(data: Data, kind: ArchiveEngineKind,
-                             factory: ArchiveEngineFactory,
-                             password: String?) throws
-        -> any ArchiveEngine {
-        do {
-            guard let archive = try factory.openDataWithPassword(kind, data, .primary, password) else {
-                throw EngineOpenError.returnedNil(kind, "data")
-            }
-            return archive
-        } catch let error as EngineOpenError {
-            throw error
-        } catch {
-            if SourceReadFailure.mustPropagate(error) || Self.isPasswordError(error)
-                || Self.preservesUnlockFailure(error, password: password) { throw error }
-            throw EngineOpenError.threw(kind, "data", String(describing: error))
-        }
-    }
-
-    /// 書庫のエントリを画像/ネスト候補へ振り分ける(両 init 共通)。
+    /// 書庫のエントリを画像/ネスト候補へ振り分ける。
     /// 旧実装(XADWrapper)同様、ディレクトリとサイズ 0 のエントリを除外し、
     /// 画像以外のファイルと macOS メタデータ(__MACOSX/、._*)も除外する。
     private static func enumerateEntries(
-        _ archive: any ArchiveEngine, nestingDepth: Int,
-        kind: ArchiveEngineKind, requireCompleteNames: Bool
+        _ archive: any ArchiveEngine, nestingDepth: Int
     ) throws -> EnumeratedEntries {
         var images: [PageEntry] = []
         var candidates: [(index: Int32, path: String)] = []
         var comicInfo: Int32?
         let count = archive.numberOfEntries()
-        guard count >= 0 else { throw EngineOpenError.invalidEntryCount(kind, count) }
+        guard count >= 0 else { throw EngineOpenError.invalidEntryCount(count) }
         for index in 0..<count {
             guard let name = archive.name(ofEntry: index) else {
-                if requireCompleteNames {
-                    throw EngineOpenError.missingEntryName(kind, index)
-                }
                 // 名前を取得できないエントリだけを除外し、残りのページを残す(設計書 §2.4)。
                 logger.warning(
-                    "\(kind.displayName, privacy: .public) skipped entry \(index) with no name")
+                    "\(Self.engineKind.displayName, privacy: .public) skipped entry \(index) with no name")
                 continue
             }
             // 空判定はサイズ申告がある場合だけ 64bit 値で行う。未知サイズを 0 と
@@ -868,10 +827,12 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
                 return try EPUBPublication(data: data, displayURL: url)
             },
             depth: nestingDepth, sensitive: contentIsSensitive || headerLocked || archive.isEncrypted(),
-            unlocker: unlocker, persistenceKey: persistenceKey, engine: preferredEngine,
+            unlocker: unlocker, persistenceKey: persistenceKey,
             factory: engineFactory, policy: retryPolicy, powerState: powerState, spoolPool: nestedSpoolPool,
             poolSizing: extractorPoolSizing, writeTemp: { candidate, data in
                 try await self.writeNestedTemp(candidate, data: data, root: root, availableCapacity: availableCapacity)
+            }, extractTemp: { candidate in
+                try await self.extractNestedTemp(candidate, root: root, availableCapacity: availableCapacity)
             })
         await nestedRootCleanup?.value
         let prepared = try await AssemblyPreparation.run(
@@ -957,13 +918,21 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         let sensitive: Bool
         let unlocker: NestedUnlocker
         let persistenceKey: PasswordVault.Key
-        let engine: ArchiveEngineKind
         let factory: ArchiveEngineFactory
         let policy: AssemblyRetryPolicy
         let powerState: any PowerStateProviding
         let spoolPool: NestedArchiveSpoolPool?
         let poolSizing: @Sendable (Bool) -> Int
         let writeTemp: @Sendable ((index: Int32, path: String), Data) async throws -> URL?
+        let extractTemp: @Sendable ((index: Int32, path: String)) async throws -> URL?
+    }
+
+    /// 準備係へ渡すネスト子の中身。
+    private enum NestedChildContents: Sendable {
+        /// 解析が先に要る EPUB と、平文を disk に置きたくない機微な子。
+        case memory(Data)
+        /// 非機微な書庫/PDF。展開しながら書いた一時ファイル。
+        case file(URL)
     }
 
     /// ネスト子はすでにローカル一時領域またはメモリ上へ展開済みのため、
@@ -985,8 +954,15 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         }
         // 展開の同期 read が親 actor を占有すると、停止したマウントから戻るまで
         // build の期限切れ応答も遅れる。子の非同期準備だけが期限で待機を打ち切れる(設計書 §2.4、§7.4)。
-        guard let data = try nestedChildData(candidate) else { return .skipped }
-        let prepared = try await Self.prepareReadableNestedChild(candidate, data: data, context: context)
+        let contents: NestedChildContents
+        if isEPUB || context.sensitive {
+            guard let data = try nestedChildData(candidate) else { return .skipped }
+            contents = .memory(data)
+        } else {
+            guard let fileURL = try await context.extractTemp(candidate) else { return .skipped }
+            contents = .file(fileURL)
+        }
+        let prepared = try await Self.prepareReadableNestedChild(candidate, contents: contents, context: context)
         if case .ready(let child) = prepared {
             if spoolSettingsConfigured { await child.source.configureSpooling(sizeLimit: spoolSizeLimit) }
             if mediaProfileApplied {
@@ -997,14 +973,14 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
     }
 
     private static func prepareReadableNestedChild(_ candidate: (index: Int32, path: String),
-                                                  data: Data, context: NestedPreparationContext)
+                                                  contents: NestedChildContents,
+                                                  context: NestedPreparationContext)
         async throws -> AssemblyChildPreparation {
         let isEPUB = SupportedTypes.isEPUBName(candidate.path)
         let sensitive = context.sensitive
         let unlocker = context.unlocker
         let persistenceKey = context.persistenceKey
         let nestingDepth = context.depth
-        let preferredEngine = context.engine
         let engineFactory = context.factory
         let retryPolicy = context.policy
         let powerState = context.powerState
@@ -1017,10 +993,18 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         // RAM 常駐(プールで共有/複製)が重い大きな書庫/PDF は現行の平文 temp へ
         // フォールバックする(EPUB は 6ax/c6s.23 によりスキップ)。非機微な子は
         // 従来どおり temp 経由で挙動・性能を変えず、機微性は子孫へ伝播する
-        let useMemory = sensitive && Int64(data.count) <= Self.nestedInMemoryLimit
+        let data: Data? = if case .memory(let data) = contents { data } else { nil }
+        let inMemory = data.flatMap { sensitive && Int64($0.count) <= Self.nestedInMemoryLimit ? $0 : nil }
+        // 書庫/PDF をファイルから開くときの置き場所。上限を超えた機微な子だけ、ここで平文を書き出す。
+        func tempFile() async throws -> URL? {
+            switch contents {
+            case .file(let fileURL): return fileURL
+            case .memory(let data): return try await context.writeTemp(candidate, data)
+            }
+        }
         let isPDF = SupportedTypes.isPDFName(candidate.path)
         let child: any BookSource
-        if isEPUB {
+        if isEPUB, let data {
             // cooViewer-cj2/oxr.44: 通常のリフロー/DRM/破損 EPUB はメモリ上の
             // OCF 解析で先に棄却し、採用しない全データを平文 temp へ書き出さない。
             let probe = try EPUBPublication(data: data, displayURL: URL(fileURLWithPath: candidate.path))
@@ -1030,7 +1014,7 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
             let imageOnlyPageInfos = probe.isFixedLayout
                 ? nil : EPUBImageOnlyHeuristic.imageOnlyPageInfos(probe)
             if !probe.isFixedLayout, imageOnlyPageInfos == nil {
-                guard !sensitive || useMemory else { return .skipped }
+                guard !sensitive || inMemory != nil else { return .skipped }
                 let url = try ArchiveEPUBReference.url(key: childKey, occurrences: occurrences, data: data)
                 let read = context.readEPUB
                 child = ArchiveReflowEPUBSource(url: url, sensitive: sensitive, hasDuplicateName: occurrences.contains { $0 > 0 }) {
@@ -1040,7 +1024,7 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
                 // c6s.23: probe が OCF の Data を保持するため、そのまま子へ渡せば
                 // 6ax の平文 temp 禁止を守れる。実サイズが上限超なら temp へ
                 // フォールバックせずスキップする(PDF/書庫との非対称は意図的)
-                guard useMemory else { return .skipped }
+                guard inMemory != nil else { return .skipped }
                 child = try EPUBSource(publication: probe, url: URL(fileURLWithPath: candidate.path),
                                        precomputedImageOnlyPageInfos: imageOnlyPageInfos)
             } else {
@@ -1058,30 +1042,30 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
                 }
             }
         } else if isPDF {
-            if useMemory {
-                child = try PDFSource(data: data)
+            if let inMemory {
+                child = try PDFSource(data: inMemory)
             } else {
-                guard let fileURL = try await context.writeTemp(candidate, data) else { return .skipped }
+                guard let fileURL = try await tempFile() else { return .skipped }
                 do { child = try PDFSource(url: fileURL) }
                 catch {
                     try? FileManager.default.removeItem(at: fileURL)
                     throw error
                 }
             }
-        } else if useMemory {
+        } else if let inMemory {
             let nested = try ArchiveSource(
-                data: data, name: candidate.path, nestingDepth: nestingDepth + 1,
+                data: inMemory, name: candidate.path, nestingDepth: nestingDepth + 1,
                 unlocker: unlocker, persistenceKey: childKey, sensitive: true, memberOccurrences: occurrences,
-                preferredEngine: preferredEngine, engineFactory: engineFactory, retryPolicy: retryPolicy, powerState: powerState,
+                engineFactory: engineFactory, retryPolicy: retryPolicy, powerState: powerState,
                 nestedSpoolPool: context.spoolPool, extractorPoolSizing: extractorPoolSizing)
             child = nested
         } else {
-            guard let fileURL = try await context.writeTemp(candidate, data) else { return .skipped }
+            guard let fileURL = try await tempFile() else { return .skipped }
             do {
                 child = try ArchiveSource(
                     url: fileURL, nestingDepth: nestingDepth + 1,
                     unlocker: unlocker, persistenceKey: childKey, sensitive: sensitive, memberOccurrences: occurrences,
-                    preferredEngine: preferredEngine, engineFactory: engineFactory, retryPolicy: retryPolicy, powerState: powerState,
+                    engineFactory: engineFactory, retryPolicy: retryPolicy, powerState: powerState,
                     nestedSpoolPool: context.spoolPool, extractorPoolSizing: extractorPoolSizing)
             } catch {
                 try? FileManager.default.removeItem(at: fileURL)
@@ -1101,24 +1085,18 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
             guard try await unlocker.unlockForAssembly(child, name: name,
                                         persistenceKey: childKey) else { return .excluded }
         }
-        let childEntries = try await AssemblyPreparation.entriesForOwnedChild(child)
-        let exclusions = await child.excludedChildCount()
-        guard !childEntries.isEmpty else { return exclusions > 0 ? .excluded : .skipped }
-        return .ready(AssemblyPreparedChild(source: child, entries: childEntries, excludedCount: exclusions))
+        return try await AssemblyPreparation.finishOwnedChild(child)
     }
 
-    /// ネスト候補の展開後バイト(zip 爆弾ガード付き、temp には書かない)。
-    /// zip 爆弾対策: この経路は開いた瞬間に自動展開されるため、展開後サイズが
-    /// 判るエントリは contents(ofEntry:) で全展開する前に上限で弾く。判定は
-    /// 64bit の uncompressedSizeOfEntry: を使う(sizeOfEntry: は 32bit で桁溢れ
-    /// するため爆弾検出に使えない)。サイズ不明(entryHasSize: が false)の形式は
-    /// ストリーミング展開 API が無く事前判定できないので通す — 既知の残存リスク。
-    /// サイズ未申告で 0 等が返っても上限以下として通し、正規エントリは弾かない
     private func primaryContents(ofEntry index: Int32) -> Data? {
         guard let archive else { return nil }
+        notePrimaryRead(index)
+        return archive.contents(ofEntry: index)
+    }
+
+    private func notePrimaryRead(_ index: Int32) {
         primaryHasDecodedState = true
         primaryCursor = Int(index) + 1
-        return archive.contents(ofEntry: index)
     }
 
     private func touchDecodedState(background: Bool = false) {
@@ -1156,15 +1134,27 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         return try nestedChildData(candidate)
     }
 
+    /// ネスト候補の展開後バイト(temp には書かない)。
     private func nestedChildData(_ candidate: (index: Int32, path: String)) throws -> Data? {
+        guard let archive = archiveForNestedChild(candidate) else { return nil }
+        notePrimaryRead(candidate.index)
+        return try archive.readContents(ofEntry: candidate.index)
+    }
+
+    /// ネスト候補を展開してよければ主書庫を返す。
+    /// zip 爆弾対策: この経路は開いた瞬間に自動展開されるため、展開後サイズが
+    /// 判るエントリは全展開する前に上限で弾く。判定は
+    /// 64bit の uncompressedSizeOfEntry: を使う(sizeOfEntry: は 32bit で桁溢れ
+    /// するため爆弾検出に使えない)。サイズ不明(entryHasSize: が false)の形式は
+    /// 事前に判定できないので通し、展開しながらエンジンの上限と、temp へ書く子では残り容量で止める。
+    /// サイズ未申告で 0 等が返っても上限以下として通し、正規エントリは弾かない
+    private func archiveForNestedChild(_ candidate: (index: Int32, path: String)) -> (any ArchiveEngine)? {
         guard let archive else { return nil }
         if archive.entryHasSize(candidate.index) {
             let uncompressedSize = archive.uncompressedSize(ofEntry: candidate.index)
             guard uncompressedSize <= Self.nestedEntrySizeLimit else { return nil }
         }
-        primaryHasDecodedState = true
-        primaryCursor = Int(candidate.index) + 1
-        return try archive.readContents(ofEntry: candidate.index)
+        return archive
     }
 
     /// ネスト子を一時領域へ書き出す(<pid>-<uuid>-nested/)。非機微な子、または
@@ -1185,30 +1175,60 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         return root
     }
 
+    /// 既定スプールと同じ 4 GiB を本ごとの上限にし、空きの 1/10 と 256 MiB の余裕も守る。
+    private static let nestedTempPolicy = EPUBStagingArea.SpacePolicy(totalCap: defaultSpoolSizeLimit)
+
     /// 空き容量と累計の判定は注入可能な純関数にまとめる。
     static func nestedTempHasRoom(size: Int, usedBytes: Int64, availableCapacity: Int64?) -> Bool {
-        // 既定スプールと同じ 4 GiB を本ごとの上限にし、空きの 1/10 と 256 MiB の余裕も守る。
-        EPUBStagingArea.SpacePolicy(totalCap: defaultSpoolSizeLimit).hasRoom(
-            forFileOfSize: size, liveBytes: usedBytes, availableCapacity: availableCapacity)
+        nestedTempPolicy.hasRoom(forFileOfSize: size, liveBytes: usedBytes, availableCapacity: availableCapacity)
     }
 
     private func writeNestedTemp(_ candidate: (index: Int32, path: String),
                                  data: Data, root: URL, availableCapacity: @Sendable (URL) -> Int64?) throws -> URL? {
-        try Task.checkCancellation()
-        guard nestedRoots.last == root else { throw CancellationError() }
-        let directory = FileManager.default.temporaryDirectory
-        let available = availableCapacity(directory)
+        let available = try nestedTempCapacity(in: root, availableCapacity)
         guard Self.nestedTempHasRoom(size: data.count, usedBytes: nestedTempBytes,
                                      availableCapacity: available) else { return nil }
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true,
-                                                attributes: [.posixPermissions: 0o700])
-        let fileURL = root.appendingPathComponent(
-            "\(candidate.index)-" + String((candidate.path as NSString).lastPathComponent.suffix(200)))
+        let fileURL = try nestedTempFile(for: candidate, in: root)
         try data.write(to: fileURL, options: .atomic)
         nestedTempBytes += Int64(data.count)
         try? FileManager.default.setAttributes([.posixPermissions: 0o600],
                                                ofItemAtPath: fileURL.path)
         return fileURL
+    }
+
+    /// 非機微な書庫/PDF の子を、展開しながら一時領域へ書く。ファイルから開き直すだけの子の全バイトを
+    /// ヒープに置くと、合本の zip を開くたびに 1 冊分(数百 MB)のピークが出る(cooViewer-b4xr.9)。
+    private func extractNestedTemp(_ candidate: (index: Int32, path: String), root: URL,
+                                   availableCapacity: @Sendable (URL) -> Int64?) throws -> URL? {
+        let available = try nestedTempCapacity(in: root, availableCapacity)
+        guard let room = Self.nestedTempPolicy.room(liveBytes: nestedTempBytes, availableCapacity: available),
+              let archive = archiveForNestedChild(candidate) else { return nil }
+        let fileURL = try nestedTempFile(for: candidate, in: root)
+        // 読んでいない子の位置は控えない。スプールが位置付きでない主書庫を引き取り、主側を開き直してしまう。
+        // 失敗した子と、書きながら残りを超えたサイズ不明の子は途中まで読んでいるため、従来どおり控える。
+        var wasRead = true
+        defer { if wasRead { notePrimaryRead(candidate.index) } }
+        guard let written = try archive.extract(entry: candidate.index, to: fileURL, byteLimit: room) else {
+            // 宣言サイズが残りに収まらない子は読まずに飛ばすため、壊れていても除外冊数には数えない(cooViewer-b4xr.9)。
+            wasRead = !archive.entryHasSize(candidate.index)
+            return nil
+        }
+        nestedTempBytes += written
+        return fileURL
+    }
+
+    /// 打ち切った構築から遅れて届いた子には、一時領域を使わせない(設計書 §7.4)。
+    private func nestedTempCapacity(in root: URL, _ availableCapacity: @Sendable (URL) -> Int64?) throws -> Int64? {
+        try Task.checkCancellation()
+        guard nestedRoots.last == root else { throw CancellationError() }
+        return availableCapacity(FileManager.default.temporaryDirectory)
+    }
+
+    private func nestedTempFile(for candidate: (index: Int32, path: String), in root: URL) throws -> URL {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        return root.appendingPathComponent(
+            "\(candidate.index)-" + String((candidate.path as NSString).lastPathComponent.suffix(200)))
     }
 
     func imageData(for entry: PageEntry) async -> Data? {
@@ -1218,30 +1238,20 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
     }
 
     private func loadedImageData(for entry: PageEntry) async -> Data? {
-        switch locations[entry.id] {
-        case .child(let sourceIndex, let childEntry):
+        if case .child(let sourceIndex, let childEntry) = locations[entry.id] {
             return await children[sourceIndex].imageData(for: childEntry)
-        case .outer(let index):
-            if let data = rememberedRawData(id: entry.id) { return data }
-            do { if let data = try await spooledOrWaitingData(for: entry.id) { return data } }
-            catch { return nil }
-            guard !Task.isCancelled else { return nil }
-            // zip 爆弾対策: 宣言展開サイズが上限超のエントリは展開しない
-            guard !exceedsPerPageDecodeLimit(index) else { return nil }
-            return await readUnspooledData(at: index)
-        case nil:
-            // 一覧構築(build)前に呼ばれた場合の逃げ道。最上位書庫の
-            // エントリ番号としてそのまま解釈する(ネスト id 域は 1M 以上
-            // なので Int32 変換の失敗で自然に弾かれる)
-            guard let index = Int32(exactly: entry.id) else { return nil }
-            if let data = rememberedRawData(id: entry.id) { return data }
-            do { if let data = try await spooledOrWaitingData(for: entry.id) { return data } }
-            catch { return nil }
-            guard !Task.isCancelled else { return nil }
-            // zip 爆弾対策: 宣言展開サイズが上限超のエントリは展開しない
-            guard !exceedsPerPageDecodeLimit(index) else { return nil }
-            return await readUnspooledData(at: index)
         }
+        // 子以外のページの id は最上位書庫のエントリ番号そのもの。ネスト候補のない書庫と
+        // 一覧構築(build)前は対応表が空なので、表を引けなくても同じ番号として読む
+        // (構築前に渡されたネスト id は書庫にない番号になり、展開が nil を返す)
+        guard let index = Int32(exactly: entry.id) else { return nil }
+        if let data = rememberedRawData(id: entry.id) { return data }
+        do { if let data = try await spooledOrWaitingData(for: entry.id) { return data } }
+        catch { return nil }
+        guard !Task.isCancelled else { return nil }
+        // zip 爆弾対策: 宣言展開サイズが上限超のエントリは展開しない
+        guard !exceedsPerPageDecodeLimit(index) else { return nil }
+        return await readUnspooledData(at: index)
     }
 
     private func readUnspooledData(at index: Int32) async -> Data? {
@@ -1254,11 +1264,11 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
     }
 
     nonisolated func image(for entry: PageEntry, maxPixelSize: Int?) async throws -> CGImage {
-        let result: Result<CGImage, any Error>
-        do { result = .success(try await renderImage(for: entry, maxPixelSize: maxPixelSize)) }
-        catch { result = .failure(error) }
-        await touchDecodedState()
-        return try result.get()
+        // 利用の記録は要求の完了後のまま、ページの返却はそれを待たない。本の actor がスプールや先読みの
+        // 主展開で塞がっていると、復号の終わったページまでその 1 エントリ分遅れる(設計書 §5、cooViewer-b4xr.9)。
+        // 優先度は要求のものを引き継ぐ。下げると混んだ actor で記録だけが遅れ、直前に見た本より古い本として扱われる。
+        defer { Task.detached(priority: Task.currentPriority) { [weak self] in await self?.touchDecodedState() } }
+        return try await renderImage(for: entry, maxPixelSize: maxPixelSize)
     }
 
     private nonisolated func renderImage(for entry: PageEntry, maxPixelSize: Int?) async throws -> CGImage {
@@ -1267,8 +1277,7 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         case .child(let child, let childEntry):
             return try await child.image(for: childEntry, maxPixelSize: maxPixelSize)
         case .data(let data):
-            if AnimatedImage.candidateExtensions.contains((entry.name as NSString).pathExtension.lowercased()),
-               (!PageRequestIntent.isPrefetch || AnimatedImage.hasMultipleFrames(data)) {
+            if Self.keepsRawData(of: entry, data: data) {
                 await rememberRawData(id: entry.id, data: data)
             }
             // nonisolated async はグローバル実行系で走るため、このデコードは
@@ -1277,17 +1286,26 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         case .pooled(let poolIndex, let extractor, let entryIndex):
             // 展開は貸し出された係の隔離で走る(本 actor と他の係に対して並列)
             let data = await extractor.contents(ofEntry: entryIndex)
-            await releaseExtractor(poolIndex)
+            // 係の返却と生データの保持は 1 回の呼び出しで済ませ、本 actor の空きを待つ回数を増やさない(cooViewer-b4xr.9)。
+            let kept = data.flatMap { Self.keepsRawData(of: entry, data: $0) ? $0 : nil }
+            await finishPooledRead(poolIndex, id: entry.id, keeping: kept)
             guard let data else {
                 try Task.checkCancellation()
                 throw BookSourceError.pageLoadFailed(entry.name)
             }
-            if AnimatedImage.candidateExtensions.contains((entry.name as NSString).pathExtension.lowercased()),
-               (!PageRequestIntent.isPrefetch || AnimatedImage.hasMultipleFrames(data)) {
-                await rememberRawData(id: entry.id, data: data)
-            }
             return try await PageImageDecoding.decode(data, maxPixelSize: maxPixelSize)
         }
+    }
+
+    /// 表示後のアニメ判定へ生データを渡すページか。先読みはコマが複数あるときだけ残す。
+    private nonisolated static func keepsRawData(of entry: PageEntry, data: Data) -> Bool {
+        AnimatedImage.candidateExtensions.contains((entry.name as NSString).pathExtension.lowercased())
+            && (!PageRequestIntent.isPrefetch || AnimatedImage.hasMultipleFrames(data))
+    }
+
+    private func finishPooledRead(_ poolIndex: Int, id: Int, keeping data: Data?) {
+        releaseExtractor(poolIndex)
+        if let data { rememberRawData(id: id, data: data) }
     }
 
     /// ページ寸法: スプール済みならヘッダ読み、子は委譲。未スプールの書庫
@@ -1326,8 +1344,12 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
     /// エントリの宣言展開サイズが上限を超えるか。サイズ不明なら false(=通す)。
     /// 32bit の size(ofEntry:) ではなく 64bit の uncompressedSize(ofEntry:) を使う
     private func exceedsPerPageDecodeLimit(_ index: Int32) -> Bool {
-        guard let archive, archive.entryHasSize(index) else { return false }
-        return archive.uncompressedSize(ofEntry: index) > Self.perPageDecodeSizeLimit
+        guard let archive else { return false }
+        return Self.exceedsPerPageDecodeLimit(index, in: archive)
+    }
+
+    private static func exceedsPerPageDecodeLimit(_ index: Int32, in archive: any ArchiveEngine) -> Bool {
+        archive.entryHasSize(index) && archive.uncompressedSize(ofEntry: index) > perPageDecodeSizeLimit
     }
 
     private func pageContent(for entry: PageEntry) async throws -> PageContent {
@@ -1422,11 +1444,11 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
                         expectedEntryCount: expected)
                 } else if let sourceData {
                     grown = try ArchiveEntryExtractor(data: sourceData, password: password,
-                        expectedEntryCount: expected, engineKind: archiveEngineKind,
+                        expectedEntryCount: expected,
                         factory: engineFactory, poolSize: poolSize)
                 } else {
                     grown = try ArchiveEntryExtractor(url: url, password: password,
-                        expectedEntryCount: expected, engineKind: archiveEngineKind,
+                        expectedEntryCount: expected,
                         factory: engineFactory, poolSize: poolSize)
                 }
                 extractors.append(grown)
@@ -1543,10 +1565,7 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
     func applyMediaProfile(_ profile: MediaProfile) async {
         mediaProfile = profile
         mediaProfileApplied = true
-        let independent = if case .perEntry = parallelMode { true } else { false }
-        if !profile.shouldSpoolArchive(fileExtension: url.pathExtension, independentEntries: independent) {
-            pauseSpooling()
-        }
+        if !mediaProfileAllowsSpooling { pauseSpooling() }
         let childProfile = Self.nestedChildMediaProfile(from: profile)
         for child in children {
             guard mediaProfile == profile, !Task.isCancelled else { return }
@@ -1599,30 +1618,21 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
     /// 成功時に一覧と並列粒度を原子的に確定する(cooViewer-p2r1)。
     func checkAndSetPassword(_ password: String) async -> PasswordCheck {
         if archive == nil {
+            let input: ArchiveInput = if hasSyntheticURL, let sourceData {
+                .memory(sourceData, name: url.path)
+            } else {
+                .file(url, mapped: sourceData)
+            }
             let opened: OpenedArchive
             do {
-                if hasSyntheticURL, let data = sourceData {
-                    opened = try Self.open(
-                        data: data, name: url.path, nestingDepth: nestingDepth,
-                        preferredEngine: preferredEngine, factory: engineFactory,
-                        password: password)
-                } else {
-                    opened = try Self.open(
-                        url: url, mappedData: sourceData, nestingDepth: nestingDepth,
-                        preferredEngine: preferredEngine, factory: engineFactory,
-                        password: password)
-                }
+                opened = try Self.open(
+                    input, nestingDepth: nestingDepth, factory: engineFactory, password: password)
             } catch {
                 return PasswordCheck.classifyProbeFailure(error)
             }
-            let candidates = opened.enumerated.images.map { Int32($0.id) }
-                + opened.enumerated.candidates.map(\.index)
-            let safe = candidates.filter { index in
-                !(opened.archive.entryHasSize(index)
-                  && opened.archive.uncompressedSize(ofEntry: index) > Self.perPageDecodeSizeLimit)
-            }
-            let pool = safe.isEmpty ? candidates : safe
-            let probe = pool.first(where: { opened.archive.entryIsEncrypted($0) }) ?? pool.first
+            let probe = Self.passwordProbeEntry(
+                in: opened.archive, images: opened.enumerated.images,
+                candidates: opened.enumerated.candidates)
             opened.archive.setPassword(password)
             if let probe {
                 do {
@@ -1638,7 +1648,7 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
             self.comicInfoEntryIndex = opened.enumerated.comicInfo
             self.parallelMode = Self.computeParallelMode(
                 archive: opened.archive, images: opened.enumerated.images,
-                fileExtension: hasSyntheticURL ? (url.path as NSString).pathExtension : url.pathExtension)
+                fileExtension: input.fileExtension)
             collectionDemand = nil
             self.password = password
             self.primaryHasDecodedState = probe != nil
@@ -1652,16 +1662,7 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
             return .accepted
         }
         guard let archive else { return .rejected }
-        // プローブは「暗号化されているエントリ」を優先する。旧実装相当の
-        // 「先頭エントリで検証」(仕様書 §4.1.3)だと、先頭が非暗号化の混在
-        // 書庫で任意のパスワードが「成功」してしまい、保存パスワードの
-        // 自動試行では誤値が無音で確定・永続化される(設計書 §2.4 の強化点)
-        // zip 爆弾対策: 保存パスワードの自動試行では無人でプローブ展開が走る
-        // ため、宣言サイズが上限内のエントリを優先する(全滅時のみ従来どおり)
-        let candidates = outerImages.map { Int32($0.id) } + nestedCandidates.map(\.index)
-        let safe = candidates.filter { !exceedsPerPageDecodeLimit($0) }
-        let pool = safe.isEmpty ? candidates : safe
-        let probe = pool.first(where: { archive.entryIsEncrypted($0) }) ?? pool.first
+        let probe = Self.passwordProbeEntry(in: archive, images: outerImages, candidates: nestedCandidates)
         // 画像も書庫/PDF もない書庫は検証しようがない(=本としては空)。
         // 拒否すると正しいパスワードでも「試行超過」になってしまうため通す
         guard let probe else { recentRawData.removeAll(); return .accepted }
@@ -1679,6 +1680,21 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         // ネストした子の解除でも再利用できるよう記録する
         await unlocker.addKnown(password)
         return .accepted
+    }
+
+    /// パスワードの検証で展開を試すエントリ。
+    /// 「暗号化されているエントリ」を優先する。旧実装相当の
+    /// 「先頭エントリで検証」(仕様書 §4.1.3)だと、先頭が非暗号化の混在
+    /// 書庫で任意のパスワードが「成功」してしまい、保存パスワードの
+    /// 自動試行では誤値が無音で確定・永続化される(設計書 §2.4 の強化点)
+    /// zip 爆弾対策: 保存パスワードの自動試行では無人でプローブ展開が走る
+    /// ため、宣言サイズが上限内のエントリを優先する(全滅時のみ従来どおり)
+    private static func passwordProbeEntry(in archive: any ArchiveEngine, images: [PageEntry],
+                                           candidates nested: [(index: Int32, path: String)]) -> Int32? {
+        let candidates = images.map { Int32($0.id) } + nested.map(\.index)
+        let safe = candidates.filter { !exceedsPerPageDecodeLimit($0, in: archive) }
+        let pool = safe.isEmpty ? candidates : safe
+        return pool.first(where: { archive.entryIsEncrypted($0) }) ?? pool.first
     }
 
     // MARK: - スプール
@@ -1701,17 +1717,20 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         return budgetForSpoolStart(sizeLimit: sizeLimit) != nil
     }
 
-    private func budgetForSpoolStart(sizeLimit: Int64, reclaimForDisplay: Bool = false) -> Int64? {
-        guard let archive else { return nil }
+    /// 置き場所の速度・高度設定・書庫の構造から決まる、この書庫をスプールしてよいか。
+    private var mediaProfileAllowsSpooling: Bool {
         let independent = if case .perEntry = parallelMode { true } else { false }
-        guard mediaProfile.shouldSpoolArchive(fileExtension: url.pathExtension, independentEntries: independent) else { return nil }
+        return mediaProfile.shouldSpoolArchive(fileExtension: url.pathExtension, independentEntries: independent)
+    }
+
+    private func budgetForSpoolStart(sizeLimit: Int64, reclaimForDisplay: Bool = false) -> Int64? {
+        guard let archive, mediaProfileAllowsSpooling else { return nil }
         let pending = outerImages.filter { !spooledIDs.contains($0.id) && !skippedSpoolIDs.contains($0.id) && !exceedsPerPageDecodeLimit(Int32($0.id)) }
         let cursor = if case .serial = parallelMode { primaryCursor ?? spoolWorkerCursor ?? 0 } else { 0 }
         guard let first = pending.first(where: { $0.id >= cursor }) ?? pending.first else { return nil }
         let index = Int32(first.id)
-        let encrypted = spoolEncrypted || headerLocked || archive.isEncrypted() || password != nil || contentIsSensitive
         let declaredMinimum: Int64 = archive.entryHasSize(index)
-            ? max(0, archive.uncompressedSize(ofEntry: index)) + (encrypted ? 28 : 0) : 64 << 20
+            ? max(0, archive.uncompressedSize(ofEntry: index)) + (spoolWouldEncrypt ? Self.spoolSealOverhead : 0) : 64 << 20
         let minimum = if let refusedSharedWrite, refusedSharedWrite.id == first.id {
             max(declaredMinimum, refusedSharedWrite.bytes)
         } else { declaredMinimum }
@@ -1753,6 +1772,18 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
             return true
         }
         guard nestedSpoolPool?.writerIsBusy(for: self) != true else { return false }
+        // 開始できないと分かっている本に、対話枠を一瞬でも持たせない。その間に枠を求めた別の本が
+        // 取得に失敗し、自分の背景走査を止めてしまう。高速ローカルの zip の合本では表示のたびに
+        // ここを通る(設計書 §5、cooViewer-b4xr.9)。稼働中と予算不足は止め方や回収を伴うため、従来の経路で判定する。
+        if case .running = spoolState {} else {
+            guard archive != nil, !outerImages.isEmpty, !assemblyLifetime.withLock({ $0.abandoned }) else { return false }
+            let finished = if case .finished = spoolState { true } else { false }
+            if finished || !mediaProfileAllowsSpooling {
+                // beginSpooling が断る場合と同じく、上限だけは後の開始へ引き継ぐ。
+                updateSpoolLimit(sizeLimit)
+                return false
+            }
+        }
         let generation = spoolGeneration
         let limitRevision = spoolLimitRevision
         let gate = Self.testingInteractiveSpoolGate ?? Self.interactiveSpoolGate
@@ -1873,7 +1904,13 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
                         let outcome = await worker.extract(Int32(id), key: key, to: file, byteLimit: remaining, pool: pool)
                         guard await self?.didSpool(id, outcome: outcome, generation: generation, directory: file.deletingLastPathComponent()) == true else { break spoolLoop }
                     case .primary:
-                        guard await self?.spoolPrimary(id, generation: generation) == true else { break spoolLoop }
+                        // 読み取りと復号は主書庫を所有する actor の上で行い、封印と書き込みは外で行う(cooViewer-b4xr.9)。
+                        guard let read = await self?.readPrimaryForSpool(id, generation: generation) else { break spoolLoop }
+                        let outcome = if let data = read.data {
+                            ArchiveSpoolWorker.store(data, key: read.key, to: read.fileURL,
+                                                     byteLimit: read.remaining, pool: pool)
+                        } else { SpoolOutcome.skipped }
+                        guard await self?.didSpool(id, outcome: outcome, generation: generation, directory: read.fileURL.deletingLastPathComponent()) == true else { break spoolLoop }
                     }
                     await Task.yield()
                 }
@@ -1906,7 +1943,7 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         } else {
             spoolWorker = nil
             spoolWorkerCursor = nil
-            // 並列モード(perEntry / byGroup)は余計な reopen をせず spoolPrimary で進める。
+            // 並列モード(perEntry / byGroup)は余計な reopen をせず、主書庫で読んで進める。
             if case .serial = parallelMode, let engine = archive.reopened() {
                 if let primaryCursor, primaryCursor > 0 {
                     // 位置付きの実体を移し、主 actor には独立した新しい実体だけを残す。
@@ -1946,7 +1983,7 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
             let size = archive?.uncompressedSize(ofEntry: index) ?? .max
             let skipped = exceedsPerPageDecodeLimit(index)
             let known = (archive?.entryHasSize(index) ?? false) && size >= 0
-            let cost = skipped || !known ? 0 : size + (spoolEncrypted ? 28 : 0)
+            let cost = skipped || !known ? 0 : size + (spoolEncrypted ? Self.spoolSealOverhead : 0)
             let sum = spoolCosts.last!.addingReportingOverflow(cost)
             spoolCosts.append(sum.overflow ? .max : sum.partialValue)
             spoolUnknownCosts.append(spoolUnknownCosts.last! + (!skipped && (!known || sum.overflow) ? 1 : 0))
@@ -1956,11 +1993,16 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
     private func spoolWillReach(_ id: Int) -> Bool {
         guard let offset = spoolOrderOffsets[id], offset >= spoolOrderPosition,
               !(spoolOrderPosition < spoolTailCount && offset >= spoolTailCount),
-              !skippedSpoolIDs.contains(id), !exceedsPerPageDecodeLimit(Int32(id)),
+              !skippedSpoolIDs.contains(id), !exceedsPerPageDecodeLimit(Int32(id)) else { return false }
+        return spoolOrderFits(through: offset)
+    }
+
+    /// 現在位置からこの位置までの宣言サイズの合計が残予算に収まるか。途中に未知サイズがあれば
+    /// 届くと見込めないので false。走査が末尾・先頭のどちらにいるかは呼び出し側が確かめる。
+    private func spoolOrderFits(through offset: Int) -> Bool {
+        guard spoolCosts.indices.contains(offset + 1), spoolCosts.indices.contains(spoolOrderPosition),
               spoolUnknownCosts[offset + 1] == spoolUnknownCosts[spoolOrderPosition] else { return false }
-        let cost = spoolCosts[offset + 1] - spoolCosts[spoolOrderPosition]
-        let remaining = max(0, min(spoolBudget, diskSpoolLimit ?? spoolBudget) - spooledBytes)
-        return cost <= remaining
+        return spoolCosts[offset + 1] - spoolCosts[spoolOrderPosition] <= spoolRemaining
     }
 
     private enum SpoolStep: Sendable {
@@ -1986,8 +2028,8 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
             diskSpoolLimit = SpoolSpacePolicy.totalBudget(sizeLimit: spoolSizeLimit)
             lastSpaceCheckBytes = spooledBytes
         }
-        let remaining = max(0, min(spoolBudget, diskSpoolLimit ?? spoolBudget) - spooledBytes)
-        let overhead: Int64 = spoolEncrypted ? 28 : 0
+        let remaining = spoolRemaining
+        let overhead: Int64 = spoolEncrypted ? Self.spoolSealOverhead : 0
         guard spoolEntryFits(id, remaining: remaining) else { return .budget }
         if let pool = nestedSpoolPool, !spoolEntryFits(id, remaining: pool.available) {
             return .budget
@@ -2010,12 +2052,26 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
     private var lastSpaceCheckBytes: Int64 = 0
     private var diskSpoolLimit: Int64?
 
+    /// いまの予算と、途中で測り直した空き容量の小さい方から、保存済みの分を引いた残り。
+    private var spoolRemaining: Int64 {
+        max(0, min(spoolBudget, diskSpoolLimit ?? spoolBudget) - spooledBytes)
+    }
+
+    /// 封印(AES-GCM の combined 形式)で増えるバイト数。nonce 12 + タグ 16。
+    private static let spoolSealOverhead: Int64 = 28
+
+    /// いま新しく始めるスプールを暗号化することになるか。開始前の見積もりに使い、
+    /// 実際の値は beginSpooling がディレクトリを作るときに spoolEncrypted へ確定する。
+    private var spoolWouldEncrypt: Bool {
+        spoolEncrypted || headerLocked || (archive?.isEncrypted() ?? false) || password != nil || contentIsSensitive
+    }
+
     /// 宣言サイズのあるエントリが残予算に収まるか。未知サイズは書き込み時の上限で止める。
     private func spoolEntryFits(_ id: Int, remaining: Int64) -> Bool {
         if let refusedSharedWrite, refusedSharedWrite.id == id, refusedSharedWrite.bytes > remaining { return false }
         guard let archive, archive.entryHasSize(Int32(id)) else { return true }
         let size = archive.uncompressedSize(ofEntry: Int32(id))
-        let overhead: Int64 = spoolEncrypted ? 28 : 0
+        let overhead: Int64 = spoolEncrypted ? Self.spoolSealOverhead : 0
         return size >= 0 && remaining >= overhead && size <= remaining - overhead
     }
 
@@ -2029,8 +2085,7 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
            !assemblyLifetime.withLock({ $0.abandoned }), spoolDirectory != nil,
            spoolOrder.indices.contains(spoolOrderPosition) {
             let id = spoolOrder[spoolOrderPosition]
-            let remaining = max(0, min(spoolBudget, diskSpoolLimit ?? spoolBudget) - spooledBytes)
-            let available = min(remaining, nestedSpoolPool?.available ?? .max)
+            let available = min(spoolRemaining, nestedSpoolPool?.available ?? .max)
             if spoolEntryFits(id, remaining: available) { return Array(spoolOrder[spoolOrderPosition...]) }
         }
         finishSpooling(generation, keepWorkerForResume: budgetStopped)
@@ -2040,18 +2095,27 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         return nil
     }
 
-    private func spoolPrimary(_ id: Int, generation: UUID) -> Bool {
-        guard generation == spoolGeneration, !Task.isCancelled, let directory = spoolDirectory else { return false }
-        let outcome: SpoolOutcome
-        if let data = primaryContents(ofEntry: Int32(id)) {
-            outcome = ArchiveSpoolWorker.store(data, key: spoolEncrypted ? spoolKey : nil,
-                to: directory.appendingPathComponent(String(id), isDirectory: false),
-                byteLimit: max(0, min(spoolBudget, diskSpoolLimit ?? spoolBudget) - spooledBytes), pool: nestedSpoolPool)
-        } else { outcome = .skipped }
-        return didSpool(id, outcome: outcome, generation: generation, directory: directory)
+    /// 主書庫で読んだ 1 エントリと、actor の外でそれを書くのに要る値。data が nil なら展開できなかった。
+    private struct PrimarySpoolRead: Sendable {
+        let data: Data?
+        let key: SymmetricKey?
+        let fileURL: URL
+        let remaining: Int64
+    }
+
+    /// 主書庫の復号位置は actor が所有するため、読み取りと復号の間は従来どおり actor を占有する。
+    /// 続く封印と書き込みの間だけ表示の要求に応えられる(設計書 §5、cooViewer-b4xr.9)。
+    private func readPrimaryForSpool(_ id: Int, generation: UUID) -> PrimarySpoolRead? {
+        guard generation == spoolGeneration, !Task.isCancelled, let directory = spoolDirectory else { return nil }
+        let data = primaryContents(ofEntry: Int32(id))
+        pageBeingSpooled = data.map { (id, $0) }
+        return PrimarySpoolRead(data: data, key: spoolEncrypted ? spoolKey : nil,
+                                fileURL: directory.appendingPathComponent(String(id), isDirectory: false),
+                                remaining: spoolRemaining)
     }
 
     private func didSpool(_ id: Int, outcome: SpoolOutcome, generation: UUID, directory: URL) -> Bool {
+        if pageBeingSpooled?.id == id { pageBeingSpooled = nil }
         // pause と atomic write 完了が競争しても、同じディレクトリの実バイトを台帳から落とさない。
         // discard 後の古い結果だけは、新しいスプールへ書き戻さない(設計書 §5)。
         guard directory == spoolDirectory else { return false }
@@ -2131,6 +2195,7 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         collectionDemand = nil
         spooledBytes = 0
         spoolReservation.withLock { $0.bytes = 0; $0.finished = false }
+        pageBeingSpooled = nil
         recentRawData.removeAll()
         spoolState = .idle
         // 取消し直前の atomic write も終わってからディレクトリを消す(設計書 §5)。
@@ -2226,21 +2291,13 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
             // 枠待ち、または背景スプールが枠取得後に markSpoolingActive へ到達する前の隙間では
             // 待機票を登録できないため、主展開へ進まず予算内の先読みを断る(CV5-1、cooViewer-1cxx)。
             if !spoolIsActive && (!ownsGate || !spoolInteractive) && spoolWillReach(id) { return true }
+            // 末尾走査の後で、先頭部分のこの位置まで予算内に届くなら断る。
             guard spoolOrderPosition < spoolTailCount,
                   let offset = spoolOrderOffsets[id], offset >= spoolTailCount else { return false }
-            return spoolWillReachAfterTail(offset)
+            return spoolOrderFits(through: offset)
         case .paused, .finished:
             return false
         }
-    }
-
-    /// 末尾走査の後で先頭部分のこの位置まで予算内に届くか(spoolWillReach の末尾条件を除いた判定)。
-    private func spoolWillReachAfterTail(_ offset: Int) -> Bool {
-        guard spoolCosts.indices.contains(offset + 1), spoolCosts.indices.contains(spoolOrderPosition),
-              spoolUnknownCosts[offset + 1] == spoolUnknownCosts[spoolOrderPosition] else { return false }
-        let cost = spoolCosts[offset + 1] - spoolCosts[spoolOrderPosition]
-        let remaining = max(0, min(spoolBudget, diskSpoolLimit ?? spoolBudget) - spooledBytes)
-        return cost <= remaining
     }
 
     private struct SpoolDemand {
@@ -2256,7 +2313,7 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         let size = archive.uncompressedSize(ofEntry: index)
         guard size >= 0 else { return nil }
         // 1冊のエントリ数は nestedIDStride 未満、各ページは perPageDecodeSizeLimit 以下。
-        return size > Self.perPageDecodeSizeLimit ? 0 : size + (encrypted ? 28 : 0)
+        return size > Self.perPageDecodeSizeLimit ? 0 : size + (encrypted ? Self.spoolSealOverhead : 0)
     }
 
     private func recordSpoolDemand(_ id: Int, actual: Int64) {
@@ -2272,8 +2329,8 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
     /// 初回だけ全件を数え、保存や除外のたびに実サイズで更新する。表示通知からは定数時間で参照する。
     func totalSpoolDemand() -> Int64? {
         if let collectionDemand { return collectionDemand.total }
-        guard let archive else { return 0 }
-        let encrypted = spoolEncrypted || headerLocked || archive.isEncrypted() || password != nil || contentIsSensitive
+        guard archive != nil else { return 0 }
+        let encrypted = spoolWouldEncrypt
         var demand = SpoolDemand(knownBytes: spooledBytes)
         for entry in outerImages where !spooledIDs.contains(entry.id) && !skippedSpoolIDs.contains(entry.id) {
             if let size = declaredSpoolBytes(entry.id, encrypted: encrypted) { demand.knownBytes += size }
@@ -2308,6 +2365,7 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
     }
 
     private func spooledData(for id: Int) -> Data? {
+        if let pageBeingSpooled, pageBeingSpooled.id == id { return pageBeingSpooled.data }
         guard spooledIDs.contains(id), let directory = spoolDirectory else { return nil }
         // スプールファイルは書き切り後は不変(アプリ所有)なのでマップ読みが安全。
         // 大きなページのコピーを 1 回分省く
@@ -2327,6 +2385,9 @@ actor ArchiveEntryExtractor {
 
     /// 複製した reader も件数を照合する。拒否されたプローブが主 reader のパスワードを変えても、
     /// 展開係には受理済みの値を渡す従来の生成経路に揃える(設計書 §2.4、§5)。
+    /// expectedEntryCount: メイン書庫のエントリ数。開いた後にファイルが
+    /// 差し替えられていた場合に、一覧と食い違う内容を展開しないための検証
+    /// (エントリ数が同じ差し替えまでは検出しない割り切り。PDF 側と同じ)
     init(archive: sending any ArchiveEngine, password: String?, expectedEntryCount: Int32) throws {
         if let password { archive.setPassword(password) }
         guard archive.numberOfEntries() == expectedEntryCount else {
@@ -2335,34 +2396,23 @@ actor ArchiveEntryExtractor {
         self.archive = archive
     }
 
-    /// expectedEntryCount: メイン書庫のエントリ数。開いた後にファイルが
-    /// 差し替えられていた場合に、一覧と食い違う内容を展開しないための検証
-    /// (エントリ数が同じ差し替えまでは検出しない割り切り。PDF 側と同じ)
     init(url: URL, password: String?, expectedEntryCount: Int32,
-         engineKind: ArchiveEngineKind, factory: ArchiveEngineFactory, poolSize: Int) throws {
+         factory: ArchiveEngineFactory, poolSize: Int) throws {
         guard let archive = try factory.openFileWithPassword(
-            engineKind, url.path, .extractor(poolSize: poolSize), password) else {
+            url.path, .extractor(poolSize: poolSize), password) else {
             throw KaitoError.malformed("extractor open failed")
         }
-        if let password { archive.setPassword(password) }
-        guard archive.numberOfEntries() == expectedEntryCount else {
-            throw KaitoError.malformed("extractor entry count changed")
-        }
-        self.archive = archive
+        try self.init(archive: archive, password: password, expectedEntryCount: expectedEntryCount)
     }
 
     /// メモリ背景版。平文を disk に置かず、共有 NSData から独立した係を作る。
     init(data: Data, password: String?, expectedEntryCount: Int32,
-         engineKind: ArchiveEngineKind, factory: ArchiveEngineFactory, poolSize: Int) throws {
+         factory: ArchiveEngineFactory, poolSize: Int) throws {
         guard let archive = try factory.openDataWithPassword(
-            engineKind, data, .extractor(poolSize: poolSize), password) else {
+            data, .extractor(poolSize: poolSize), password) else {
             throw KaitoError.malformed("extractor open failed")
         }
-        if let password { archive.setPassword(password) }
-        guard archive.numberOfEntries() == expectedEntryCount else {
-            throw KaitoError.malformed("extractor entry count changed")
-        }
-        self.archive = archive
+        try self.init(archive: archive, password: password, expectedEntryCount: expectedEntryCount)
     }
 
     func contents(ofEntry index: Int32) -> Data? {

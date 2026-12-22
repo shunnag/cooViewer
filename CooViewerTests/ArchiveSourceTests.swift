@@ -126,13 +126,13 @@ final class ArchiveSourceTests: XCTestCase {
         for power in powerStates {
             let roles = OSAllocatedUnfairLock(initialState: [ArchiveReaderRole]())
             let factory = ArchiveEngineFactory(
-                openFile: { kind, path, role in
+                openFile: { path, role in
                     roles.withLock { $0.append(role) }
-                    return try ArchiveEngineFactory.live.openFile(kind, path, role)
+                    return try ArchiveEngineFactory.live.openFile(path, role)
                 },
-                openData: { kind, data, role in
+                openData: { data, role in
                     roles.withLock { $0.append(role) }
-                    return try ArchiveEngineFactory.live.openData(kind, data, role)
+                    return try ArchiveEngineFactory.live.openData(data, role)
                 })
             let sources = [
                 try ArchiveSource(url: url, engineFactory: factory, powerState: power),
@@ -176,8 +176,8 @@ final class ArchiveSourceTests: XCTestCase {
         defer { for _ in 0..<normalCount { release.signal() } }
         let factory = ArchiveEngineFactory(
             openFile: ArchiveEngineFactory.live.openFile,
-            openData: { kind, data, role in
-                guard let engine = try ArchiveEngineFactory.live.openData(kind, data, role) else { return nil }
+            openData: { data, role in
+                guard let engine = try ArchiveEngineFactory.live.openData(data, role) else { return nil }
                 // 生成窓口で係の使用を計測し、電力変更時の貸し出しを検証する(設計書 §5)。
                 guard case .extractor = role else { return PoolTestArchiveEngine(engine: engine) }
                 let id = opens.withLock { $0 += 1; return $0 }
@@ -240,13 +240,13 @@ final class ArchiveSourceTests: XCTestCase {
         XCTAssertFalse(ArchiveSource.shouldMemoryMap(url: fileURL))
         let calls = OSAllocatedUnfairLock(initialState: [String]())
         let factory = ArchiveEngineFactory(
-            openFile: { kind, path, role in
+            openFile: { path, role in
                 calls.withLock { $0.append("file") }
-                return try ArchiveEngineFactory.live.openFile(kind, path, role)
+                return try ArchiveEngineFactory.live.openFile(path, role)
             },
-            openData: { kind, data, role in
+            openData: { data, role in
                 calls.withLock { $0.append("data") }
-                return try ArchiveEngineFactory.live.openData(kind, data, role)
+                return try ArchiveEngineFactory.live.openData(data, role)
             })
         for route in 0..<3 {
             ArchiveEngineDiagnostics.resetForTesting()
@@ -283,10 +283,10 @@ final class ArchiveSourceTests: XCTestCase {
         let opens = OSAllocatedUnfairLock(initialState: 0)
         let factory = ArchiveEngineFactory(
             openFile: ArchiveEngineFactory.live.openFile,
-            openData: { kind, data, role in
+            openData: { data, role in
                 let ordinal = opens.withLock { $0 += 1; return $0 }
                 guard ordinal == 1 else { return nil }
-                guard let engine = try ArchiveEngineFactory.live.openData(kind, data, role) else { return nil }
+                guard let engine = try ArchiveEngineFactory.live.openData(data, role) else { return nil }
                 return PoolTestArchiveEngine(engine: engine)
             })
         let source = try ArchiveSource(url: url, engineFactory: factory)
@@ -328,10 +328,10 @@ final class ArchiveSourceTests: XCTestCase {
         ])
         let opens = OSAllocatedUnfairLock(initialState: 0)
         let factory = ArchiveEngineFactory(openFile: ArchiveEngineFactory.live.openFile,
-            openData: { kind, data, role in
+            openData: { data, role in
                 let ordinal = opens.withLock { $0 += 1; return $0 }
                 if ordinal == 2 { throw KaitoError.io(EMFILE) }
-                guard let engine = try ArchiveEngineFactory.live.openData(kind, data, role) else { return nil }
+                guard let engine = try ArchiveEngineFactory.live.openData(data, role) else { return nil }
                 return PoolTestArchiveEngine(engine: engine)
             })
         let source = try ArchiveSource(url: url, engineFactory: factory)
@@ -351,10 +351,10 @@ final class ArchiveSourceTests: XCTestCase {
         let opens = OSAllocatedUnfairLock(initialState: 0)
         let factory = ArchiveEngineFactory(
             openFile: ArchiveEngineFactory.live.openFile,
-            openData: { kind, data, role in
+            openData: { data, role in
                 let ordinal = opens.withLock { $0 += 1; return $0 }
                 if ordinal == 2 { withUnsafeCurrentTask { $0?.cancel() } }
-                guard let engine = try ArchiveEngineFactory.live.openData(kind, data, role) else { return nil }
+                guard let engine = try ArchiveEngineFactory.live.openData(data, role) else { return nil }
                 return PoolTestArchiveEngine(engine: engine)
             })
         let source = try ArchiveSource(url: url, engineFactory: factory)
@@ -385,7 +385,7 @@ final class ArchiveSourceTests: XCTestCase {
         let opens = OSAllocatedUnfairLock(initialState: 0)
         let factory = ArchiveEngineFactory(
             openFile: ArchiveEngineFactory.live.openFile,
-            openData: { kind, data, role in
+            openData: { data, role in
                 let ordinal = opens.withLock { $0 += 1; return $0 }
                 if ordinal == 3, resourceFailure {
                     cancelledOpen.fulfill()
@@ -396,7 +396,7 @@ final class ArchiveSourceTests: XCTestCase {
                 if ordinal == 3 { withUnsafeCurrentTask { $0?.cancel() } }
                 let engine: (any ArchiveEngine)?
                 do {
-                    engine = try ArchiveEngineFactory.live.openData(kind, data, role)
+                    engine = try ArchiveEngineFactory.live.openData(data, role)
                 } catch {
                     if ordinal == 3 {
                         XCTAssertTrue(Task.isCancelled)
@@ -1714,6 +1714,144 @@ final class ArchiveSourceTests: XCTestCase {
         }
     }
 
+    /// 主展開のスプールは、封印と書き込みの間 actor を占有しない(設計書 §5、cooViewer-b4xr.9)。
+    /// 書き込み中のページは読み終えたデータで応え、低速媒体や solid の先頭から読み直さない。
+    func testPrimarySpoolWriteLeavesActorResponsiveAndServesThePageBeingWritten() async throws {
+        let modes: [(String, [Int32])] = [("perEntry", [-1, -1]), ("byGroup", [0, 0, 1, 1]), ("serial", [0, 0])]
+        for (mode, groups) in modes {
+            let probe = SpoolEngineProbe(canReopen: false)
+            let source = try Self.spoolSource(groups: groups, probe: probe)
+            let granularity = await source.parallelGranularityForTesting
+            XCTAssertEqual(granularity, mode)
+            let pages = try await source.entries()
+            let writing = expectation(description: "最初の書き込みの直前で止める: \(mode)")
+            let answered = expectation(description: "書き込み中も actor が応える: \(mode)")
+            let served = expectation(description: "書き込み中のページを返す: \(mode)")
+            let release = DispatchSemaphore(value: 0)
+            defer { release.signal() }
+            let first = OSAllocatedUnfairLock(initialState: true)
+            await ArchiveSpoolWorker.$testingBeforeStore.withValue({
+                guard first.withLock({ isFirst in let was = isFirst; isFirst = false; return was }) else { return }
+                writing.fulfill()
+                _ = release.wait(timeout: .now() + 10)
+            }) { _ = await source.beginSpooling(sizeLimit: 1 << 30) }
+            await fulfillment(of: [writing], timeout: 3)
+            let stats = Task {
+                let stats = await source.spoolStats()
+                answered.fulfill()
+                return stats
+            }
+            let page = Task {
+                let data = await source.imageData(for: pages[0])
+                served.fulfill()
+                return data
+            }
+            await fulfillment(of: [answered, served], timeout: 3)
+            XCTAssertEqual(probe.state.withLock { $0.primaryReads }, [0], "書き込み中のページを読み直さない: \(mode)")
+            release.signal()
+            let during = await stats.value
+            XCTAssertEqual(during.spooled, 0, mode)
+            XCTAssertTrue(during.active, mode)
+            let data = await page.value
+            XCTAssertEqual(data, probe.data, mode)
+            await source.waitForSpoolCompletion()
+            let final = await source.spoolStats()
+            XCTAssertEqual(final.spooled, groups.count, mode)
+            XCTAssertEqual(probe.state.withLock { $0.primaryReads }, groups.indices.map { Int32($0) }, mode)
+        }
+    }
+
+    /// 書き込み中に破棄した結果は台帳にもメモリにも残さない。
+    func testDiscardDuringPrimarySpoolWriteDropsThePage() async throws {
+        let probe = SpoolEngineProbe()
+        let source = try Self.spoolSource(groups: [-1, -1], probe: probe)
+        let pages = try await source.entries()
+        let writing = expectation(description: "最初の書き込みの直前で止める")
+        writing.assertForOverFulfill = false
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        await ArchiveSpoolWorker.$testingBeforeStore.withValue({
+            writing.fulfill()
+            _ = release.wait(timeout: .now() + 10)
+        }) { _ = await source.beginSpooling(sizeLimit: 1 << 30) }
+        await fulfillment(of: [writing], timeout: 3)
+        let assigned = await source.spoolDirectoryForTesting
+        let directory = try XCTUnwrap(assigned)
+        let discard = Task { await source.discardSpool() }
+        let deadline = ContinuousClock.now + .seconds(3)
+        while await source.spoolDirectoryForTesting != nil, ContinuousClock.now < deadline { await Task.yield() }
+        let detached = await source.spoolDirectoryForTesting
+        XCTAssertNil(detached, "書き込みを待たずに破棄を受け付ける")
+        release.signal()
+        await discard.value
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
+        let stats = await source.spoolStats()
+        XCTAssertEqual(stats, .init(spooled: 0, total: 2, bytes: 0, active: false, paused: false))
+        let data = await source.imageData(for: pages[0])
+        XCTAssertEqual(data, probe.data)
+        XCTAssertEqual(probe.state.withLock { $0.primaryReads }, [0, 0], "破棄した本の控えを返さない")
+    }
+
+    /// 書き終えた後の一時停止は、そのページを台帳に残してメモリの控えだけを手放す(設計書 §5、cooViewer-b4xr.9)。
+    func testPauseAfterPrimarySpoolWriteKeepsTheFileAndDropsTheMemoryCopy() async throws {
+        let probe = SpoolEngineProbe()
+        let source = try Self.spoolSource(groups: [-1, -1], probe: probe)
+        let pages = try await source.entries()
+        let writing = expectation(description: "最初の書き込みの直前で止める")
+        writing.assertForOverFulfill = false
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        await ArchiveSpoolWorker.$testingBeforeStore.withValue({
+            writing.fulfill()
+            _ = release.wait(timeout: .now() + 10)
+        }) { _ = await source.beginSpooling(sizeLimit: 1 << 30) }
+        await fulfillment(of: [writing], timeout: 3)
+        let assigned = await source.spoolDirectoryForTesting
+        let file = try XCTUnwrap(assigned).appendingPathComponent("0")
+        let written = await source.pauseOnceWritten(file, resuming: release)
+        XCTAssertTrue(written)
+        await source.waitForSpoolCompletion()
+        let stats = await source.spoolStats()
+        XCTAssertEqual(stats, .init(spooled: 1, total: 2, bytes: Int64(probe.data.count), active: false, paused: true))
+        XCTAssertEqual(source.reservedSpoolBytes, Int64(probe.data.count))
+        // ファイルだけを差し替え、控えではなく保存済みのファイルから返ることを見る。
+        let replaced = Data("保存済み".utf8)
+        try replaced.write(to: file)
+        let data = await source.imageData(for: pages[0])
+        XCTAssertEqual(data, replaced)
+        XCTAssertEqual(probe.state.withLock { $0.primaryReads }, [0])
+    }
+
+    /// 書き込みに失敗したページは、台帳・メモリの控え・共有予算のどれにも残さない。
+    func testFailedPrimarySpoolWriteLeavesNoRecordAndReturnsItsBudget() async throws {
+        let probe = SpoolEngineProbe()
+        let pool = NestedArchiveSpoolPool()
+        pool.configure(limit: 1 << 20)
+        let source = try Self.spoolSource(groups: [-1, -1], probe: probe, pool: pool)
+        let pages = try await source.entries()
+        let writing = expectation(description: "最初の書き込みの直前で止める")
+        writing.assertForOverFulfill = false
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        await ArchiveSpoolWorker.$testingBeforeStore.withValue({
+            writing.fulfill()
+            _ = release.wait(timeout: .now() + 10)
+        }) { _ = await source.beginSpooling(sizeLimit: 1 << 30) }
+        await fulfillment(of: [writing], timeout: 3)
+        let assigned = await source.spoolDirectoryForTesting
+        // 書き込み先を消し、atomic write を必ず失敗させる。
+        try FileManager.default.removeItem(at: XCTUnwrap(assigned))
+        release.signal()
+        await source.waitForSpoolCompletion()
+        let stats = await source.spoolStats()
+        XCTAssertEqual(stats, .init(spooled: 0, total: 2, bytes: 0, active: false, paused: true))
+        XCTAssertEqual(source.reservedSpoolBytes, 0)
+        XCTAssertEqual(pool.available, 1 << 20)
+        let data = await source.imageData(for: pages[0])
+        XCTAssertEqual(data, probe.data)
+        XCTAssertEqual(probe.state.withLock { $0.primaryReads }, [0, 0], "控えが残っていれば読み直さない")
+    }
+
     func testAbandoningAssemblyCancelsSpoolAndReleasesEngine() async throws {
         let started = expectation(description: "取消し前のスプールを開始")
         let release = DispatchSemaphore(value: 0)
@@ -1774,13 +1912,14 @@ final class ArchiveSourceTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
     }
 
-    private static func spoolSource(groups: [Int32], probe: SpoolEngineProbe, sensitive: Bool = false) throws -> ArchiveSource {
+    private static func spoolSource(groups: [Int32], probe: SpoolEngineProbe, sensitive: Bool = false,
+                                    pool: NestedArchiveSpoolPool? = nil) throws -> ArchiveSource {
         let factory = ArchiveEngineFactory(
-            openFile: { _, _, _ in SpoolTestArchiveEngine(groups: groups, probe: probe) },
-            openData: { _, _, _ in SpoolTestArchiveEngine(groups: groups, probe: probe) })
+            openFile: { _, _ in SpoolTestArchiveEngine(groups: groups, probe: probe) },
+            openData: { _, _ in SpoolTestArchiveEngine(groups: groups, probe: probe) })
         return try ArchiveSource(data: Data([0]), name: "spool.7z", nestingDepth: 0,
                                  unlocker: NestedUnlocker(), persistenceKey: .file(path: "/spool.7z"),
-                                 sensitive: sensitive, engineFactory: factory)
+                                 sensitive: sensitive, engineFactory: factory, nestedSpoolPool: pool)
     }
 
     func testNeverPolicyFirstDisplayCreatesNoSpoolDirectories() async throws {
@@ -2015,6 +2154,67 @@ final class ArchiveSourceTests: XCTestCase {
         }
     }
 
+    /// スプールを開始できない本の表示は対話枠に触れない(設計書 §5、cooViewer-b4xr.9)。一瞬でも枠を持つと、
+    /// その間に枠を求めた別の本が取得に失敗して自分の背景走査を止める。枠の actor を止めておき、
+    /// 触れれば戻れない状態で確かめる。
+    func testDisplayThatCannotStartASpoolNeverTouchesInteractiveGate() async throws {
+        let independent = try Self.spoolSource(groups: [-1, -1], probe: SpoolEngineProbe())
+        await independent.applyMediaProfile(MediaProfile(mediaClass: .fastLocal))
+        let empty = try Self.spoolSource(groups: [], probe: SpoolEngineProbe())
+        await empty.applyMediaProfile(MediaProfile(mediaClass: .network, spoolOverride: true))
+        let finished = try Self.spoolSource(groups: [0, 0], probe: SpoolEngineProbe())
+        await finished.applyMediaProfile(MediaProfile(mediaClass: .network, spoolOverride: true))
+        await ArchiveSource.$testingInteractiveSpoolGate.withValue(SourceReadGate(limit: 1)) {
+            _ = await finished.beginSpooling(sizeLimit: 1 << 30)
+        }
+        await finished.waitForSpoolCompletion()
+        XCTAssertTrue(finished.hasFinishedSpool)
+
+        for (name, source) in [("高速ローカルの独立エントリ", independent), ("直下画像なし", empty), ("完了済み", finished)] {
+            await source.configureSpooling(sizeLimit: 1 << 30)
+            let gate = SourceReadGate(limit: 2)
+            let held = expectation(description: "枠の actor を保留: \(name)")
+            let returned = expectation(description: "枠を待たずに戻る: \(name)")
+            let release = DispatchSemaphore(value: 0)
+            defer { release.signal() }
+            let holder = Task { await gate.holdForSpoolCompletionTest(entered: held, release: release) }
+            await fulfillment(of: [held], timeout: 3)
+            let display = Task {
+                let started = await ArchiveSource.$testingInteractiveSpoolGate.withValue(gate) {
+                    await source.beginSpoolingForDisplay(sizeLimit: 1 << 30)
+                }
+                returned.fulfill()
+                return started
+            }
+            await fulfillment(of: [returned], timeout: 3)
+            release.signal()
+            let started = await display.value
+            XCTAssertFalse(started, name)
+            let released = await holder.value
+            XCTAssertTrue(released, name)
+        }
+    }
+
+    /// 開始を断った表示の上限も、方針が変わった後の最初の表示へ引き継ぐ。
+    func testRejectedDisplaySpoolStillHandsOverItsLimit() async throws {
+        let probe = SpoolEngineProbe()
+        let source = try Self.spoolSource(groups: [0, 0, 0, 0], probe: probe)
+        try await ArchiveSource.$testingInteractiveSpoolGate.withValue(SourceReadGate(limit: 1)) {
+            await source.configureSpooling(sizeLimit: 1 << 30)
+            await source.applyMediaProfile(MediaProfile(mediaClass: .network, spoolOverride: false))
+            let pages = try await source.entries()
+            let started = await source.beginSpoolingForDisplay(sizeLimit: Int64(probe.data.count * 2))
+            XCTAssertFalse(started)
+            await source.applyMediaProfile(MediaProfile(mediaClass: .network, spoolOverride: true))
+            let data = await PageRequestIntent.$isDisplay.withValue(true) { await source.imageData(for: pages[0]) }
+            XCTAssertEqual(data, probe.data)
+            await source.waitForSpoolCompletion()
+        }
+        let stats = await source.spoolStats()
+        XCTAssertTrue(stats.paused)
+        XCTAssertEqual(stats.spooled, 2)
+    }
+
     func testRunningSpoolLargerLimitRefreshesPreviousDiskCeiling() async throws {
         let started = expectation(description: "空き容量を再評価した三枚目で停止")
         let release = DispatchSemaphore(value: 0)
@@ -2106,7 +2306,7 @@ final class ArchiveSourceTests: XCTestCase {
         for never in [false, true] {
             let parentProbe = SpoolEngineProbe(fileExtension: "7z", data: Data([1]))
             let childProbe = SpoolEngineProbe()
-            let factory = ArchiveEngineFactory(openFile: { _, _, _ in nil }, openData: { _, data, _ in
+            let factory = ArchiveEngineFactory(openFile: { _, _ in nil }, openData: { data, _ in
                 if data == Data([0]) { return SpoolTestArchiveEngine(groups: [0], probe: parentProbe) }
                 return SpoolTestArchiveEngine(groups: [0, 0, 0], probe: childProbe)
             })
@@ -2393,6 +2593,46 @@ final class NestedArchiveTests: XCTestCase {
         XCTAssertGreaterThan(image.width, 0)
     }
 
+    /// 復号の終わったページは、本の actor が別の同期展開で塞がっていてもそのまま返す(cooViewer-b4xr.9)。
+    /// 後片付け(復号状態の利用記録)のためだけに actor の空きを待たせない。
+    func testDecodedPageReturnsWhileTheBookActorIsBusy() async throws {
+        let reading = expectation(description: "子のページを展開中")
+        let releaseRead = DispatchSemaphore(value: 0)
+        let child = SpoolEngineProbe(beforePrimaryRead: { _ in
+            reading.fulfill()
+            _ = releaseRead.wait(timeout: .now() + 10)
+        })
+        let parent = SpoolEngineProbe(fileExtension: "7z", data: Data([1]))
+        let factory = ArchiveEngineFactory(openFile: { _, _ in nil }, openData: { data, _ in
+            data == Data([0]) ? SpoolTestArchiveEngine(groups: [0], probe: parent)
+                : SpoolTestArchiveEngine(groups: [-1], probe: child)
+        })
+        let source = try ArchiveSource(data: Data([0]), name: "outer.7z", nestingDepth: 0,
+                                       unlocker: NestedUnlocker(), persistenceKey: .file(path: "/busy-actor.7z"),
+                                       engineFactory: factory)
+        let pages = try await source.entries()
+        XCTAssertEqual(pages.count, 1)
+        let returned = expectation(description: "actor の空きを待たずにページを返す")
+        let display = Task {
+            let image = try await source.image(for: pages[0], maxPixelSize: nil)
+            returned.fulfill()
+            return image.width
+        }
+        await fulfillment(of: [reading], timeout: 3)
+        let held = expectation(description: "本の actor を塞ぐ")
+        let releaseActor = DispatchSemaphore(value: 0)
+        defer { releaseActor.signal(); releaseRead.signal() }
+        let holder = Task { await source.holdForPageReturnTest(entered: held, release: releaseActor) }
+        await fulfillment(of: [held], timeout: 3)
+        releaseRead.signal()
+        await fulfillment(of: [returned], timeout: 3)
+        releaseActor.signal()
+        let width = try await display.value
+        XCTAssertEqual(width, 4)
+        let released = await holder.value
+        XCTAssertTrue(released)
+    }
+
     func testSpoolCoversOnlyOuterImages() async throws {
         let png = TestFixtures.pngData(width: 10, height: 10)
         let inner = TestFixtures.storedZip(entries: [(Array("a.png".utf8), png)])
@@ -2464,8 +2704,6 @@ final class SpoolTestArchiveEngine: ArchiveEngine {
         self.isSpool = isSpool
         if isSpool { probe.state.withLock { $0.liveSpoolEngines += 1 } }
     }
-    init?(file path: String, role: ArchiveReaderRole) { return nil }
-    init?(data: Data, role: ArchiveReaderRole) { return nil }
 
     deinit {
         if isSpool {
@@ -2512,11 +2750,27 @@ final class SpoolTestArchiveEngine: ArchiveEngine {
     func isEncrypted() -> Bool { probe.encrypted }
     func setPassword(_ password: String) {}
     func solidGroup(ofEntry index: Int32) -> Int32 { groups[Int(index)] }
-    static var defaultZipLazyLocalHeaders: Bool { true }
-    static func setDefaultZipLazyLocalHeaders(_ enabled: Bool) {}
 }
 
 private extension ArchiveSource {
+    /// 長い主展開と同じく、actor を同期処理で塞いだままにする。
+    func holdForPageReturnTest(entered: XCTestExpectation, release: DispatchSemaphore) -> Bool {
+        entered.fulfill()
+        return release.wait(timeout: .now() + 10) == .success
+    }
+
+    /// 書き込みの完了から結果の登録までの隙間に一時停止を入れる。登録は actor を待つため、塞いだまま進めれば順序は必ずこうなる。
+    func pauseOnceWritten(_ file: URL, resuming writer: DispatchSemaphore) -> Bool {
+        writer.signal()
+        let deadline = ContinuousClock.now + .seconds(10)
+        while !FileManager.default.fileExists(atPath: file.path) {
+            guard ContinuousClock.now < deadline else { return false }
+            sched_yield()
+        }
+        pauseSpooling()
+        return true
+    }
+
     /// 開始直後の観測を同じ actor 呼出し内で行い、短い ZIP の完了競合を避ける。
     func startSpoolingAndReadStats() -> SpoolStats {
         beginSpooling(sizeLimit: 1 << 30)
@@ -2544,9 +2798,6 @@ private final class PoolTestArchiveEngine: ArchiveEngine {
         self.pause = pause
     }
 
-    init?(file path: String, role: ArchiveReaderRole) { return nil }
-    init?(data: Data, role: ArchiveReaderRole) { return nil }
-
     func contents(ofEntry index: Int32) -> Data? {
         guard !Task.isCancelled else { return nil }
         let once = pause
@@ -2567,8 +2818,4 @@ private final class PoolTestArchiveEngine: ArchiveEngine {
     func isEncrypted() -> Bool { engine.isEncrypted() }
     func setPassword(_ password: String) { engine.setPassword(password) }
     func solidGroup(ofEntry index: Int32) -> Int32 { engine.solidGroup(ofEntry: index) }
-    static var defaultZipLazyLocalHeaders: Bool { KaitoKitEngine.defaultZipLazyLocalHeaders }
-    static func setDefaultZipLazyLocalHeaders(_ enabled: Bool) {
-        KaitoKitEngine.setDefaultZipLazyLocalHeaders(enabled)
-    }
 }

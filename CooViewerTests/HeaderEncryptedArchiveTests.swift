@@ -96,8 +96,8 @@ final class HeaderEncryptedArchiveTests: XCTestCase {
             throw KaitoError.limitExceeded("KDF work")
         }
         let factory = ArchiveEngineFactory(
-            openFileWithPassword: { _, _, _, password in try open(password) },
-            openDataWithPassword: { _, _, _, password in try open(password) })
+            openFileWithPassword: { _, _, password in try open(password) },
+            openDataWithPassword: { _, _, password in try open(password) })
         ArchiveEngineDiagnostics.resetForTesting()
         let fileSource = try ArchiveSource(url: url, persistenceKey: .file(path: url.path), engineFactory: factory)
         let memorySource = try ArchiveSource(data: Data([0]), name: "limit.7z", nestingDepth: 0,

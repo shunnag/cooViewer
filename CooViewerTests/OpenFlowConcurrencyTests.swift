@@ -32,6 +32,48 @@ final class OpenFlowConcurrencyTests: XCTestCase {
         XCTAssertEqual(controller.book?.mediaProfile.mediaClass, .fastLocal)
     }
 
+    /// 本を開いてから状態を保存するまで、保存先の鍵のためにメインアクターでリンクを解決しない。
+    /// 応答しないマウントではこの解決が時間切れまで戻らない(設計書 §7.3)
+    func testOpeningAndSavingABookDoesNotResolveItsPathOnTheMainActor() async throws {
+        let directory = try TestFixtures.makeTempDir()
+        let suite = "test.cooViewer.history-key.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        defaults.set(1, forKey: "GoToLastPage")
+        defaults.set(10, forKey: "OpenRecentLimit")
+        defaults.set(true, forKey: "RememberBookSettings")
+        let states = directory.appendingPathComponent("states")
+        let collection = directory.appendingPathComponent("collection")
+        try FileManager.default.createDirectory(at: collection, withIntermediateDirectories: true)
+        let archive = directory.appendingPathComponent("book.zip")
+        let pages = (0..<3).map { (Array("\($0).png".utf8), TestFixtures.pngData(width: 24, height: 32)) }
+        for url in [archive, collection.appendingPathComponent("1.zip"), collection.appendingPathComponent("2.zip")] {
+            try TestFixtures.storedZip(entries: pages).write(to: url)
+        }
+        for url in [archive, collection] {
+            BookHistoryStore(defaults: defaults, directory: states).noteClosed(path: url.path, pageIndex: 2)
+            let history = BookHistoryStore(defaults: defaults, directory: states)
+            let controller = ReaderWindowController(window: nil, history: history,
+                                                    settings: SettingsStore(defaults: defaults))
+            let resolutions = BookHistoryKey.mainThreadResolutionCount
+            await controller.openBook(at: url).value
+            let book = try XCTUnwrap(controller.book)
+            XCTAssertEqual(book.currentIndex, 2, "前回の位置を同じ鍵で復元する")
+            controller.toggleBookmark()
+            book.goTo(index: 1)
+            controller.windowWillClose(Notification(name: NSWindow.willCloseNotification))
+            XCTAssertEqual(BookHistoryKey.mainThreadResolutionCount - resolutions, 0, url.lastPathComponent)
+
+            let reopened = BookHistoryStore(defaults: defaults, directory: states)
+            XCTAssertEqual(reopened.savedPage(forPath: url.path, inRecents: true)?.page, 1)
+            XCTAssertEqual(reopened.settings(displayName: "", path: url.path)?.bookmarks.map(\.pageIndex), [2])
+            XCTAssertEqual(reopened.recentPaths().first, CanonicalPath.normalize(url.path))
+        }
+    }
+
     func testBackgroundPreparationUsesSettingsAtBookAdoption() async throws {
         let directory = try TestFixtures.makeTempDir()
         let suite = "test.cooViewer.open-spool.\(UUID())"
@@ -107,7 +149,7 @@ final class OpenFlowConcurrencyTests: XCTestCase {
         let missingURL = URL(fileURLWithPath: CanonicalPath.normalize(
             url.appendingPathExtension("missing").path), isDirectory: false)
         let controller = ReaderWindowController(window: nil, history: history)
-        controller.preparedNextBook = (url.path, source, controller.settings.effectiveArchiveEngine)
+        controller.preparedNextBook = (url.path, source)
         let opening = controller.openBook(at: url, atPage: 1)
         await fulfillment(of: [source.paused], timeout: 2)
         XCTAssertNil(controller.book, "保護状態の準備中は新しい本を現在の本にしない")
@@ -193,8 +235,7 @@ final class OpenFlowConcurrencyTests: XCTestCase {
 
     private func makeController(source: OpeningBookSource) -> ReaderWindowController {
         let controller = ReaderWindowController(window: nil)
-        controller.preparedNextBook = (
-            source.url.path, source, controller.settings.effectiveArchiveEngine)
+        controller.preparedNextBook = (source.url.path, source)
         return controller
     }
 }

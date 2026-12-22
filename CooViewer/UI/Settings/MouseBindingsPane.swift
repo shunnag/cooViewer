@@ -184,16 +184,7 @@ struct MouseBindingsPane: View {
     /// 入力ごとに別の量を持たせる意味はないため)
     private func valueBinding(forAction action: Int) -> Binding<String> {
         Binding(
-            get: {
-                let indices = MouseBindingCatalog.assignmentIndices(for: action, in: normal)
-                guard let first = indices.first, let value = normal[first].value else {
-                    return ""
-                }
-                if value == value.rounded(), let intValue = value.safeInt {
-                    return String(intValue)
-                }
-                return String(value)
-            },
+            get: { MouseBindingCatalog.valueText(forAction: action, in: normal) },
             set: { newValue in
                 var array = normal
                 MouseBindingCatalog.setValue(Double(newValue), forAction: action,
@@ -331,10 +322,7 @@ struct MouseBindingsPane: View {
             set: { newValue in
                 var array = array(for: slot)
                 guard array.indices.contains(index) else { return }
-                array[index].legacyActionNumber = newValue
-                if !ActionNames.mouseSwitchActionEligible.contains(newValue) {
-                    array[index].switchAction = false
-                }
+                array[index].reassign(to: newValue)
                 setArray(array, for: slot)
             })
     }
@@ -343,13 +331,7 @@ struct MouseBindingsPane: View {
         Binding(
             get: {
                 let array = array(for: slot)
-                guard array.indices.contains(index), let value = array[index].value else {
-                    return ""
-                }
-                if value == value.rounded(), let intValue = value.safeInt {
-                    return String(intValue)
-                }
-                return String(value)
+                return array.indices.contains(index) ? array[index].valueText : ""
             },
             set: { newValue in
                 var array = array(for: slot)

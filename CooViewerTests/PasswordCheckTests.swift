@@ -18,8 +18,6 @@ final class PasswordCheckTests: XCTestCase {
             self.failure = failure
             self.passwords = passwords
         }
-        init?(file path: String, role: ArchiveReaderRole) { return nil }
-        init?(data: Data, role: ArchiveReaderRole) { return nil }
 
         func numberOfEntries() -> Int32 { 1 }
         // 型情報サービスに依存せず画像として列挙される拡張子(ArchiveEngineTests と同じ)
@@ -36,8 +34,6 @@ final class PasswordCheckTests: XCTestCase {
         func isEncrypted() -> Bool { true }
         func setPassword(_ password: String) { passwords.withLock { $0.append(password) } }
         func solidGroup(ofEntry index: Int32) -> Int32 { -1 }
-        static var defaultZipLazyLocalHeaders: Bool { true }
-        static func setDefaultZipLazyLocalHeaders(_ enabled: Bool) {}
     }
 
     /// 解除係が addKnown で覚えたパスワードを観測するための子
@@ -75,8 +71,8 @@ final class PasswordCheckTests: XCTestCase {
         let url = tempDir.appendingPathComponent("probe.rar")
         try Data([0]).write(to: url)
         let factory = ArchiveEngineFactory(
-            openFile: { _, _, _ in ProbeEngine(failure: failure, passwords: passwords) },
-            openData: { _, _, _ in ProbeEngine(failure: failure, passwords: passwords) })
+            openFile: { _, _ in ProbeEngine(failure: failure, passwords: passwords) },
+            openData: { _, _ in ProbeEngine(failure: failure, passwords: passwords) })
         return try ArchiveSource(url: url, unlocker: unlocker, engineFactory: factory)
     }
 
@@ -164,13 +160,13 @@ final class PasswordCheckTests: XCTestCase {
         try Data("stub".utf8).write(to: archiveURL)
         let receivedPasswords = OSAllocatedUnfairLock(initialState: [String?]())
         let factory = ArchiveEngineFactory(
-            openFileWithPassword: { _, _, _, password in
+            openFileWithPassword: { _, _, password in
                 receivedPasswords.withLock { $0.append(password) }
                 guard let password else { throw KaitoError.passwordRequired }
                 guard password == "sesame" else { throw KaitoError.wrongPassword }
                 return ProbeEngine(failure: nil, passwords: OSAllocatedUnfairLock(initialState: []))
             },
-            openDataWithPassword: { _, _, _, password in
+            openDataWithPassword: { _, _, password in
                 receivedPasswords.withLock { $0.append(password) }
                 guard let password else { throw KaitoError.passwordRequired }
                 guard password == "sesame" else { throw KaitoError.wrongPassword }

@@ -63,6 +63,55 @@ final class PrintAppearanceKernelTests: XCTestCase {
         XCTAssertEqual(PrintAppearance.engineVersion, 1)
     }
 
+    // MARK: - CPU と GPU の経路が共有する式
+
+    /// 消すべきピークの境目: r が 1 から 1e-6 より下がったものだけ
+    func testNotchedPeakThreshold() {
+        XCTAssertFalse(Self.peak(rho: 20, r: 1).isNotched)
+        XCTAssertFalse(Self.peak(rho: 20, r: 1 - 1e-7).isNotched)
+        XCTAssertTrue(Self.peak(rho: 20, r: 1 - 1e-5).isNotched)
+        XCTAssertTrue(Self.peak(rho: 20, r: 0).isNotched)
+    }
+
+    /// ノッチの形: 半径の小さいピークは固定の大きさ、大きいピークは半径に比例して広がる
+    func testNotchShapeGrowsWithRadius() {
+        let p = Params.printAppearance
+        let small = NotchShape(rho: 5, params: p)
+        XCTAssertEqual(small.flat, 1)
+        XCTAssertEqual(small.sigma, 1)
+        XCTAssertEqual(small.extent, 4.5)
+        XCTAssertEqual(small.reach, 5)
+        let large = NotchShape(rho: 40, params: p)
+        XCTAssertEqual(large.flat, 6, accuracy: 1e-12)
+        XCTAssertEqual(large.sigma, 2.8, accuracy: 1e-12)
+        XCTAssertEqual(large.extent, 14.4, accuracy: 1e-12)
+        XCTAssertEqual(large.reach, 15)
+    }
+
+    /// 直流の周りの守る半径は、消すピークのうち半径が最小のものから決まる(残すピークは数えない)。
+    /// 下限の 1.5 を掛けるのは呼び出し側なので、負の値もそのまま返る
+    func testNotchGuardRadiusUsesTheInnermostNotchedPeak() throws {
+        let p = Params.printAppearance
+        let peaks = [Self.peak(rho: 30, r: 0.5), Self.peak(rho: 10, r: 1), Self.peak(rho: 25, r: 0), Self.peak(rho: 28, r: 0.2)]
+        let guardRadius = try XCTUnwrap(notchGuardRadius(peaks, params: p))
+        XCTAssertEqual(guardRadius.count, 3)
+        XCTAssertEqual(guardRadius.radius, 25 - (0.15 * 25 + 3 * 0.07 * 25), accuracy: 1e-12)
+        XCTAssertEqual(try XCTUnwrap(notchGuardRadius([Self.peak(rho: 3, r: 0)], params: p)).radius, -1.5)
+        XCTAssertNil(notchGuardRadius([Self.peak(rho: 10, r: 1)], params: p))
+        XCTAssertNil(notchGuardRadius([Peak](), params: p))
+    }
+
+    /// 鏡像の折り返しは、値の列を裏返して両側に並べたものと同じ位置を読む
+    func testMirrorIndexReadsTheReflectedPage() {
+        let n = 128
+        let unfolded = Array((0..<n).reversed()) + Array(0..<n) + Array((0..<n).reversed())
+        for i in -n..<(2 * n) { XCTAssertEqual(mirrorIndex(i, n), unfolded[i + n], "\(i)") }
+    }
+
+    private static func peak(rho: Double, r: Double) -> Peak {
+        Peak(u: Int(rho), v: 0, cu: rho, cv: 0, rho: rho, amp: 1, prominence: 30, r: r)
+    }
+
     // MARK: - 表と選択
 
     /// 環の中央値のクイックセレクトは、56 値を並べ替えた 28 番目と一致する(同値の多い整数値の面も含む)

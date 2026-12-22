@@ -343,6 +343,10 @@ final class RetroImageDecodingTests: XCTestCase {
         let mag = makeMag(right: 7, bottom: 1, flagA: [0x00], flagB: [],
                           colors: [0x01, 0x23, 0x45, 0x67,
                                    0x89, 0xAB, 0xCD, 0xEF])
+        // OFF の間に控えた UTType の答えは、ON に戻した次のオープンに残らない
+        defaults.set(true, forKey: RetroFormatToggle.magKey)
+        XCTAssertTrue(SupportedTypes.isImageFile("a.mag"))
+        defaults.set(false, forKey: RetroFormatToggle.magKey)
         XCTAssertNil(RetroImageDecoding.decode(mag), "OFF の形式はデコードしない")
         XCTAssertFalse(RetroImageDecoding.isRetroImage(mag))
         XCTAssertNil(RetroImageDecoding.decode(

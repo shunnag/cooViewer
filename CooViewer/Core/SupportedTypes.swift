@@ -1,4 +1,5 @@
 import Foundation
+import os
 import UniformTypeIdentifiers
 
 /// 対応ファイル種別の判定。
@@ -151,8 +152,35 @@ enum SupportedTypes {
         let ext = (name as NSString).pathExtension.lowercased()
         guard !ext.isEmpty, !undisplayableImageExtensions.contains(ext) else { return false }
         if isExtraImageExtension(ext) { return true }
-        guard let type = UTType(filenameExtension: ext) else { return false }
-        return type.conforms(to: .image)
+        return isImageType(ext)
+    }
+
+    /// 拡張子ごとの UTType の答え。1 冊の拡張子は数種類しかないのに、項目の数(合本では数万件)だけ
+    /// 同じ照会を繰り返していた。設定で有効にした独自デコーダの形式は isImageFile が先に判定するため、
+    /// ここに控えた答えは設定の変更に影響しない
+    private static let imageTypes = OSAllocatedUnfairLock(initialState: ImageTypeMemo())
+
+    private static func isImageType(_ ext: String) -> Bool {
+        if let known = imageTypes.withLock({ $0[ext] }) { return known }
+        let isImage = UTType(filenameExtension: ext)?.conforms(to: .image) ?? false
+        imageTypes.withLock { $0.remember(isImage, for: ext) }
+        return isImage
+    }
+
+    /// 拡張子は書庫の項目名から来る信頼できない入力なので、長さと件数を限り、細工した書庫で太らせない。
+    /// 控えなかった拡張子は毎回照会するだけで、答えは変わらない
+    struct ImageTypeMemo {
+        static let extensionLengthLimit = 16
+        static let countLimit = 256
+        private var answers: [String: Bool] = [:]
+        var count: Int { answers.count }
+
+        subscript(ext: String) -> Bool? { answers[ext] }
+
+        mutating func remember(_ isImage: Bool, for ext: String) {
+            guard ext.utf8.count <= Self.extensionLengthLimit, answers.count < Self.countLimit else { return }
+            answers[ext] = isImage
+        }
     }
 
     /// 「本」として開ける URL か(フォルダ判定は呼び出し側で行う)

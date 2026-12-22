@@ -132,6 +132,15 @@ final class SettingsSearchTests: XCTestCase {
         }
     }
 
+    /// サイドバーが使う作り置きの索引は、表示順の全ペインの見出しと項目をそのまま持つ
+    @MainActor
+    func testCachedIndexMatchesPaneOrderAndTerms() {
+        let index = SettingsView.searchIndex
+        XCTAssertEqual(index.map(\.id), SettingsPane.sidebarOrder.map(\.rawValue))
+        XCTAssertEqual(index.map(\.title), SettingsPane.sidebarOrder.map(\.title))
+        XCTAssertEqual(index.map(\.terms), SettingsPane.sidebarOrder.map(SettingsView.searchTerms(for:)))
+    }
+
     /// 実際の索引が全ペインを網羅していること(新ペイン追加時の追従漏れ検出)
     @MainActor
     func testRealIndexCoversEveryPane() {

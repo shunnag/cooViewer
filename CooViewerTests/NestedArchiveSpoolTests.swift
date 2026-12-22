@@ -18,7 +18,7 @@ final class NestedArchiveSpoolTests: XCTestCase {
         let probeB = SpoolEngineProbe(data: TestFixtures.pngData(width: 5, height: 7))
         let parentProbe = SpoolEngineProbe(fileExtension: "7z", data: Data([1]))
         let opened = OSAllocatedUnfairLock(initialState: 0)
-        let factory = ArchiveEngineFactory(openFile: { _, _, _ in nil }, openData: { _, data, _ in
+        let factory = ArchiveEngineFactory(openFile: { _, _ in nil }, openData: { data, _ in
             if data == Data([0]) { return SpoolTestArchiveEngine(groups: [0, 0], probe: parentProbe) }
             // 子は候補順に一つずつ開かれるため、開いた順で観測器を対応させる(内容は同じバイト列)。
             let order = opened.withLock { count in
@@ -98,7 +98,7 @@ final class NestedArchiveSpoolTests: XCTestCase {
     func testFullBudgetMovesToDisplayedSiblingAndBack() async throws {
         let child = SpoolEngineProbe()
         let parent = SpoolEngineProbe(fileExtension: "7z", data: Data([1]))
-        let factory = ArchiveEngineFactory(openFile: { _, _, _ in nil }, openData: { _, data, _ in
+        let factory = ArchiveEngineFactory(openFile: { _, _ in nil }, openData: { data, _ in
             SpoolTestArchiveEngine(groups: [0, 0], probe: data == Data([0]) ? parent : child)
         })
         try await ArchiveSource.$testingInteractiveSpoolGate.withValue(SourceReadGate(limit: 2)) {
@@ -151,14 +151,14 @@ final class NestedArchiveSpoolTests: XCTestCase {
         let cover = (Array("cover.png".utf8), probe.data)
         try TestFixtures.storedZip(entries: [embedded]).write(to: directory.appendingPathComponent("A.zip"))
         try TestFixtures.storedZip(entries: [cover, embedded]).write(to: directory.appendingPathComponent("B.zip"))
-        let factory = ArchiveEngineFactory(openFile: { kind, path, role in
+        let factory = ArchiveEngineFactory(openFile: { path, role in
             if (path as NSString).pathExtension == "7z" {
                 return SpoolTestArchiveEngine(groups: [0, 0], probe: probe)
             }
-            return try ArchiveEngineFactory.live.openFile(kind, path, role)
-        }, openData: { kind, data, role in
+            return try ArchiveEngineFactory.live.openFile(path, role)
+        }, openData: { data, role in
             if data == solidMarker { return SpoolTestArchiveEngine(groups: [0, 0], probe: probe) }
-            return try ArchiveEngineFactory.live.openData(kind, data, role)
+            return try ArchiveEngineFactory.live.openData(data, role)
         })
         let collection = NestedFolderSource(folder: try FolderSource(url: directory, readSubFolders: false),
                                             engineFactory: factory)

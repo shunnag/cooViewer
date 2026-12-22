@@ -314,7 +314,7 @@ extension ReaderWindowController {
                 if delta.y > 0 {
                     if !view.pageDown() { perform(.nextPage, value: nil, leftHalf: nil) }
                 } else {
-                    if !view.pageUp() { performPreviousFromEnd() }
+                    if !view.pageUp() { showPrevious(landAtEnd: true) }
                 }
             }
         default:
@@ -703,7 +703,7 @@ extension ReaderWindowController {
         case .pageUp: _ = readerViewForInput.pageUp()
         case .pageDown: _ = readerViewForInput.pageDown()
         case .pageUpOrPreviousPage:
-            if !readerViewForInput.pageUp() { performPreviousFromEnd() }
+            if !readerViewForInput.pageUp() { showPrevious(landAtEnd: true) }
         case .pageDownOrNextPage:
             if !readerViewForInput.pageDown() { nextPage(nil) }
         case .scrollToTop: readerViewForInput.scrollToHome()
@@ -744,7 +744,7 @@ extension ReaderWindowController {
             if isNextSide {
                 if !readerViewForInput.pageDown() { nextPage(nil) }
             } else {
-                if !readerViewForInput.pageUp() { performPreviousFromEnd() }
+                if !readerViewForInput.pageUp() { showPrevious(landAtEnd: true) }
             }
         case .positionalRotate:
             // 仕様書 §5.6 #55: legacy は「調整後の左側クリック→rotateLeft」

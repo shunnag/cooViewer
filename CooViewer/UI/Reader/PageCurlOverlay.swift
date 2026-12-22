@@ -29,8 +29,11 @@ enum PageCurlOverlay {
         var leafOnLeft: Bool
         /// めくり開始前の画面内容(表面・着地側の静止表示に使う)
         var oldContent: CGImage
-        /// めくり後の画面内容(裏面に使う)
-        var newContent: CGImage
+        /// めくり後の画面内容(裏面に使う)。正像で受け取り、水平に反転した複製を作って使う
+        var newContent: CGImage?
+        /// はじめから水平に反転して描いた、めくり後の画面内容。渡せば newContent は要らず、
+        /// 画面全体の画像を反転し直す 1 パスを省ける
+        var mirroredNewContent: CGImage?
         /// 縦割り(カールの丸み)の分割数
         var stripCount = 12
         /// 横割り(ねじれ)の分割数。ねじれによる帯間の食い違いは
@@ -53,6 +56,11 @@ enum PageCurlOverlay {
     /// パッチの重なり(pt)。丸めやアンチエイリアスで帯・ストリップ境界に
     /// 出るヘアライン(横線/縦線)を隠す
     static let patchOverlap: CGFloat = 1.2
+
+    #if DEBUG
+    /// 検証用: 裏面のために画面全体の画像を反転し直した回数
+    private(set) static var mirrorPassCount = 0
+    #endif
 
     // MARK: - 構築
 
@@ -215,7 +223,8 @@ enum PageCurlOverlay {
     private static func makeParts(_ config: Configuration) -> Parts? {
         guard config.bounds.width > 1, config.bounds.height > 1,
               config.stripCount > 0, config.bandCount > 0,
-              let backContent = mirrored(config.newContent) else { return nil }
+              let backContent = config.mirroredNewContent ?? config.newContent.flatMap(mirrored)
+        else { return nil }
         let overlay = CALayer()
         overlay.frame = config.bounds
         overlay.zPosition = 5  // ページの上・ルーペ(10)の下
@@ -382,6 +391,9 @@ enum PageCurlOverlay {
     /// 反転して見えるため、あらかじめ反転した複製を渡して正像に戻す
     /// (向きは PageCurlRenderTests の実描画比較で担保)
     private static func mirrored(_ image: CGImage) -> CGImage? {
+        #if DEBUG
+        mirrorPassCount += 1
+        #endif
         guard let context = CGContext(
             data: nil, width: image.width, height: image.height,
             bitsPerComponent: 8, bytesPerRow: 0,

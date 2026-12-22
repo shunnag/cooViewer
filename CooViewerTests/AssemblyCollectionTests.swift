@@ -33,10 +33,10 @@ final class AssemblyCollectionTests: XCTestCase {
         let errors: [any Error] = [ENOENT, ENOTDIR, ELOOP, EACCES, EPERM].map { KaitoError.io($0) }
             + [4, 260, 257].map { NSError(domain: NSCocoaErrorDomain, code: $0) }
         for error in errors {
-            let factory = ArchiveEngineFactory(openFile: { kind, path, role in
+            let factory = ArchiveEngineFactory(openFile: { path, role in
                 if path.hasSuffix("/bad.zip") { throw error }
-                return try ArchiveEngineFactory.live.openFile(kind, path, role)
-            }, openData: { _, _, _ in nil })
+                return try ArchiveEngineFactory.live.openFile(path, role)
+            }, openData: { _, _ in nil })
             try await checkPermanentChildExcluded(folder: FolderSource(url: root, readSubFolders: false),
                                                   engineFactory: factory)
         }
@@ -451,10 +451,10 @@ final class AssemblyCollectionTests: XCTestCase {
     func testBuildCancellationIsNotAggregated() async throws {
         let root = try directory(names: ["a.zip"])
         let calls = OSAllocatedUnfairLock(initialState: 0)
-        let factory = ArchiveEngineFactory(openFile: { _, _, _ in
+        let factory = ArchiveEngineFactory(openFile: { _, _ in
             calls.withLock { $0 += 1 }
             throw CancellationError()
-        }, openData: { _, _, _ in nil })
+        }, openData: { _, _ in nil })
         let source = NestedFolderSource(folder: try FolderSource(url: root, readSubFolders: false),
             engineFactory: factory, retryPolicy: .immediate)
         do { _ = try await source.entries(); XCTFail("取消しを返す") }
@@ -539,8 +539,8 @@ private final class OpenControl: Sendable {
     func recover() { state.withLock { $0.failures.removeAll() } }
     func calls(_ name: String) -> Int { state.withLock { $0.calls[name, default: 0] } }
     var factory: ArchiveEngineFactory {
-        ArchiveEngineFactory(openFile: { kind, path, role in
-            guard role == .primary else { return try ArchiveEngineFactory.live.openFile(kind, path, role) }
+        ArchiveEngineFactory(openFile: { path, role in
+            guard role == .primary else { return try ArchiveEngineFactory.live.openFile(path, role) }
             let name = URL(fileURLWithPath: path).lastPathComponent
             let code: Int32? = self.state.withLock {
                 $0.calls[name, default: 0] += 1
@@ -549,7 +549,7 @@ private final class OpenControl: Sendable {
                 return code
             }
             if let code { throw KaitoError.io(code) }
-            return try ArchiveEngineFactory.live.openFile(kind, path, role)
-        }, openData: { _, _, _ in nil })
+            return try ArchiveEngineFactory.live.openFile(path, role)
+        }, openData: { _, _ in nil })
     }
 }

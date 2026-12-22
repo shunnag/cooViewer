@@ -81,7 +81,9 @@ final class ThumbnailOverlayModel: ObservableObject {
         let comicMode: Bool
         let rows: Int
         let columns: Int
-        let knownLargeKey: KnownLargeKey
+        /// 組み方を変える横長ページそのもの(見開きモード以外では使わないので空)。計測の世代を鍵にすると、
+        /// 初回の波でサムネイルが 1 枚届くたびに、同じ結果を全ページぶん組み直してしまう
+        let largePages: Set<Int>
     }
 
     private var snapshotEntriesRevision: UInt64 = 0
@@ -89,6 +91,14 @@ final class ThumbnailOverlayModel: ObservableObject {
     private var unreadableVolumeIndices: Set<Int> = []
     private var cachedKnownLargePages: (key: KnownLargeKey, pages: Set<Int>)?
     private var cachedLayout: (key: LayoutCacheKey, layout: ThumbnailGridLayout)?
+    #if DEBUG
+    /// 検証用: グリッド構成を組んだ回数(サムネイルが 1 枚届くたびに全ページぶん組み直していないかの確認)
+    private(set) var layoutBuildCount = 0
+    /// 検証用: 一覧のセルの body を評価した回数(更新のたびに全セルを作り直していないかの確認)。
+    /// body の中で増やしても次の更新は起きない: このモデルは ObservableObject なので、SwiftUI が見るのは
+    /// objectWillChange だけで、@Published を付けない変数の変更はそれを送らない(Observation も使っていない)
+    var cellBodyCount = 0
+    #endif
 
     private var currentKnownLargeKey: KnownLargeKey {
         KnownLargeKey(
@@ -165,13 +175,14 @@ final class ThumbnailOverlayModel: ObservableObject {
     }
 
     /// 現在の状態から組んだグリッド構成。入力(エントリ数・しおり・トグル・
-    /// ビューポート・セルサイズ)が変わらない限りキャッシュを返し、ピンチや
-    /// SwiftUI 再描画のたびに全ページを走査しない
+    /// ビューポート・セルサイズ・見開きモードの横長ページ)が変わらない限り
+    /// キャッシュを返し、ピンチや SwiftUI 再描画のたびに全ページを走査しない
     var layout: ThumbnailGridLayout {
         // ジオメトリ到着前(初回表示の 1 レイアウトパスだけ)は旧既定の 3×4
         let grid = viewportSize == .zero
             ? (rows: 3, columns: 4)
             : ThumbnailGridLayout.dimensions(for: viewportSize, cellSize: cellSize)
+        let largePages = comicMode ? knownLargePages : []
         let key = LayoutCacheKey(
             entryCount: snapshot.entries.count,
             bookmarkedPages: snapshot.bookmarkedPages,
@@ -179,7 +190,7 @@ final class ThumbnailOverlayModel: ObservableObject {
             comicMode: comicMode,
             rows: grid.rows,
             columns: grid.columns,
-            knownLargeKey: currentKnownLargeKey)
+            largePages: largePages)
         if let cached = cachedLayout, cached.key == key {
             return cached.layout
         }
@@ -190,8 +201,11 @@ final class ThumbnailOverlayModel: ObservableObject {
             comicMode: comicMode,
             rows: grid.rows,
             columns: grid.columns,
-            knownLargePages: knownLargePages)
+            knownLargePages: largePages)
         cachedLayout = (key, built)
+        #if DEBUG
+        layoutBuildCount += 1
+        #endif
         return built
     }
 
@@ -245,14 +259,13 @@ final class ThumbnailOverlayModel: ObservableObject {
         setCellSize(base * magnification, commit: true)
     }
 
-    /// defaults → モデルの同期(設定スライダの変更を開いている一覧へ反映する。
+    /// 保存値 → モデルの同期(設定スライダの変更を開いている一覧へ反映する。
     /// ReaderWindowController.applySettings から呼ばれる)。自身の commit も
     /// defaults 変更通知を起こすため、同値なら何もしない。ピンチ中は未確定の
     /// 一時値と保存値が常に異なるため、無関係な defaults 書込(ウインドウ枠の
     /// autosave 等)で表示が保存値へスナップしないよう同期しない
-    func syncCellSizeFromDefaults() {
+    func syncCellSize(_ stored: CGFloat) {
         guard pinchBaseCellSize == nil else { return }
-        let stored = ThumbnailZoomSetting.read(from: defaults)
         guard stored != cellSize else { return }
         setCellSize(stored, commit: false)
         // 設定スライダの連続ドラッグ中は先読みを毎フレーム打ち直さず 150ms 束ねる
@@ -563,6 +576,13 @@ final class ThumbnailOverlayModel: ObservableObject {
         }
         measuredAspects[index] = ratio
         measuredAspectsRevision &+= 1
+    }
+
+    /// セルが自分でサムネイルを要求してよいか(設計書 §5)。初回の波の間は、順序付きの先読みが
+    /// 用意し終えたページだけを受け取らせる
+    func allowsCellRequest(for index: Int) -> Bool {
+        if let serialReadyPages { return serialReadyPages.contains(index) }
+        return !initialPrefetchPending || measuredAspects[index] != nil
     }
 
     /// テスト・診断用: 先読みの完了を待つ

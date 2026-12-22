@@ -160,6 +160,53 @@ final class SuperResDiskCacheTests: XCTestCase {
         }
     }
 
+    /// 1 ページの読み出しと復号が終わらなくても、別のページの保存済みの画像と推論を待たせない。
+    /// 読み出しは要求の優先度で走る(設計書 §5)
+    func testBlockedDiskReadDoesNotHoldOtherLookupsOrInference() async throws {
+        let root = try TestFixtures.makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let image = try CacheImageFixtures.image(width: 80, height: 120)
+        let enlarged = try CacheImageFixtures.image(width: 320, height: 480)
+        let slowURL = MLSuperResolver.cacheFileURL(for: "slow", at: root)
+        let missingURL = MLSuperResolver.cacheFileURL(for: "missing", at: root)
+        let started = expectation(description: "読み出し開始")
+        let gate = DispatchSemaphore(value: 0)
+        let priorities = OSAllocatedUnfairLock(initialState: [URL: qos_class_t]())
+        let writer = DeferredImageWriter()
+        let resolver = MLSuperResolver(diskRoot: root, diskWriter: writer,
+            cacheEncryptionKey: SymmetricKey(size: .bits256), diskRead: { url in
+                priorities.withLock { $0[url] = qos_class_self() }
+                guard url == slowURL else { return url == missingURL ? nil : enlarged }
+                started.fulfill()
+                gate.wait()
+                return enlarged
+            }, diskWrite: { try CacheImageFixtures.writePNG($0, at: $1, encryptionKey: $2) },
+            upscaleOverride: { _ in enlarged })
+        let slow = Task {
+            await resolver.upscale(image, cacheKey: "slow", request: SRJobRequest(priority: .prefetch))
+        }
+        await fulfillment(of: [started], timeout: 3)
+
+        let others = expectation(description: "別のページの返却")
+        others.expectedFulfillmentCount = 3
+        for (key, encrypted) in [("saved", false), ("saved in a locked book", true), ("missing", false)] {
+            Task {
+                let result = await resolver.upscale(image, cacheKey: key, encrypted: encrypted)
+                XCTAssertTrue(result === enlarged, key)
+                others.fulfill()
+            }
+        }
+        await fulfillment(of: [others], timeout: 3)
+        gate.signal()
+        let result = await slow.value
+        XCTAssertTrue(result === enlarged)
+        let observed = priorities.withLock { $0 }
+        XCTAssertEqual(observed.count, 4)
+        XCTAssertEqual(observed[slowURL], QOS_CLASS_UTILITY, "先読み")
+        XCTAssertEqual(observed[missingURL], QOS_CLASS_USER_INITIATED, "表示")
+        await writer.waitForPendingWrites()
+    }
+
     /// 縮小復号と全体復号を同じ最終寸法で比較する(設計書 §5、§7.6)。
     func testThumbnailDecodeMatchesFullDecodeSizeColorAndQuality() throws {
         let root = try TestFixtures.makeTempDir()
@@ -199,6 +246,22 @@ final class SuperResDiskCacheTests: XCTestCase {
                 print("SR cache \(softwareFixture ? "PNG" : "HEIC") \(full.width)x\(full.height) \(name) encrypted=\(encrypted): full=\(fullDuration), thumbnail=\(reducedDuration), MAD=\(difference)/255")
             }
         }
+    }
+
+    /// 件数とサイズは同じ .heic の集合から数え、移行印や書きかけの一時ファイルを含めない
+    func testDiskCacheStatsCountOnlyFinishedImages() throws {
+        let root = try TestFixtures.makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        XCTAssertTrue(MLSuperResolver.prepareDiskCache(at: root))
+        for (name, size) in [("a.heic", 3), ("b.heic", 5), (".x.tmp", 100), ("note.txt", 100)] {
+            try Data(count: size).write(to: root.appendingPathComponent(name))
+        }
+        let stats = MLSuperResolver.diskCacheStats(at: root)
+        XCTAssertEqual(stats.count, 2)
+        XCTAssertEqual(stats.bytes, 8)
+        let missing = MLSuperResolver.diskCacheStats(at: root.appendingPathComponent("missing"))
+        XCTAssertEqual(missing.count, 0)
+        XCTAssertEqual(missing.bytes, 0)
     }
 
     func testDecodeCapUsesTwiceDisplayEdgeWithoutChangingCacheKey() {

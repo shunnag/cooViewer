@@ -11,7 +11,6 @@ enum BookSourceFactory {
                      nestedPasswordProvider: NestedPasswordProvider? = nil,
                      preparsedEPUB: EPUBPublication? = nil,
                      vault: PasswordVault? = PasswordVault.sharedIfEnabled(),
-                     archiveEngine: ArchiveEngineKind = .kaitokit,
                      unlocker: NestedUnlocker? = nil)
         async throws -> any BookSource {
         var isDirectory: ObjCBool = false
@@ -28,9 +27,7 @@ enum BookSourceFactory {
             if folder.nestedBookCandidates.isEmpty {
                 return folder
             }
-            return NestedFolderSource(
-                folder: folder, unlocker: unlocker,
-                preferredEngine: archiveEngine)
+            return NestedFolderSource(folder: folder, unlocker: unlocker)
         }
         if SupportedTypes.isPDF(url) {
             return try PDFSource(url: url)
@@ -49,8 +46,7 @@ enum BookSourceFactory {
         }
         if SupportedTypes.isArchive(url) {
             return try ArchiveSource(url: url, unlocker: unlocker,
-                                     persistenceKey: .file(path: url.path),
-                                     preferredEngine: archiveEngine)
+                                     persistenceKey: .file(path: url.path))
         }
         throw BookSourceError.unsupportedFormat(url)
     }

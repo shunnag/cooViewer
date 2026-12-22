@@ -36,12 +36,14 @@ enum PageOutput {
                         let row = out + y * rowBytes
                         let a = lAfter + y * processed.bytesPerRow
                         let b = lBefore + y * w
+                        // 差も和も -255〜510 に収まるので 16 bit で計算する(SIMD の 1 回で扱える画素が増える。
+                        // cooViewer-b4xr.12。13.4 MP で 10.1 → 2.3 ms)
                         for x in 0..<w {
-                            let d = Int(a[x]) - Int(b[x])
+                            let d = Int16(a[x]) - Int16(b[x])
                             let s = src + x * 4, o = row + x * 4
-                            o[0] = clampByte(Int(s[0]) + d)
-                            o[1] = clampByte(Int(s[1]) + d)
-                            o[2] = clampByte(Int(s[2]) + d)
+                            o[0] = clampByte(Int16(s[0]) + d)
+                            o[1] = clampByte(Int16(s[1]) + d)
+                            o[2] = clampByte(Int16(s[2]) + d)
                             o[3] = 255
                         }
                     }
@@ -53,7 +55,7 @@ enum PageOutput {
     }
 
     @inline(__always)
-    private static func clampByte(_ v: Int) -> UInt8 {
+    private static func clampByte(_ v: Int16) -> UInt8 {
         UInt8(truncatingIfNeeded: min(255, max(0, v)))
     }
 
@@ -61,26 +63,14 @@ enum PageOutput {
 
     /// グレーの縮小と同じ高品質の再標本化(vImage)。ARGB8888 の関数は 4 つのチャンネルを同じ核で独立に
     /// 再標本化し、どれも透明度として扱わない(Planar8 をチャンネルごとにかけたのと同じバイト。検査で確かめる)。
-    /// 4 番目の欄は 255 のまま保たれる。出力と vImage の一時領域は仮想記憶に置く(設計書 §5)
+    /// 4 番目の欄は 255 のまま保たれる
     static func reduce(_ page: PrintAppearanceRGB, width: Int, height: Int) throws -> PrintAppearanceRGB {
         guard width > 0, height > 0 else { throw PrintAppearanceError.invalidPage("縮小先の大きさ \(width)x\(height)") }
         if width == page.width && height == page.height { return page }
         let rowBytes = PrintAppearanceRGB.alignedRowBytes(width)
-        let pixels = try PageMemory.zeroedData(byteCount: rowBytes * height) { dst in
-            let error = page.pixels.withUnsafeBytes { src in
-                var s = vImage_Buffer(data: UnsafeMutableRawPointer(mutating: src.baseAddress!),
-                                      height: vImagePixelCount(page.height), width: vImagePixelCount(page.width),
-                                      rowBytes: page.bytesPerRow)
-                var d = vImage_Buffer(data: dst, height: vImagePixelCount(height),
-                                      width: vImagePixelCount(width), rowBytes: rowBytes)
-                let flags = vImage_Flags(kvImageHighQualityResampling)
-                return PageInput.withScaleTemp(
-                    vImageScale_ARGB8888(&s, &d, nil, flags | vImage_Flags(kvImageGetTempBufferSize))) {
-                    vImageScale_ARGB8888(&s, &d, $0, flags)
-                }
-            }
-            guard error == kvImageNoError else { throw PrintAppearanceError.allocationFailed("vImageScale: \(error)") }
-        }
+        let pixels = try PageInput.resampled(page.pixels, width: page.width, height: page.height,
+                                             rowBytes: page.bytesPerRow, toWidth: width, height: height,
+                                             rowBytes: rowBytes, with: vImageScale_ARGB8888)
         return PrintAppearanceRGB(width: width, height: height, bytesPerRow: rowBytes, pixels: pixels,
                                   changed: page.changed)
     }

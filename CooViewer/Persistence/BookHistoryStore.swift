@@ -21,15 +21,18 @@ final class BookHistoryStore {
     /// 再配置スキャンしないため。**「在るのに読めなかった」本はここに入れない**
     /// (一過性の失敗で恒久 nil 化しないため。回復すれば読み直せる)
     private var missCache: Set<String> = []
-    /// 再配置候補のファイル名索引(bookmark 付き状態のファイル名集合)。nil=未構築。
+    /// 再配置候補の索引(本のファイル名 → bookmark 付き状態の JSON のファイル名)。nil=未構築。
     /// 状態の無い本の初回オープン毎に relocateState が全状態ファイルをデコード走査
-    /// していた(N=2000 で 1 オープン 52ms を実測。cooViewer-3ri)。この集合に無い
-    /// ファイル名(=新規の本)は走査せず即 nil を返す(O(1))。writeState が増分維持
-    /// し、削除では消さない(別状態が同名を持ち得るため。false positive は走査で
-    /// 無害化され、false negative=移動本の取りこぼしだけ避ければよい)
-    private var relocatableNames: Set<String>?
-    /// 検証用: relocateState が高コストな全走査に入った回数(cooViewer-3ri)
+    /// していた(N=2000 で 1 オープン 52ms を実測。cooViewer-3ri)。索引に無い
+    /// ファイル名(=新規の本)は走査せず即 nil を返し(O(1))、在る名前(01.zip のような
+    /// ありふれた名前を含む)は候補の JSON だけを読む。writeState が増分維持し、削除では
+    /// 消さない(消えた・書き換わった JSON は候補を読み直す時点で外れるので、false positive は
+    /// 無害。false negative=移動本の取りこぼしだけ避ければよい)
+    private var relocationCandidates: [String: [String]]?
+    /// 検証用: relocateState が同名の候補の確認に入った回数(cooViewer-3ri)
     private(set) var relocateFullScanCount = 0
+    /// 検証用: 再配置のために状態ファイルを読んだ数(索引の構築と候補の確認の合計)
+    private(set) var relocationReadCount = 0
     /// 実際に JSON を書き込んだ回数。一冊の保存が複数更新へ分裂していないかを検証する。
     private(set) var stateFileWriteCount = 0
     /// 当セッションで一度でも「在るのに読めなかった」本。以後その本への書き込みを
@@ -100,21 +103,10 @@ final class BookHistoryStore {
 
     /// シンボリックリンク(/var → /private/var 等)を解決した正規形で比較する
     /// (PasswordVault と共通の CanonicalPath.normalize)
-    private func normalize(_ path: String) -> String {
-        ArchiveEPUBReference.fromHistoryKey(path)?.epubHistoryKey ?? CanonicalPath.normalize(path)
-    }
+    private func key(for path: String) -> BookHistoryKey { BookHistoryKey(resolving: path) }
 
     private func stateURL(forNormalizedPath path: String) -> URL {
-        let digest = SHA256.hash(data: Data(path.utf8))
-        let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
-        var bytes = [UInt8](repeating: 0, count: 64)
-        var index = 0
-        for byte in digest {
-            bytes[index] = hexDigits[Int(byte >> 4)]
-            bytes[index + 1] = hexDigits[Int(byte & 0x0F)]
-            index += 2
-        }
-        return directory.appendingPathComponent("\(String(decoding: bytes, as: UTF8.self)).json")
+        directory.appendingPathComponent("\(SHA256.hash(data: Data(path.utf8)).lowercaseHex).json")
     }
 
     private var recentsURL: URL { directory.appendingPathComponent("recents.json") }
@@ -219,16 +211,17 @@ final class BookHistoryStore {
         }
         stateCache[path] = state
         missCache.remove(path)
-        // 再配置索引を増分維持: bookmark 付き(移動追跡可能)状態のファイル名を
+        let file = stateURL(forNormalizedPath: path)
+        // 再配置索引を増分維持: bookmark 付き(移動追跡可能)状態を
         // 加える。索引未構築なら次回 ensureRelocationIndex が全体を拾う(3ri)
-        if relocatableNames != nil, state.urlBookmark != nil {
-            relocatableNames?.insert((state.path as NSString).lastPathComponent)
+        if state.urlBookmark != nil {
+            relocationCandidates?.addCandidate(file.lastPathComponent, forBookAt: state.path)
         }
         try? FileManager.default.createDirectory(
             at: directory, withIntermediateDirectories: true)
         guard let data = try? JSONEncoder().encode(state) else { return false }
         do {
-            try data.write(to: stateURL(forNormalizedPath: path), options: .atomic)
+            try data.write(to: file, options: .atomic)
             stateFileWriteCount += 1
             return true
         } catch {
@@ -249,22 +242,16 @@ final class BookHistoryStore {
 
     private func relocateState(toNormalizedPath path: String) -> BookStateRecord? {
         let requestedName = (path as NSString).lastPathComponent
-        // 再配置候補のファイル名索引を一度だけ構築し、索引に無いファイル名
-        // (=どの保存状態とも同名でない新規の本)は全走査せず即 nil を返す
+        // 再配置候補の索引を一度だけ構築し、索引に無いファイル名
+        // (=どの保存状態とも同名でない新規の本)は何も読まず即 nil を返す
         // (cooViewer-3ri。以後は writeState が増分維持)
         ensureRelocationIndex()
-        guard relocatableNames?.contains(requestedName) == true else { return nil }
-        relocateFullScanCount += 1  // 検証用: 高コストな全走査に入った回数(3ri)
-        guard let files = try? FileManager.default.contentsOfDirectory(
-            at: directory, includingPropertiesForKeys: nil) else { return nil }
-        for file in files where file.pathExtension == "json"
-            && file.lastPathComponent != "recents.json" {
-            guard let data = try? Data(contentsOf: file),
-                  var state = try? JSONDecoder().decode(BookStateRecord.self, from: data),
-                  // 未知の新版(version>2)は loadStateResult 同様に触らない。
-                  // v2 構造で再エンコードすると v3 専用フィールドを落として書き戻し、
-                  // 旧ビルドが将来版の状態を破壊してしまう(cooViewer-358)
-                  state.version <= 2,
+        guard let candidates = relocationCandidates?[requestedName] else { return nil }
+        relocateFullScanCount += 1  // 検証用: 同名の候補の確認に入った回数(3ri)
+        for name in candidates {
+            let file = directory.appendingPathComponent(name)
+            // 索引を作った後に変わった・消えた JSON もあるので、候補は必ず読み直して条件を確かめる
+            guard var state = relocatableState(at: file),
                   (state.path as NSString).lastPathComponent == requestedName,
                   state.path != path,
                   let bookmarkData = state.urlBookmark else { continue }
@@ -304,24 +291,33 @@ final class BookHistoryStore {
         return nil
     }
 
-    /// 再配置候補のファイル名索引を一度だけ構築する(cooViewer-3ri)。既存の全状態
-    /// ファイルを 1 回だけ走査し、bookmark 付き(=移動追跡できる)状態のファイル名を
-    /// 集める。以後は writeState が増分維持するので、走査はセッション毎 1 回で済む。
-    /// version>2 は relocateState の走査でも触らないので索引にも入れない
+    /// 移動を追える状態(bookmark 付き・既知の版)だけを読む。索引の構築と候補の確認で同じ条件を使う
+    private func relocatableState(at file: URL) -> BookStateRecord? {
+        relocationReadCount += 1
+        guard let data = try? Data(contentsOf: file),
+              let state = try? JSONDecoder().decode(BookStateRecord.self, from: data),
+              // 未知の新版(version>2)は loadStateResult 同様に触らない。
+              // v2 構造で再エンコードすると v3 専用フィールドを落として書き戻し、
+              // 旧ビルドが将来版の状態を破壊してしまう(cooViewer-358)
+              state.version <= 2, state.urlBookmark != nil else { return nil }
+        return state
+    }
+
+    /// 再配置候補の索引を一度だけ構築する(cooViewer-3ri)。既存の全状態
+    /// ファイルを 1 回だけ走査し、移動を追える状態を本のファイル名ごとに
+    /// 集める。以後は writeState が増分維持するので、走査はセッション毎 1 回で済む
     private func ensureRelocationIndex() {
-        guard relocatableNames == nil else { return }
-        var names: Set<String> = []
+        guard relocationCandidates == nil else { return }
+        var candidates: [String: [String]] = [:]
         if let files = try? FileManager.default.contentsOfDirectory(
             at: directory, includingPropertiesForKeys: nil) {
             for file in files where file.pathExtension == "json"
                 && file.lastPathComponent != "recents.json" {
-                guard let data = try? Data(contentsOf: file),
-                      let state = try? JSONDecoder().decode(BookStateRecord.self, from: data),
-                      state.version <= 2, state.urlBookmark != nil else { continue }
-                names.insert((state.path as NSString).lastPathComponent)
+                guard let state = relocatableState(at: file) else { continue }
+                candidates.addCandidate(file.lastPathComponent, forBookAt: state.path)
             }
         }
-        relocatableNames = names
+        relocationCandidates = candidates
     }
 
     // MARK: - 最近使った本
@@ -363,8 +359,7 @@ final class BookHistoryStore {
 
     /// 先頭挿入+重複除去。保持は 50 件まで(表示は OpenRecentLimit で切る)
     private func touchRecents(path: String) {
-        let limit = defaults.object(forKey: "OpenRecentLimit") as? Int ?? 10
-        guard limit > 0 else {
+        guard openRecentLimit > 0 else {
             writeRecents([])  // 0 で機能無効(§7.2)
             return
         }
@@ -375,10 +370,24 @@ final class BookHistoryStore {
         recentExistence[path] = true  // 今開いた本は在る(再確認を待たず表示へ戻す)
     }
 
-    /// 表示上限(OpenRecentLimit。保持自体は 50 件)
-    var openRecentLimit: Int {
-        defaults.object(forKey: "OpenRecentLimit") as? Int ?? 10
+    /// 設定画面が書き、ここでは読むだけのキー(仕様書 §6.1)
+    private enum SettingKey {
+        static let openRecentLimit = "OpenRecentLimit"
+        static let rememberBookSettings = "RememberBookSettings"
+        static let alwaysRememberLastPage = "AlwaysRememberLastPage"
     }
+
+    /// 表示上限(OpenRecentLimit。保持自体は 50 件)。既定値を登録していない defaults でも、
+    /// 未設定を 0(機能無効)と取り違えない
+    var openRecentLimit: Int {
+        defaults.object(forKey: SettingKey.openRecentLimit) as? Int ?? SettingsStore.defaultOpenRecentLimit
+    }
+
+    /// 本ごとの表示設定を残すか(§7.1)
+    private var remembersBookSettings: Bool { defaults.bool(forKey: SettingKey.rememberBookSettings) }
+
+    /// 最近の一覧から外れた本の最終ページも残すか(§7.3)
+    private var alwaysRemembersLastPage: Bool { defaults.bool(forKey: SettingKey.alwaysRememberLastPage) }
 
     /// 保持中の最近の一覧(正規化パス、新しい順)。実在確認はしない
     func recentPaths() -> [String] { loadRecents().map(\.path) }
@@ -447,10 +456,10 @@ final class BookHistoryStore {
     /// 自身は在るものとして扱う。一覧内の素の位置が上限未満なら、先行する実在
     /// エントリも上限未満なので I/O なしで true。上限以上のときだけ先行エントリの
     /// 実在をメインアクター外で数える(消えた本が前にあれば繰り上がる)
-    func isWithinRecentLimit(path rawPath: String) async -> Bool {
+    func isWithinRecentLimit(key: BookHistoryKey) async -> Bool {
         let limit = openRecentLimit
         guard limit > 0 else { return false }
-        let path = normalize(rawPath)
+        let path = key.path
         let paths = loadRecents().map(\.path)
         guard let index = paths.firstIndex(of: path) else { return false }
         if index < limit { return true }
@@ -488,8 +497,8 @@ final class BookHistoryStore {
         return existence
     }
 
-    func noteOpened(path rawPath: String) {
-        let path = normalize(rawPath)
+    func noteOpened(key: BookHistoryKey) {
+        let path = key.path
         // 開き直した本は次の保存で必ず同一性を確かめる(閉じている間の差替えを拾う)
         bookmarkedFiles[path]?.checkedAt = -.infinity
         updateState(forNormalizedPath: path) { state in
@@ -500,13 +509,15 @@ final class BookHistoryStore {
     }
 
     /// 閉じる/切替時に表示中ページを記録(§7.2, §7.3)。
-    /// pagePath はそのページの本の中の相対パス(照合用)
+    /// pagePath はそのページの本の中の相対パス(照合用)。
+    /// アプリは saveImageBook で保存し、これは位置と最近の一覧だけを書くテスト用の入口
+    /// (位置の反映は同じ applyImagePosition。表示名・設定・URL ブックマークは書かない)
     func noteClosed(path rawPath: String, pageIndex: Int, pagePath: String? = nil) {
-        let path = normalize(rawPath)
+        let path = key(for: rawPath).path
         updateState(forNormalizedPath: path) { state in
             state.applyImagePosition(
                 pageIndex: pageIndex, pagePath: pagePath,
-                rememberBeyondRecents: defaults.bool(forKey: "AlwaysRememberLastPage"),
+                rememberBeyondRecents: alwaysRemembersLastPage,
                 closedAt: Date().timeIntervalSince1970)
         }
         touchRecents(path: path)
@@ -520,27 +531,28 @@ final class BookHistoryStore {
     /// forceRememberBeyondRecents: コレクション(合本)経由の子 EPUB 用。
     /// 子は意図的に recents へ入れないため、復元ゲート(inRecents ||
     /// rememberBeyondRecents)を書込時に通しておかないと保存が永遠に
-    /// 復元されない(§7.3 write-time 意味論の継承)
+    /// 復元されない(§7.3 write-time 意味論の継承)。
+    /// アプリは saveReflowBook で保存し、これはテストとベンチ
+    /// (Scripts/bench/book-state.swift)用の入口(位置の反映は同じ applyReflowPosition。
+    /// 段組み・しおり・実測ページ数は書かない)
     func noteClosedReflow(path rawPath: String, spineIndex: Int,
                           progression: Double, idref: String? = nil,
                           forceRememberBeyondRecents: Bool = false) {
-        let path = normalize(rawPath)
+        let path = key(for: rawPath).path
         updateState(forNormalizedPath: path) { state in
             state.applyReflowPosition(
                 .init(spineIndex: spineIndex, progression: progression, idref: idref),
-                rememberBeyondRecents: defaults.bool(forKey: "AlwaysRememberLastPage")
-                    || forceRememberBeyondRecents)
+                rememberBeyondRecents: alwaysRemembersLastPage || forceRememberBeyondRecents)
             state.discardOrphanedCensus()
             updateURLBookmark(&state, path: path)
         }
     }
 
     /// リフロー EPUB の保存位置(savedPage と同じ復元可否ゲート)。
-    /// inRecents は isWithinRecentLimit(path:) の結果
-    func savedReflowPosition(forPath rawPath: String, inRecents: Bool)
+    /// inRecents は isWithinRecentLimit(key:) の結果
+    func savedReflowPosition(forKey key: BookHistoryKey, inRecents: Bool)
         -> (spineIndex: Int, progression: Double, idref: String?)? {
-        let path = normalize(rawPath)
-        guard let state = loadState(forNormalizedPath: path),
+        guard let state = loadState(forNormalizedPath: key.path),
               let position = state.lastReflowPosition else { return nil }
         guard inRecents || state.rememberBeyondRecents == true else { return nil }
         return (position.spineIndex, position.progression, position.idref)
@@ -548,10 +560,9 @@ final class BookHistoryStore {
 
     /// リフロー EPUB のしおりを読む。画像本の settings() と同じく
     /// recents の復元ゲートは掛けない(仕様書 §4.7、§7.1)
-    func savedReflowBookmarks(forPath rawPath: String)
+    func savedReflowBookmarks(forKey key: BookHistoryKey)
         -> [(name: String, spineIndex: Int, progression: Double, idref: String?)] {
-        let path = normalize(rawPath)
-        guard let state = loadState(forNormalizedPath: path) else { return [] }
+        guard let state = loadState(forNormalizedPath: key.path) else { return [] }
         return state.reflowBookmarks.map {
             ($0.name, $0.spineIndex, $0.progression, $0.idref)
         }
@@ -560,11 +571,11 @@ final class BookHistoryStore {
     /// リフロー EPUB のしおりを保存する。Washi の型を永続層へ持ち込まず、
     /// BookStateRecord.ReflowPosition と同じタプル境界を維持する(設計書 §2.4)
     func noteReflowBookmarks(
-        path rawPath: String,
+        key: BookHistoryKey,
         bookmarks: [(name: String, spineIndex: Int,
                      progression: Double, idref: String?)]
     ) {
-        let path = normalize(rawPath)
+        let path = key.path
         updateState(forNormalizedPath: path) { state in
             state.applyReflowBookmarks(bookmarks.map {
                 .init(name: $0.name, position: .init(
@@ -577,28 +588,26 @@ final class BookHistoryStore {
 
     /// リフロー EPUB の census(全文ページ実測)を保存する。位置と同居させ、
     /// 存在する状態にだけ追記する(census だけのために新規状態は作らない)
-    func noteReflowCensus(path rawPath: String, metricsKey: String,
+    func noteReflowCensus(key: BookHistoryKey, metricsKey: String,
                           counts: [Int], releaseIdentifier: String?) {
-        updateState(forNormalizedPath: normalize(rawPath), creatingIfAbsent: false) { state in
+        updateState(forNormalizedPath: key.path, creatingIfAbsent: false) { state in
             state.applyCensus(.init(metricsKey: metricsKey, counts: counts,
                                     releaseIdentifier: releaseIdentifier))
         }
     }
 
     /// 保存済みの census(再オープン時の注入用。整合検証は注入側=Washi が行う)
-    func savedReflowCensus(forPath rawPath: String)
+    func savedReflowCensus(forKey key: BookHistoryKey)
         -> (metricsKey: String, counts: [Int], releaseIdentifier: String?)? {
-        let path = normalize(rawPath)
-        guard let state = loadState(forNormalizedPath: path),
+        guard let state = loadState(forNormalizedPath: key.path),
               let census = state.censusRecords.first ?? state.lastCensus else { return nil }
         return (census.metricsKey, census.counts, census.releaseIdentifier)
     }
 
     /// 指定した表示メトリクスの census を返す(cooViewer-oxr.45、設計書 §2.4)
-    func savedReflowCensus(forPath rawPath: String, metricsKey: String)
+    func savedReflowCensus(forKey key: BookHistoryKey, metricsKey: String)
         -> (metricsKey: String, counts: [Int], releaseIdentifier: String?)? {
-        let path = normalize(rawPath)
-        guard let state = loadState(forNormalizedPath: path) else { return nil }
+        guard let state = loadState(forNormalizedPath: key.path) else { return nil }
         let census = state.censusRecords.first { $0.metricsKey == metricsKey }
             ?? (state.lastCensus?.metricsKey == metricsKey ? state.lastCensus : nil)
         guard let census else { return nil }
@@ -612,10 +621,10 @@ final class BookHistoryStore {
     /// 同じ規則)。auto(0)は「固定なし」= 既定のため保存しない(空状態の
     /// 肥大を防ぐ)。復元側(savedReflowColumnMode)は marks と同じく recents
     /// ゲートを持たない(cooViewer-0dh)
-    func noteReflowColumnMode(path rawPath: String, columnMode: Int) {
-        let path = normalize(rawPath)
+    func noteReflowColumnMode(key: BookHistoryKey, columnMode: Int) {
+        let path = key.path
         updateState(forNormalizedPath: path) { state in
-            state.applyColumnMode(columnMode, remember: defaults.bool(forKey: "RememberBookSettings"))
+            state.applyColumnMode(columnMode, remember: remembersBookSettings)
             state.discardOrphanedCensus()
             if state.columnMode != nil { updateURLBookmark(&state, path: path) }
         }
@@ -623,22 +632,21 @@ final class BookHistoryStore {
 
     /// 保存済みの columnMode(s キーの単/見開き固定)。marks と同様に
     /// 表示設定なので recents ゲートは掛けない(§7.1 の settings() と同型)
-    func savedReflowColumnMode(forPath rawPath: String) -> Int? {
-        loadState(forNormalizedPath: normalize(rawPath))?.columnMode
+    func savedReflowColumnMode(forKey key: BookHistoryKey) -> Int? {
+        loadState(forNormalizedPath: key.path)?.columnMode
     }
 
     /// 保存ページの探索(仕様書 §4.1.2 手順 7)。
     /// 旧仕様どおり、最近の一覧に残っている本はいつでも、外れた本は
     /// AlwaysRememberLastPage が ON のときだけ復元できる(§7.3)。
     /// page==0 は「復帰なし」と不可分のため返さない。
-    /// inRecents は isWithinRecentLimit(path:) の結果(「最近の一覧に残っている」
+    /// inRecents は isWithinRecentLimit(key:) の結果(「最近の一覧に残っている」
     /// は表示上限 OpenRecentLimit 内で判定する。保持自体は 50 件。旧仕様の
     /// 「一覧から外れたら要 AlwaysRemember」と一致。実在確認を伴うため呼び出し側が
     /// メインアクター外で済ませて渡す)
-    func savedPage(forPath rawPath: String, inRecents: Bool,
+    func savedPage(forKey key: BookHistoryKey, inRecents: Bool,
                    pathOnly: Bool = false, includingIndexOnly: Bool = false) -> (page: Int, pagePath: String?)? {
-        let path = normalize(rawPath)
-        guard let state = loadState(forNormalizedPath: path),
+        guard let state = loadState(forNormalizedPath: key.path),
               let page = state.lastPageIndex else { return nil }
         // 部分本の先頭にも有効なパスがあるため、旧番号の「復帰なし」と区別する(設計書 §7.4、§2.4)。
         if pathOnly {
@@ -654,9 +662,8 @@ final class BookHistoryStore {
 
     // MARK: - 本ごとの設定としおり
 
-    func settings(displayName: String, path rawPath: String) -> SavedBookSettings? {
-        let path = normalize(rawPath)
-        guard let state = loadState(forNormalizedPath: path) else { return nil }
+    func settings(forKey key: BookHistoryKey) -> SavedBookSettings? {
+        guard let state = loadState(forNormalizedPath: key.path) else { return nil }
         return SavedBookSettings(
             readMode: state.readMode.flatMap(ReadMode.init(rawValue:)),
             sortMode: state.sortMode.flatMap(SortMode.init(rawValue:)),
@@ -670,11 +677,11 @@ final class BookHistoryStore {
     /// 保存。bookmarks は RememberBookSettings 無関係に保存される(§7.1)。
     /// readMode/sortMode/marks は RememberBookSettings が ON のときだけ残る
     /// (OFF での保存は旧仕様どおり既存値も消す)
-    func save(displayName: String, path rawPath: String, settings: SavedBookSettings) {
-        let path = normalize(rawPath)
+    func save(displayName: String, key: BookHistoryKey, settings: SavedBookSettings) {
+        let path = key.path
         updateState(forNormalizedPath: path) { state in
             state.displayName = displayName
-            state.applySettings(settings, remember: defaults.bool(forKey: "RememberBookSettings"))
+            state.applySettings(settings, remember: remembersBookSettings)
             updateURLBookmark(&state, path: path)
         }
     }
@@ -684,20 +691,19 @@ final class BookHistoryStore {
     /// 位置と設定を同じ状態へ反映し、JSON の更新は一回にする(仕様書 §7)。
     /// 最近の一覧の write-time 意味論は noteClosed と同じ。
     @discardableResult
-    func saveImageBook(path rawPath: String, snapshot: ImageBookStateSnapshot) -> SaveResult {
-        let path = normalize(rawPath)
+    func saveImageBook(key: BookHistoryKey, snapshot: ImageBookStateSnapshot) -> SaveResult {
+        let path = key.path
         let result = updateState(forNormalizedPath: path) { state in
             state.displayName = snapshot.displayName
             if !snapshot.isUnreadableVolume {
                 state.applyImagePosition(
                     pageIndex: snapshot.pageIndex, pagePath: snapshot.pagePath,
-                    rememberBeyondRecents: defaults.bool(forKey: "AlwaysRememberLastPage"),
+                    rememberBeyondRecents: alwaysRemembersLastPage,
                     closedAt: Date().timeIntervalSince1970)
             }
             let storedMarks = state.marks
             let storedBookmarks = state.bookmarks
-            state.applySettings(snapshot.settings,
-                                remember: defaults.bool(forKey: "RememberBookSettings"))
+            state.applySettings(snapshot.settings, remember: remembersBookSettings)
             // 再解釈・正規化せず読込時の配列を保ち、番号のずれを永続化しない(設計書 §7.4、§2.4)。
             if snapshot.isPartial {
                 state.marks = storedMarks
@@ -712,15 +718,13 @@ final class BookHistoryStore {
     /// 位置・しおり・表示設定を反映した最終状態にだけ実測を相乗りさせる。
     /// EPUB のデバウンス保存は最近の一覧を並べ替えない(設計書 §2.4)。
     @discardableResult
-    func saveReflowBook(path rawPath: String, snapshot: ReflowBookStateSnapshot) -> SaveResult {
-        let path = normalize(rawPath)
+    func saveReflowBook(key: BookHistoryKey, snapshot: ReflowBookStateSnapshot) -> SaveResult {
+        let path = key.path
         return updateState(forNormalizedPath: path) { state in
             state.applyReflowPosition(
                 snapshot.position,
-                rememberBeyondRecents: defaults.bool(forKey: "AlwaysRememberLastPage")
-                    || snapshot.forceRememberBeyondRecents)
-            state.applyColumnMode(snapshot.columnMode,
-                                  remember: defaults.bool(forKey: "RememberBookSettings"))
+                rememberBeyondRecents: alwaysRemembersLastPage || snapshot.forceRememberBeyondRecents)
+            state.applyColumnMode(snapshot.columnMode, remember: remembersBookSettings)
             state.applyReflowBookmarks(snapshot.bookmarks)
             if !state.isEmptyIgnoringCensus, let census = snapshot.census {
                 state.applyCensus(census)
@@ -875,12 +879,90 @@ final class BookHistoryStore {
             if let url = try? URL(resolvingBookmarkData: data,
                                   options: [.withoutUI, .withoutMounting],
                                   relativeTo: nil, bookmarkDataIsStale: &stale) {
-                return normalize(url.path)
+                return key(for: url.path).path
             }
         }
         if let path = entry["temppath"] as? String {
-            return normalize(path)
+            return key(for: path).path
         }
         return nil
+    }
+}
+
+// MARK: - 生のパスを受ける入口
+
+/// 鍵を持たない呼び出し側(合本の巻ごとの照合とテスト)のための入口。呼ぶたびにその場でリンクを解決するので、
+/// 開いている本の読み書きには使わず、本や EPUB のセッションが持つ鍵を渡す(設計書 §7.3)
+extension BookHistoryStore {
+    func isWithinRecentLimit(path: String) async -> Bool { await isWithinRecentLimit(key: key(for: path)) }
+
+    func noteOpened(path: String) { noteOpened(key: key(for: path)) }
+
+    func savedReflowPosition(forPath path: String, inRecents: Bool)
+        -> (spineIndex: Int, progression: Double, idref: String?)? {
+        savedReflowPosition(forKey: key(for: path), inRecents: inRecents)
+    }
+
+    func savedReflowBookmarks(forPath path: String)
+        -> [(name: String, spineIndex: Int, progression: Double, idref: String?)] {
+        savedReflowBookmarks(forKey: key(for: path))
+    }
+
+    func noteReflowBookmarks(
+        path: String,
+        bookmarks: [(name: String, spineIndex: Int, progression: Double, idref: String?)]
+    ) {
+        noteReflowBookmarks(key: key(for: path), bookmarks: bookmarks)
+    }
+
+    func noteReflowCensus(path: String, metricsKey: String, counts: [Int], releaseIdentifier: String?) {
+        noteReflowCensus(key: key(for: path), metricsKey: metricsKey, counts: counts,
+                         releaseIdentifier: releaseIdentifier)
+    }
+
+    func savedReflowCensus(forPath path: String)
+        -> (metricsKey: String, counts: [Int], releaseIdentifier: String?)? {
+        savedReflowCensus(forKey: key(for: path))
+    }
+
+    func savedReflowCensus(forPath path: String, metricsKey: String)
+        -> (metricsKey: String, counts: [Int], releaseIdentifier: String?)? {
+        savedReflowCensus(forKey: key(for: path), metricsKey: metricsKey)
+    }
+
+    func noteReflowColumnMode(path: String, columnMode: Int) {
+        noteReflowColumnMode(key: key(for: path), columnMode: columnMode)
+    }
+
+    func savedReflowColumnMode(forPath path: String) -> Int? { savedReflowColumnMode(forKey: key(for: path)) }
+
+    func savedPage(forPath path: String, inRecents: Bool, pathOnly: Bool = false,
+                   includingIndexOnly: Bool = false) -> (page: Int, pagePath: String?)? {
+        savedPage(forKey: key(for: path), inRecents: inRecents, pathOnly: pathOnly,
+                  includingIndexOnly: includingIndexOnly)
+    }
+
+    func settings(displayName: String, path: String) -> SavedBookSettings? { settings(forKey: key(for: path)) }
+
+    func save(displayName: String, path: String, settings: SavedBookSettings) {
+        save(displayName: displayName, key: key(for: path), settings: settings)
+    }
+
+    @discardableResult
+    func saveImageBook(path: String, snapshot: ImageBookStateSnapshot) -> SaveResult {
+        saveImageBook(key: key(for: path), snapshot: snapshot)
+    }
+
+    @discardableResult
+    func saveReflowBook(path: String, snapshot: ReflowBookStateSnapshot) -> SaveResult {
+        saveReflowBook(key: key(for: path), snapshot: snapshot)
+    }
+}
+
+private extension [String: [String]] {
+    /// 本のパスのファイル名へ、その状態の JSON を加える。保存のたびに呼ばれるので同じ JSON は重ねず、見つけた順を保つ
+    mutating func addCandidate(_ stateFileName: String, forBookAt path: String) {
+        let name = (path as NSString).lastPathComponent
+        if self[name]?.contains(stateFileName) != true { self[name, default: []].append(stateFileName) }
     }
 }

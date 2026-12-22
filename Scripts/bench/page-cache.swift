@@ -1,7 +1,8 @@
 import CoreGraphics
 import Foundation
 
-/// PageCache.swift と一緒に swiftc -O -parse-as-library でコンパイルする。
+/// PageCache.swift と、それが使う ByteBudgetLRU.swift・MemoryPressureMonitor.swift と一緒に
+/// swiftc -O -wmo -parse-as-library でコンパイルする(コマンドは README.md)。
 /// 同じメインアクターの読者からの命中を測り、隔離の変更前後を比較する。
 /// 変更前の actor 版を測るときだけ -D PAGE_CACHE_ACTOR を渡す。
 @main

@@ -6,7 +6,6 @@ import os
 struct DisplayColorTarget: Sendable, Equatable {
     private static let identityCache = OSAllocatedUnfairLock(initialState: [CGColorSpace: String]())
     private static let maxCachedColorSpaces = 64
-    private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
 
     let rgb: CGColorSpace
     let gray: CGColorSpace?
@@ -26,16 +25,7 @@ struct DisplayColorTarget: Sendable, Equatable {
         if let cached = identityCache.withLock({ $0[space] }) { return cached }
         let computed: String
         if let data = space.copyICCData() as Data? {
-            let digest = SHA256.hash(data: data)
-            computed = String(unsafeUninitializedCapacity: 64) { buffer in
-                var i = 0
-                for byte in digest {
-                    buffer[i] = hexDigits[Int(byte >> 4)]
-                    buffer[i + 1] = hexDigits[Int(byte & 0x0F)]
-                    i += 2
-                }
-                return 64
-            }
+            computed = SHA256.hash(data: data).lowercaseHex
         } else {
             computed = "\(space.name as String? ?? "unnamed"):\(space.model.rawValue):\(space.numberOfComponents)"
         }

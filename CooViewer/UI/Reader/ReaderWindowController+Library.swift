@@ -19,7 +19,6 @@ extension ReaderWindowController {
     func saveCurrentBookState() {
         // 開けなかった本(空のプレースホルダ)は履歴・設定に記録しない
         guard let book, book.pageCount > 0, !book.isSyntheticPreview else { return }
-        let path = book.source.url.path
         let persistence = imageBookPersistence.flatMap { $0.bookID == ObjectIdentifier(book) ? $0 : nil }
         // ページ番号に加えて「どのファイルか」も添える(新規キー)。次回開いたとき
         // エントリ列が変わっていても(ネスト展開の失敗・並び替え)照合できる
@@ -49,7 +48,7 @@ extension ReaderWindowController {
             currentPagePath = missing.path
         }
         history.saveImageBook(
-            path: path, snapshot: .init(
+            key: book.historyKey, snapshot: .init(
                 displayName: book.displayName, pageIndex: pageIndex,
                 pagePath: currentPagePath,
                 settings: .init(readMode: book.readMode, sortMode: book.sortMode,
@@ -64,11 +63,11 @@ extension ReaderWindowController {
     /// 以降(特に「前回のページへ?」の確認ダイアログ)は行わない
     func restoreBookState(for book: Book, skipPageRestore: Bool, generation: Int) async -> ImageBookPersistence? {
         let store = history
-        let path = book.source.url.path
+        let key = book.historyKey
         let complete = await book.source.excludedChildCount() == 0 && !book.isPartial
         guard generation == openGeneration else { return nil }
         // 復元ゲートで移動しない設定でも、欠落した保存位置の保護は必要(設計書 §7.4)。
-        let storedPage = store.savedPage(forPath: path, inRecents: true, pathOnly: book.isPartial,
+        let storedPage = store.savedPage(forKey: key, inRecents: true, pathOnly: book.isPartial,
                                          includingIndexOnly: book.isPartial)
         let missingPage: (index: Int, path: String?)?
         if let storedPage,
@@ -82,7 +81,7 @@ extension ReaderWindowController {
                                  navigationRevision: book.explicitNavigationRevision, missingPage: missingPage,
                                  landedOnCardAnchor: landedOnCardAnchor)
         }
-        if let saved = store.settings(displayName: book.displayName, path: path) {
+        if let saved = store.settings(forKey: key) {
             if let readMode = saved.readMode { book.readMode = readMode }
             if let sortMode = saved.sortMode, sortMode != book.sortMode {
                 _ = await book.setSortMode(sortMode).value
@@ -109,9 +108,9 @@ extension ReaderWindowController {
         }
         // 復元ページは履歴を更新する前に読む(仕様書 §4.1.2: 手順 7 → 8 の順)。
         // 復元ゲートの実在確認はメインアクター外(上限内なら I/O なし)
-        let inRecents = await store.isWithinRecentLimit(path: path)
+        let inRecents = await store.isWithinRecentLimit(key: key)
         guard generation == openGeneration else { return nil }
-        let restorePage = store.savedPage(forPath: path, inRecents: inRecents, pathOnly: book.isPartial)
+        let restorePage = store.savedPage(forKey: key, inRecents: inRecents, pathOnly: book.isPartial)
 
         // 最終ページ復元(GoToLastPage: 0=確認/1=自動/2=無効。§7.3)。
         // ページパスが記録されていれば同じファイルのページへ照合し直す
@@ -217,7 +216,7 @@ extension ReaderWindowController {
             if isThumbnailOverlayVisible { presentThumbnailOverlay(for: book) }
         } else {
             // シート中の本切替でも、同意した編集対象だけに書き戻す(仕様書 §4.7.2)。
-            history.save(displayName: book.displayName, path: book.source.url.path,
+            history.save(displayName: book.displayName, key: book.historyKey,
                 settings: .init(readMode: book.readMode, sortMode: book.sortMode,
                                 marks: book.marks, bookmarks: book.bookmarks))
         }
@@ -423,16 +422,13 @@ extension ReaderWindowController {
             return
         }
         if book.moveNext() == .hitEnd {
-            switch settings.loopCheck {
-            case 0:
+            switch settings.loopPolicy.atEnd {
+            case .wrap:
                 book.goToFirst()
-            case 1, 2:
-                openAdjacentBook(forward: true, fromSlideshow: true)
+            case .openAdjacent(let openLast):
+                openAdjacentBook(forward: true, openLast: openLast, fromSlideshow: true)
                 return
-            case 3:
-                stopSlideshow()
-                return
-            default:
+            case .stop:
                 stopSlideshow()
                 return
             }
@@ -786,9 +782,7 @@ extension ReaderWindowController {
             }
             return
         }
-        let archiveEngine = settings.effectiveArchiveEngine
-        guard preparedNextBook?.path != nextPath
-                || preparedNextBook?.archiveEngine != archiveEngine,
+        guard preparedNextBook?.path != nextPath,
               SupportedTypes.isArchive(nextURL) else { return }
         preparingNextBookPath = nextPath
         // 準備対象は「今の本の次の兄弟」。準備中に別の本へ切り替わったら、古い
@@ -806,8 +800,7 @@ extension ReaderWindowController {
             defer { self?.preparingNextBookPath = nil }
             guard let source = try? await BookSourceFactory.make(
                 for: nextURL,
-                readSubFolders: readSubFolders,
-                archiveEngine: archiveEngine) else { return }
+                readSubFolders: readSubFolders) else { return }
             guard book != nil, self?.book === book else { return }
             // パスワード書庫は解除 UI が必要なため展開はしない(開く時に通常フロー)
             if await !source.isEncrypted() {
@@ -819,7 +812,7 @@ extension ReaderWindowController {
             guard let self, let book, self.book === book,
                   self.settings.archiveSpoolSizeLimit == spoolLimit,
                   self.settings.archiveSpoolPolicy == spoolPolicy else { return }
-            preparedNextBook = (nextPath, source, archiveEngine)
+            preparedNextBook = (nextPath, source)
         }
     }
 

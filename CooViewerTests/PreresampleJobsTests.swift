@@ -140,6 +140,41 @@ final class PreresampleJobsTests: XCTestCase {
         XCTAssertEqual(active, 0)
     }
 
+    /// 同じページでも処理条件が変わったら、進行中の計算へ合流せずやり直す(設計書 §5)。
+    func testChangedConfigurationRestartsRunningPage() async {
+        struct Configuration: Hashable {
+            let targetWidth: Int
+            let printAppearanceTag: String
+        }
+        let jobs = await MainActor.run { PreresampleJobs() }
+        let started = expectation(description: "旧条件の処理開始")
+        let cancelled = expectation(description: "旧条件の処理を取消し")
+        let restarted = expectation(description: "新条件の処理開始")
+        let release = AsyncStream<Void>.makeStream()
+        await jobs.replacePlan(["book#4"])
+        let old = Task {
+            await jobs.run(key: "book#4", entryID: 4,
+                           configuration: Configuration(targetWidth: 16, printAppearanceTag: "")) {
+                await withTaskCancellationHandler {
+                    started.fulfill()
+                    for await _ in release.stream { }
+                } onCancel: {
+                    cancelled.fulfill()
+                }
+            }
+        }
+        await fulfillment(of: [started], timeout: 3)
+        await jobs.run(key: "book#4", entryID: 4,
+                       configuration: Configuration(targetWidth: 16, printAppearanceTag: "~pa1s")) {
+            restarted.fulfill()
+        }
+        await fulfillment(of: [cancelled, restarted], timeout: 3)
+        release.continuation.finish()
+        await old.value
+        let active = await jobs.activeCount
+        XCTAssertEqual(active, 0)
+    }
+
     func testRetainedJobsStayWithinNewPrediction() async {
         let jobs = await MainActor.run { PreresampleJobs() }
         let first = keys([[2, 3], [4, 5]])

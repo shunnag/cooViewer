@@ -30,12 +30,12 @@ final class AssemblyAbortTests: XCTestCase {
                 try Task.checkCancellation()
             }
         }
-        let factory = ArchiveEngineFactory(openFile: { kind, path, role in
+        let factory = ArchiveEngineFactory(openFile: { path, role in
             let name = URL(fileURLWithPath: path).lastPathComponent
             let fail = state.withLock { $0.calls[name, default: 0] += 1; return $0.fail && name == "bad.zip" }
             if fail { throw KaitoError.io(ENOSPC) }
-            return try ArchiveEngineFactory.live.openFile(kind, path, role)
-        }, openData: { _, _, _ in nil })
+            return try ArchiveEngineFactory.live.openFile(path, role)
+        }, openData: { _, _ in nil })
         let source = NestedFolderSource(folder: try FolderSource(url: root, readSubFolders: false),
                                         engineFactory: factory, retryPolicy: policy)
         let finished = expectation(description: "停止した子を待たずに失敗する")
@@ -86,14 +86,14 @@ final class AssemblyAbortTests: XCTestCase {
             }
             if stop { hung.fulfill(); await gate.wait(); try Task.checkCancellation() }
         }
-        let factory = ArchiveEngineFactory(openFile: { kind, path, role in
+        let factory = ArchiveEngineFactory(openFile: { path, role in
             let fail = state.withLock {
                 if path.hasSuffix("-bad.zip") { $0.paths.append(URL(fileURLWithPath: path)); return $0.fail }
                 return false
             }
             if fail { throw KaitoError.io(EACCES) }
-            return try ArchiveEngineFactory.live.openFile(kind, path, role)
-        }, openData: { _, _, _ in nil })
+            return try ArchiveEngineFactory.live.openFile(path, role)
+        }, openData: { _, _ in nil })
         let source = try ArchiveSource(url: outer, engineFactory: factory, retryPolicy: policy)
         let finished = expectation(description: "書庫も子を join しない")
         let returned = OSAllocatedUnfairLock(initialState: false)
@@ -133,13 +133,13 @@ final class AssemblyAbortTests: XCTestCase {
         policy.maxTotalSleep = .zero
         policy.now = { clock.now }
         policy.sleep = { try await clock.sleep($0) }
-        let factory = ArchiveEngineFactory(openFile: { kind, path, role in
+        let factory = ArchiveEngineFactory(openFile: { path, role in
             if path.hasSuffix("-inner.zip") {
                 let first = paths.withLock { $0.append(URL(fileURLWithPath: path)); return $0.count == 1 }
                 if first { throw KaitoError.io(EMFILE) }
             }
-            return try ArchiveEngineFactory.live.openFile(kind, path, role)
-        }, openData: { _, _, _ in nil })
+            return try ArchiveEngineFactory.live.openFile(path, role)
+        }, openData: { _, _ in nil })
         var archive: ArchiveSource? = try ArchiveSource(url: outer, engineFactory: factory, retryPolicy: policy)
         let failure = await AssemblyAbortTests.failure(try XCTUnwrap(archive))
         XCTAssertEqual(failure?.failures.first?.retryClass, .transient)
@@ -337,11 +337,11 @@ final class AssemblyAbortTests: XCTestCase {
         try nestedZip().write(to: outer)
         let calls = OSAllocatedUnfairLock(initialState: [String]())
         let probes = OSAllocatedUnfairLock(initialState: [URL]())
-        let factory = ArchiveEngineFactory(openFile: { kind, path, role in
+        let factory = ArchiveEngineFactory(openFile: { path, role in
             calls.withLock { $0.append(URL(fileURLWithPath: path).lastPathComponent) }
             if path.hasSuffix("-bad.zip") { throw KaitoError.io(EIO) }
-            return try ArchiveEngineFactory.live.openFile(kind, path, role)
-        }, openData: { _, _, _ in nil })
+            return try ArchiveEngineFactory.live.openFile(path, role)
+        }, openData: { _, _ in nil })
         var policy = AssemblyRetryPolicy.immediate
         policy.delays = []
         policy.networkExtraDelay = nil
@@ -376,15 +376,15 @@ final class AssemblyAbortTests: XCTestCase {
             opened.withLock { $0.append(path) }
             if path == "bad.zip" { throw KaitoError.io(EACCES) }
         }
-        let factory = ArchiveEngineFactory(openFile: { kind, path, role in
-            guard let engine = try ArchiveEngineFactory.live.openFile(kind, path, role) else { return nil }
+        let factory = ArchiveEngineFactory(openFile: { path, role in
+            guard let engine = try ArchiveEngineFactory.live.openFile(path, role) else { return nil }
             if path == outer.path {
                 return AssemblyReadHookEngine(engine: engine) { index in
                     if index == 1 { reading.fulfill(); readGate.wait() }
                 }
             }
             return engine
-        }, openData: { _, _, _ in nil })
+        }, openData: { _, _ in nil })
         let source = try ArchiveSource(url: outer, engineFactory: factory, retryPolicy: policy)
         let finished = expectation(description: "read が戻ると失敗応答する")
         let build = Task {
@@ -445,8 +445,6 @@ private final class AssemblyReadHookEngine: ArchiveEngine {
         self.engine = engine
         self.read = read
     }
-    init?(file path: String, role: ArchiveReaderRole) { return nil }
-    init?(data: Data, role: ArchiveReaderRole) { return nil }
     func numberOfEntries() -> Int32 { engine.numberOfEntries() }
     func name(ofEntry index: Int32) -> String? { engine.name(ofEntry: index) }
     func contents(ofEntry index: Int32) -> Data? { try? readContents(ofEntry: index) }
@@ -462,8 +460,6 @@ private final class AssemblyReadHookEngine: ArchiveEngine {
     func setPassword(_ password: String) { engine.setPassword(password) }
     func solidGroup(ofEntry index: Int32) -> Int32 { engine.solidGroup(ofEntry: index) }
     func discardDecodedState() { engine.discardDecodedState() }
-    static var defaultZipLazyLocalHeaders: Bool { KaitoKitEngine.defaultZipLazyLocalHeaders }
-    static func setDefaultZipLazyLocalHeaders(_ enabled: Bool) { KaitoKitEngine.setDefaultZipLazyLocalHeaders(enabled) }
 }
 
 actor AssemblyTestGate {

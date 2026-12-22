@@ -6,7 +6,7 @@ final class PreresampleJobs {
     private struct Job {
         let id: UUID
         let entryID: Int
-        let configuration: String
+        let configuration: AnyHashable
         let task: Task<Void, Never>
     }
 
@@ -53,9 +53,11 @@ final class PreresampleJobs {
         }
     }
 
-    func run(key: String, entryID: Int, configuration: String,
+    /// configuration は処理条件。同じキーでも前回と等しくなければ、進行中の計算を捨ててやり直す(設計書 §5)。
+    func run(key: String, entryID: Int, configuration: some Hashable & Sendable,
              operation: @escaping @Sendable () async -> Void) async {
         guard !Task.isCancelled, planned.contains(key) else { return }
+        let configuration = AnyHashable(configuration)
         let job: Job
         if let running = jobs[key], running.configuration == configuration {
             job = running

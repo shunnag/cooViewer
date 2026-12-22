@@ -36,6 +36,20 @@ final class BookHistoryStoreTests: XCTestCase {
         return url.resolvingSymlinksInPath().path
     }
 
+    /// 上限が未設定でも 0(機能無効)とみなさず、登録済みの既定と同じ件数で動く(仕様書 §7.2)
+    func testRecentLimitFallsBackToTheSharedDefaultWhenUnset() throws {
+        defaults.removeObject(forKey: "OpenRecentLimit")
+        XCTAssertEqual(store.openRecentLimit, 10)
+        let path = try makeBookFile("unset-limit.cbz")
+        store.noteClosed(path: path, pageIndex: 1)
+        XCTAssertEqual(store.recentPaths(), [path])
+
+        defaults.set(0, forKey: "OpenRecentLimit")
+        XCTAssertEqual(store.openRecentLimit, 0)
+        store.noteClosed(path: path, pageIndex: 1)
+        XCTAssertEqual(store.recentPaths(), [])
+    }
+
     // MARK: - 一冊分の一括保存
 
     func testImageSnapshotWritesPositionAndSettingsTogether() throws {
@@ -468,6 +482,131 @@ final class BookHistoryStoreTests: XCTestCase {
                            path: "\(tempDir.path)/other/dup.zip")
         XCTAssertEqual(store.relocateFullScanCount, baseline + 1,
                        "同名の本は移動候補として走査する(false negative を出さない)")
+    }
+
+    /// 同名の状態があっても、読み直すのはその名前の状態だけにする(索引を作る最初の 1 巡は全件)
+    func testSameNameMissReadsOnlyTheStatesOfThatName() throws {
+        func save(_ name: String, in folder: String) throws {
+            try FileManager.default.createDirectory(at: tempDir.appendingPathComponent(folder),
+                                                    withIntermediateDirectories: true)
+            let path = try makeBookFile("\(folder)/\(name)")
+            store.save(displayName: name, path: path,
+                       settings: .init(readMode: nil, sortMode: nil, marks: PageMarks(),
+                                       bookmarks: [.init(name: folder, pageIndex: 1)]))
+        }
+        for index in 0..<6 { try save("volume\(index).zip", in: "series") }
+        try save("01.zip", in: "a")
+        try save("01.zip", in: "b")
+
+        let session = BookHistoryStore(defaults: defaults, directory: stateDir)
+        XCTAssertNil(session.settings(displayName: "new.zip", path: "\(tempDir.path)/new.zip"))
+        XCTAssertEqual(session.relocationReadCount, 8, "索引は最初の参照ミスで一度だけ全件から作る")
+        XCTAssertNil(session.settings(displayName: "01.zip", path: "\(tempDir.path)/c/01.zip"))
+        XCTAssertEqual(session.relocationReadCount, 8 + 2, "同名の 2 件だけを確かめる")
+        XCTAssertNil(session.settings(displayName: "other.zip", path: "\(tempDir.path)/other.zip"))
+        XCTAssertEqual(session.relocationReadCount, 8 + 2)
+    }
+
+    /// 索引を作った後に保存した本も、パスのハッシュと違う名前の状態ファイルも、移動先から見つかる
+    func testRelocationFindsStatesSavedAfterTheIndexAndFilesWithOtherNames() throws {
+        func bookmarks(_ name: String) -> SavedBookSettings {
+            .init(readMode: nil, sortMode: nil, marks: PageMarks(), bookmarks: [.init(name: name, pageIndex: 1)])
+        }
+        let renamed = try makeBookFile("renamed-state.zip")
+        store.save(displayName: "renamed-state.zip", path: renamed, settings: bookmarks("renamed"))
+        let stateFile = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: stateDir, includingPropertiesForKeys: nil)
+            .first { $0.pathExtension == "json" && $0.lastPathComponent != "recents.json" })
+        try FileManager.default.moveItem(at: stateFile, to: stateDir.appendingPathComponent("copied.json"))
+
+        let session = BookHistoryStore(defaults: defaults, directory: stateDir)
+        XCTAssertNil(session.settings(displayName: "new.zip", path: "\(tempDir.path)/new.zip"))  // 索引を作る
+        let late = try makeBookFile("late.zip")
+        session.save(displayName: "late.zip", path: late, settings: bookmarks("late"))
+
+        let moved = tempDir.appendingPathComponent("moved")
+        try FileManager.default.createDirectory(at: moved, withIntermediateDirectories: true)
+        for (path, name) in [(renamed, "renamed"), (late, "late")] {
+            let target = moved.appendingPathComponent((path as NSString).lastPathComponent)
+            try FileManager.default.moveItem(atPath: path, toPath: target.path)
+            XCTAssertEqual(session.settings(displayName: name, path: target.path)?.bookmarks.first?.name, name)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stateDir.appendingPathComponent("copied.json").path))
+    }
+
+    /// 状態ファイルの名前になる鍵の文字列。1 バイトでも変わると SHA-256 の名前が変わり、保存済みの
+    /// しおりと位置が見つからなくなる。期待値は正規化の関数を使わず、C の realpath と綴りから組み立てる
+    private func historyKeyCases() throws -> [(raw: String, expected: String)] {
+        let manager = FileManager.default
+        try manager.createDirectory(at: tempDir.appendingPathComponent("real/sub"), withIntermediateDirectories: true)
+        let real = String(cString: try XCTUnwrap(realpath(tempDir.path, nil)))
+        try manager.createSymbolicLink(atPath: tempDir.path + "/link", withDestinationPath: real + "/real")
+        for name in ["本 1.zip", "outer.zip"] {
+            try Data("x".utf8).write(to: tempDir.appendingPathComponent("real/\(name)"))
+        }
+        // 一時フォルダは /var/… で、実体は /private/var/…。在るファイルは /private を除いた形が鍵になる
+        let short = real.hasPrefix("/private/") ? String(real.dropFirst("/private".count)) : real
+        let member = "\(ArchiveEPUBReference.scheme):\(short)/link/outer.zip/0123abcd/%E5%B0%8F%E8%AA%AC%201.epub"
+        let privateMember = "\(ArchiveEPUBReference.scheme):\(real)/real/outer.zip/0123abcd/n.epub"
+        return [
+            (short + "/real/本 1.zip", short + "/real/本 1.zip"),
+            (real + "/real/本 1.zip", short + "/real/本 1.zip"),
+            (short + "/link/本 1.zip", short + "/real/本 1.zip"),
+            (real + "/link/本 1.zip", short + "/real/本 1.zip"),
+            (short + "/real/sub/../本 1.zip", short + "/real/本 1.zip"),
+            (short + "/link/", short + "/real"),
+            // 無いファイルは渡された綴りのまま(リンクも /private も解決しない)
+            (short + "/link/none.zip", short + "/link/none.zip"),
+            (real + "/real/none.zip", real + "/real/none.zip"),
+            // 書庫内の EPUB は版(#以降)だけを落とし、外側の書庫のパスも名前の符号化も触らない
+            (member, member),
+            (member + "#deadbeef", member),
+            (privateMember + "#deadbeef", privateMember),
+        ]
+    }
+
+    func testStateFileIsNamedAfterTheResolvedPath() throws {
+        for (index, (raw, expected)) in try historyKeyCases().enumerated() {
+            let directory = stateDir.appendingPathComponent("case\(index)")
+            let session = BookHistoryStore(defaults: defaults, directory: directory)
+            session.noteClosed(path: raw, pageIndex: 3)
+            let digest = SHA256.hash(data: Data(expected.utf8)).map { String(format: "%02x", $0) }.joined()
+            let files = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+            XCTAssertEqual(Set(files), [digest + ".json", "recents.json"], raw)
+            XCTAssertEqual(session.recentPaths(), [expected], raw)
+            XCTAssertEqual(BookHistoryStore(defaults: defaults, directory: directory)
+                .savedPage(forPath: expected, inRecents: true)?.page, 3, raw)
+        }
+    }
+
+    /// 先に作って持ち回る鍵も、作る場所に依らず同じ文字列になる
+    func testHistoryKeyEqualsTheNameOfTheStateFile() async throws {
+        let cases = try historyKeyCases()
+        for (raw, expected) in cases {
+            XCTAssertEqual(BookHistoryKey(resolving: raw).path, expected)
+            let resolved = await BookHistoryKey.resolve(for: raw)
+            XCTAssertEqual(resolved.path, expected)
+        }
+        let file = EPUBHistoryKeys(resolving: URL(fileURLWithPath: cases[1].raw))
+        XCTAssertEqual([file.state.path, file.file.path], [cases[1].expected, cases[1].expected])
+        // 書庫内の EPUB: 状態は 1 冊ずつの鍵、最近の一覧はリンクを解決した外側の書庫
+        let member = try XCTUnwrap(cases.first { $0.raw.contains("/link/outer.zip/") && $0.raw.hasSuffix("#deadbeef") })
+        let keys = await EPUBHistoryKeys.resolve(for: try XCTUnwrap(URL(string: member.raw)))
+        XCTAssertEqual(keys.state.path, member.expected)
+        XCTAssertEqual(keys.file.path, cases[1].expected.replacingOccurrences(of: "本 1.zip", with: "outer.zip"))
+    }
+
+    /// 開いている間に本のファイルが消えると、その場で解決した綴りは変わり得る(/private が残る)。
+    /// 開いたときの鍵で保存すれば、同じ状態ファイルに書く
+    func testKeyMadeAtOpeningKeepsTheStateFileAfterTheBookDisappears() throws {
+        let path = String(cString: try XCTUnwrap(realpath(makeBookFile("gone.zip"), nil)))
+        let key = BookHistoryKey(resolving: path)
+        store.saveImageBook(key: key, snapshot: .init(displayName: "gone.zip", pageIndex: 1, pagePath: nil,
+            settings: .init(readMode: nil, sortMode: nil, marks: PageMarks(), bookmarks: [])))
+        try FileManager.default.removeItem(atPath: path)
+        store.saveImageBook(key: key, snapshot: .init(displayName: "gone.zip", pageIndex: 4, pagePath: nil,
+            settings: .init(readMode: nil, sortMode: nil, marks: PageMarks(), bookmarks: [])))
+        XCTAssertEqual(store.savedPage(forKey: key, inRecents: true)?.page, 4)
+        XCTAssertEqual(store.recentPaths(), [key.path])
     }
 
     func testReconciledIndexFollowsPagePath() {

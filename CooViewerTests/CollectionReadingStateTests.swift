@@ -136,6 +136,49 @@ final class CollectionReadingStateTests: XCTestCase {
         XCTAssertFalse(controller.collectionNavigation.consumeTransientFailure(for: source.firstURL))
     }
 
+    /// 解析できなかった巻は状態の鍵を使わない。ボリュームが応答しなくなっていても、鍵の解決を待たずに
+    /// 失敗を知らせて表紙へ戻る(設計書 §7.3)
+    func testUnreadableEntryFallsBackWhileItsVolumeDoesNotAnswer() async throws {
+        let source = UnreadableMemberSource()
+        let book = try await Book.open(source: source)
+        book.readMode = .leftToRightSingle
+        book.prefetchAhead = 0
+        book.prefetchBehind = 0
+        defer { book.cancelPrefetch() }
+        let controller = ReaderWindowController(window: nil)
+        controller.replaceBook(book)
+
+        // 応答しないボリュームの代わりに、そのプローブキューの全スロットを塞ぐ。キューはプロセス全体で
+        // 共有なので、途中で抜けても必ず解放する(残すと後のテストが止まる)
+        let queue = FileManagerProbe.queue(for: source.memberURL.epubContainingFile)
+        let slots = queue.width
+        let release = DispatchSemaphore(value: 0)
+        defer { for _ in 0..<slots { release.signal() } }
+        let occupied = expectation(description: "プローブキューの全スロットを占有")
+        occupied.expectedFulfillmentCount = slots
+        for _ in 0..<slots {
+            Task.detached {
+                await queue.run {
+                    occupied.fulfill()
+                    release.wait()
+                }
+            }
+        }
+        await fulfillment(of: [occupied], timeout: 30)
+
+        let entering = try XCTUnwrap(controller.enterCollectionReflowEPUB(
+            url: source.memberURL, entryIndex: 0, forward: true,
+            at: EPUBLocator(spineIndex: 0, progression: 0)))
+        let fellBack = expectation(description: "表紙への降格")
+        Task {
+            await entering.value
+            fellBack.fulfill()
+        }
+        await fulfillment(of: [fellBack], timeout: 30)
+        XCTAssertFalse(controller.isEPUBMode)
+        XCTAssertFalse(controller.collectionNavigation.hasPermanentFailure(for: source.memberURL))
+    }
+
     private func entry(_ index: Int) -> PageEntry {
         PageEntry(id: index, name: "book\(index).epub", pathInBook: "book\(index).epub",
                   fileURL: nil, creationDate: nil, modificationDate: nil,
@@ -145,6 +188,24 @@ final class CollectionReadingStateTests: XCTestCase {
     private func map(_ entries: [PageEntry], counts: [Int: [Int]] = [:]) -> CollectionPageMap {
         CollectionPageMap.make(folderPath: key.folderPath, metricsKey: key.metricsKey,
                                entries: entries, counts: counts)
+    }
+}
+
+/// 書庫内の EPUB の代理ページだけを持ち、その解析が必ず失敗する合本
+private actor UnreadableMemberSource: BookSource {
+    nonisolated let url = URL(fileURLWithPath: "/stub/outer.zip")
+    /// 書庫内の EPUB は解析の入口でファイルに触れないため、鍵の解決だけがボリュームへ照会する
+    nonisolated let memberURL = URL(string: "\(ArchiveEPUBReference.scheme):/stub/outer.zip/0123abcd/broken.epub")!
+    nonisolated var supportsDateSort: Bool { false }
+
+    func entries() async throws -> [PageEntry] {
+        [PageEntry(id: 0, name: "broken.epub", pathInBook: "broken.epub",
+                   fileURL: nil, creationDate: nil, modificationDate: nil, reflowEPUBURL: memberURL)]
+    }
+
+    func image(for entry: PageEntry, maxPixelSize: Int?) async throws -> CGImage {
+        try ImageDecoding.decode(TestFixtures.pngData(width: 70, height: 100),
+                                 maxPixelSize: maxPixelSize)
     }
 }
 

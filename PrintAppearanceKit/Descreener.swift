@@ -25,12 +25,6 @@ struct EngineOptions {
     static let cpuOnly = EngineOptions(prefilter: false, pass2: .cpu, post: .cpu)
 }
 
-struct DescreenResult {
-    var tiles = 0, tilesWithPeaks = 0, tilesNotched = 0, dropped = 0, clamped = 0, changed = 0
-    var a2: A2Outcome?
-    var q3Touched = 0
-}
-
 /// 各タイルのピーク数 n の二乗和は、隣接タイル同士の総当たりの上限にもなる
 /// (2ab ≤ a²+b²、隣接は最大8枚)。ピーク表の大きさと照合の仕事量を別々に制限する。
 struct PagePeakBudget {
@@ -222,10 +216,11 @@ final class Descreener {
         committed.removeAll()
     }
 
+    /// 1 ページを処理して出力を outS に残し、出力が src と 1 画素でも違えば真を返す。
     /// stop は各停止位置で呼ばれ、止めるときは例外を投げる。呼ぶのは run を呼んだスレッドだけ
     /// (並列の反復の中からは呼ばない)
     func run(src: UnsafePointer<UInt8>, W: Int, H: Int, geo: Geometry, threads requested: Int,
-             stop: (PrintAppearanceStopPoint) throws -> Void = { _ in }) throws -> DescreenResult {
+             stop: (PrintAppearanceStopPoint) throws -> Void = { _ in }) throws -> Bool {
         guard W >= N && H >= N else {
             throw PrintAppearanceError.unsupportedPage("辺が 128 px 未満 (\(W)x\(H))")
         }
@@ -234,20 +229,15 @@ final class Descreener {
         let threads = max(1, requested)
         self.threads = threads
         try pool.reserve(threads)
-        var res = DescreenResult()
         let count = W * H
         let (nx, ny) = grid(W, H)
         let T = nx * ny
         let K = min(opts.chunk, T)
-        res.tiles = T
         try prepare(W: W, H: H)   // それまでより大きいページでなければ何もしない
         arena.rewind()
         let detector = DetectorA(params: p, geometry: geo, scan: scan)
         detector.ortho = (a2.orthoRadiusTol, a2.orthoAngleTol)
         var pg = PageInfo(W: Int32(W), H: Int32(H), nx: Int32(nx), ny: Int32(ny))
-        if opts.post == .gpu {
-            memcpy(srcS.raw, src, count)
-        }
         let lin = linS.f()
         // ---- 段 0: 線形化は CPU で行う(パス 1 のスペクトルと A2 の位相揃いが CPU で lin を読む。GPU と同じ表で同じ値)
         eotf.withUnsafeBufferPointer { e in
@@ -263,37 +253,33 @@ final class Descreener {
         // 消すべきピーク候補(r < 1)が 1 つも無いページ(白紙・文字・線画のみ等)では GPU 前段を積まない。
         var hasNotchCandidate = false
         outer: for ti in 0..<T {
-            for pk in peaks.found(ti) where pk.r < 1 - 1e-6 {
+            for pk in peaks.found(ti) where pk.isNotched {
                 hasNotchCandidate = true
                 break outer
             }
         }
         if hasNotchCandidate {
+            // srcS を読むのは前段の q3Window と出力の段の gateEncodeQ3 だけで、どちらも候補のあるページでしか積まない
+            // (残ったピークは候補の一部)。候補の無いページではページ大の写しを作らない
+            if opts.post == .gpu { memcpy(srcS.raw, src, count) }
             // ---- GPU の前段(lin と src だけに依存する)。パス 1 の後に積み、近傍の一致・A2・パス 2 の準備で GPU が
             // 空いている間に走らせる。止める位置の後に積むので、ここで止めるときは前段の完了を待たない
             try commitFrontWork(count: count, pg: &pg)
         }
         // ---- 近傍の一致(タイルをまたぐ唯一の同期点)。残したピークは peaks の印で表す
-        res.dropped = NeighbourGateA(p: p, threads: threads).gate(peaks, nx: nx, ny: ny)
+        NeighbourGateA(p: p, threads: threads).gate(peaks, nx: nx, ny: ny)
         try stop(.afterNeighbourGate)
         // ---- A2: 連結成分の一貫性(CPU、Double)を残った列に対して行う
-        res.a2 = try A2Gate(a2).run(peaks: peaks, nx: nx, ny: ny, lin: UnsafePointer(lin), W: W, H: H, pool: pool,
-                                    arena: arena, edges: edgeLists, threads: threads,
-                                    stop: { try stop(.betweenFillRounds) })
+        try A2Gate(a2).run(peaks: peaks, nx: nx, ny: ny, lin: UnsafePointer(lin), W: W, H: H, pool: pool,
+                           arena: arena, edges: edgeLists, threads: threads,
+                           stop: { try stop(.betweenFillRounds) })
         let activeSlots = try arena.take(Int.self, T)
         var activeCount = 0
-        for ti in 0..<T {
-            var any = false, notched = false
-            for pk in peaks.kept(ti) {
-                any = true
-                if pk.r < 1 - 1e-6 { notched = true; break }
-            }
-            if !any { continue }
-            res.tilesWithPeaks += 1
-            if notched { activeSlots[activeCount] = ti; activeCount += 1 }
+        for ti in 0..<T where peaks.kept(ti).contains(where: { $0.isNotched }) {
+            activeSlots[activeCount] = ti
+            activeCount += 1
         }
         let active = UnsafeBufferPointer(rebasing: activeSlots[0..<activeCount])
-        res.tilesNotched = active.count
         // 出力を作る段(最後のコマンドバッファ)に入る前の最後の停止位置
         try stop(.beforeOutput)
         // 消すべきタイルが 0 のページは delta が全域 0 で出力が入力と厳密一致するため、パス 2 と後段を省く。
@@ -303,9 +289,10 @@ final class Descreener {
                 try checkStatus(cb)
             }
             memcpy(outS.u8(), src, count)
-            return res
+            return false
         }
         // ---- パス 2 + 後段
+        var changed = false
         let delta = deltaS.f()
         if opts.pass2 == .gpu, let g = gpu {
             let cb = try g.makeCommandBuffer()
@@ -318,10 +305,8 @@ final class Descreener {
                 commit(cb); cb.waitUntilCompleted()
                 try checkStatus(cb)
                 normaliseDeltaCPU(delta: delta, W: W, H: H, threads: threads)
-                let pr = try gateAndEncodeCPU(lin: lin, delta: delta, src: src, out: outS.u8(), W: W, H: H, p: p,
-                                              threads: threads)
-                res.clamped = pr.clamped
-                res.q3Touched = pr.q3Touched
+                changed = try gateAndEncodeCPU(lin: lin, delta: delta, src: src, out: outS.u8(), W: W, H: H, p: p,
+                                               threads: threads)
             }
         } else {
             // 厳密な CPU のパス 2(解析し直し、Double のノッチ、vDSP の逆変換、1 タイル行ずつ ty 昇順→tx 昇順に集約)。
@@ -369,10 +354,8 @@ final class Descreener {
                 commit(cb); cb.waitUntilCompleted()
                 try checkStatus(cb)
             } else {
-                let pr = try gateAndEncodeCPU(lin: lin, delta: delta, src: src, out: outS.u8(), W: W, H: H, p: p,
-                                              threads: threads)
-                res.clamped = pr.clamped
-                res.q3Touched = pr.q3Touched
+                changed = try gateAndEncodeCPU(lin: lin, delta: delta, src: src, out: outS.u8(), W: W, H: H, p: p,
+                                               threads: threads)
             }
         }
         // 前段(delta の 0 埋め・ゲートの高域エネルギー・q3 の窓)の結果も出力に入るので、積んだ
@@ -382,16 +365,9 @@ final class Descreener {
             cb.waitUntilCompleted()
             try checkStatus(cb)
         }
-        if opts.post == .gpu {
-            let c = cntS.u32()
-            res.clamped = Int(c[0]); res.changed = Int(c[1]); res.q3Touched = Int(c[2])
-        } else {
-            let o = outS.u8()
-            var ch = 0
-            for i in 0..<count where o[i] != src[i] { ch += 1 }
-            res.changed = ch
-        }
-        return res
+        // gateEncodeQ3 が数えた、出力が入力と違う画素の数
+        if opts.post == .gpu { changed = cntS.u32()[1] > 0 }
+        return changed
     }
 
     func checkStatus(_ cb: MTLCommandBuffer) throws {
@@ -492,14 +468,13 @@ final class Descreener {
         guard Double(Float(p.kRadial)) == p.kRadial, Double(Float(p.kBackground)) == p.kBackground else {
             throw PrintAppearanceError.invalidParameters("候補の絞り込みには kRadial と kBackground が Float で正確に表せる必要がある")
         }
+        let refused = try arena.take(Bool.self, K)   // チャンクごとに使い回す(先頭の n 個を毎回書く)
         var pending: (cb: MTLCommandBuffer, start: Int, n: Int, parity: Int)? = nil
         func detectChunk(_ c: (cb: MTLCommandBuffer, start: Int, n: Int, parity: Int)) throws {
             c.cb.waitUntilCompleted()
             try checkStatus(c.cb)
             let P = psS.f(c.parity * K * NN)
             let surv = candS.u32() + c.parity * K * words
-            let refused = UnsafeMutablePointer<Bool>.allocate(capacity: c.n)
-            defer { refused.deallocate() }
             pool.run(c.n, threads: threads) { w, i in
                 let pw = UnsafePointer(P + i * NN)
                 let ok = detector.detect(power: pw, candidates: UnsafePointer(surv + i * words), into: &w.peakList)
@@ -564,18 +539,13 @@ final class Descreener {
         for (i, ti) in order.enumerated() { act[i] = UInt32(ti) }
         // タイルごとのノッチのパラメータは Double で求め、Float で渡す
         let nt = try ntS.ensure(max(1, A) * 16).bindMemory(to: NotchTile.self, capacity: max(1, A))
-        func shape(_ rho: Double) -> (flat: Double, sigma: Double, extent: Double) {
-            let flat = max(p.notchFlatBins, p.notchFlatFrac * rho)
-            let sigma = max(p.notchSigmaBins, p.notchSigmaFrac * rho)
-            return (flat, sigma, max(p.notchExtentBins, flat + 3 * sigma))
-        }
         // ノッチの項目は neS へ直接書く(配列を append で伸ばすと 11 MP のページで 32 MB とその倍々の列を
         // malloc に残すため。設計書 §5)。先に数を数え、ノッチの範囲が GPU の集約に収まるかもここで確かめる
         var entryCount = 0
         for ti in order {
-            for pk in kept.kept(ti) where pk.r < 1 - 1e-6 {
-                let sh = shape(pk.rho)
-                let e = Int(ceil(sh.extent))
+            for pk in kept.kept(ti) where pk.isNotched {
+                let sh = NotchShape(rho: pk.rho, params: p)
+                let e = sh.reach
                 guard 2 * e + 1 <= 127 else {
                     throw PrintAppearanceError.unsupportedPage("ノッチの範囲 \(sh.extent) が GPU の集約に収まらない")
                 }
@@ -585,20 +555,16 @@ final class Descreener {
         let entries = try neS.ensure(max(1, entryCount) * 48).bindMemory(to: NotchEntry.self, capacity: max(1, entryCount))
         var written = 0
         for (i, ti) in order.enumerated() {
-            // 列の最小の半径(Sequence.min と同じく、先頭から小さいものに置き換える)
-            var actCount = 0, rhoLow = 0.0
-            for pk in kept.kept(ti) where pk.r < 1 - 1e-6 {
-                if actCount == 0 || pk.rho < rhoLow { rhoLow = pk.rho }
-                actCount += 1
+            guard let (guardRadius, actCount) = notchGuardRadius(kept.kept(ti), params: p) else {
+                preconditionFailure("消すピークの無いタイルがパス 2 に入った")
             }
-            precondition(actCount > 0)
-            let guardR = max(1.5, rhoLow - shape(rhoLow).extent)
+            let guardR = max(1.5, guardRadius)
             var nGuard = max(0, Int((guardR * guardR).rounded(.down)) - 2)
             while Double(nGuard).squareRoot() < guardR { nGuard += 1 }
             nt[i] = NotchTile(entryStart: UInt32(written), entryCount: UInt32(actCount * 2), nGuard: Int32(nGuard))
-            for pk in kept.kept(ti) where pk.r < 1 - 1e-6 {
-                let sh = shape(pk.rho)
-                let e = Int(ceil(sh.extent))
+            for pk in kept.kept(ti) where pk.isNotched {
+                let sh = NotchShape(rho: pk.rho, params: p)
+                let e = sh.reach
                 for sign in [1.0, -1.0] {
                     let cx = sign * pk.cu, cy = sign * pk.cv
                     let cxh = Float(cx), cyh = Float(cy)

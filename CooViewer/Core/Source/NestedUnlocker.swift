@@ -73,7 +73,10 @@ actor NestedUnlocker {
     /// (呼び出し側はその子を本から外す。仕様書 §4.17 の黙殺方針)。
     /// persistenceKey は保存パスワードの照会・保存キー(呼び出し側が必ず
     /// 実ファイル/親キー由来で組む — 一時展開パスから作らないこと)。
-    /// 呼び出しは到着順に直列実行される
+    /// 呼び出しは到着順に直列実行される。
+    /// 本の組み立ては unlockForAssembly を使い、これは同じ直列処理の結果を真偽値で確かめる
+    /// テスト用の入口(読み取り失敗と取消しを例外にせず false にし、読み取り失敗は
+    /// sawSkippedChild に残す)
     func unlock(_ child: any BookSource, name: String,
                 persistenceKey: PasswordVault.Key) async -> Bool {
         let result = await serializedUnlock(child, name: name, persistenceKey: persistenceKey)

@@ -19,10 +19,10 @@ final class PartialOpenAssemblyRegressionTests: XCTestCase {
         var policy = AssemblyRetryPolicy.immediate
         policy.now = { clock.now }
         policy.sleep = { try await clock.sleep($0) }
-        let factory = ArchiveEngineFactory(openFile: { kind, path, role in
+        let factory = ArchiveEngineFactory(openFile: { path, role in
             if URL(fileURLWithPath: path).lastPathComponent.hasSuffix("b.zip") { throw KaitoError.io(EACCES) }
-            return try ArchiveEngineFactory.live.openFile(kind, path, role)
-        }, openData: { _, _, _ in nil })
+            return try ArchiveEngineFactory.live.openFile(path, role)
+        }, openData: { _, _ in nil })
         let source = try ArchiveSource(url: url, engineFactory: factory, retryPolicy: policy)
         let suite = "test.cooViewer.archive-partial-consent.\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -316,10 +316,10 @@ final class PartialOpenAssemblyRegressionTests: XCTestCase {
         let root = try TestFixtures.makeTempDir()
         defer { try? FileManager.default.removeItem(at: root) }
         for name in ["a.zip", "b.zip"] { try Data().write(to: root.appendingPathComponent(name)) }
-        let factory = ArchiveEngineFactory(openFile: { _, path, _ in
+        let factory = ArchiveEngineFactory(openFile: { path, _ in
             if URL(fileURLWithPath: path).lastPathComponent == "b.zip" { throw KaitoError.io(ENOSPC) }
             return StrideBoundaryArchiveEngine()
-        }, openData: { _, _, _ in nil })
+        }, openData: { _, _ in nil })
         let clock = AssemblyTestClock { _ in }
         var policy = AssemblyRetryPolicy.immediate
         policy.now = { clock.now }
@@ -342,8 +342,6 @@ final class PartialOpenAssemblyRegressionTests: XCTestCase {
 /// 実ファイルを百万個作らず、登録経路そのものの境界を検証する(設計書 §7.4、§2.4)。
 private final class StrideBoundaryArchiveEngine: ArchiveEngine {
     init() {}
-    init?(file path: String, role: ArchiveReaderRole) {}
-    init?(data: Data, role: ArchiveReaderRole) {}
     func numberOfEntries() -> Int32 { Int32(NestedFolderSource.nestedIDStride + 2) }
     func name(ofEntry index: Int32) -> String? { "page.png" }
     func contents(ofEntry index: Int32) -> Data? { nil }
@@ -354,8 +352,6 @@ private final class StrideBoundaryArchiveEngine: ArchiveEngine {
     func isEncrypted() -> Bool { false }
     func setPassword(_ password: String) {}
     func solidGroup(ofEntry index: Int32) -> Int32 { -1 }
-    static var defaultZipLazyLocalHeaders: Bool { true }
-    static func setDefaultZipLazyLocalHeaders(_ enabled: Bool) {}
 }
 
 private final class PartialAssemblyOpenControl: Sendable {
@@ -369,8 +365,8 @@ private final class PartialAssemblyOpenControl: Sendable {
     func recover() { state.withLock { $0.failing = [] } }
 
     var factory: ArchiveEngineFactory {
-        ArchiveEngineFactory(openFile: { kind, path, role in
-            guard role == .primary else { return try ArchiveEngineFactory.live.openFile(kind, path, role) }
+        ArchiveEngineFactory(openFile: { path, role in
+            guard role == .primary else { return try ArchiveEngineFactory.live.openFile(path, role) }
             let name = URL(fileURLWithPath: path).lastPathComponent
             let fails = self.state.withLock {
                 $0.calls[name, default: 0] += 1
@@ -378,7 +374,7 @@ private final class PartialAssemblyOpenControl: Sendable {
             }
             // 恒久的な権限拒否ではなく、同意と回復が必要な環境要因を再現する(設計書 §7.4)。
             if fails { throw KaitoError.io(ENOSPC) }
-            return try ArchiveEngineFactory.live.openFile(kind, path, role)
-        }, openData: { _, _, _ in nil })
+            return try ArchiveEngineFactory.live.openFile(path, role)
+        }, openData: { _, _ in nil })
     }
 }

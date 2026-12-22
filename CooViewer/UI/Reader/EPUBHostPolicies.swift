@@ -111,7 +111,8 @@ struct EPUBSettingsValues: Sendable, Equatable {
     let defaultFontFamily: String
     let theme: EPUBReaderTheme
     let forcesReadableColors: Bool
-    let wheelSensitivity: Double
+    /// 縦ホイールめくりの有効判定(SettingsStore.wheelPageTurnsEnabled)を済ませた値
+    let wheelTurnsPages: Bool
     let horizontalWheelTurnsPages: Bool
     let reversesHorizontalWheelTurn: Bool
     let hidesFootnoteAsides: Bool
@@ -141,7 +142,7 @@ enum EPUBSettingsMapper {
         settings.forcesReadableColors = values.forcesReadableColors
         // 仕様書 §6.1 の縦ホイール無効化で Washi の標準めくりを止める。
         // 水平スワイプはホストのスクロールモニタで独立に扱う。
-        settings.wheelTurnsPages = SettingsStore.wheelPageTurnsEnabled(sensitivity: values.wheelSensitivity)
+        settings.wheelTurnsPages = values.wheelTurnsPages
         settings.horizontalWheelTurnsPages = values.horizontalWheelTurnsPages
         settings.reversesHorizontalWheelTurn = values.reversesHorizontalWheelTurn
 

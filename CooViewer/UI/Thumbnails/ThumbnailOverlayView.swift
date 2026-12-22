@@ -82,8 +82,9 @@ struct ThumbnailOverlayView: View {
 
     private func grid(_ layout: ThumbnailGridLayout) -> some View {
         let groups = layout.groups(onScreen: layout.clamped(screen: model.screen))
-        let requestablePages = model.serialReadyPages
-            ?? (model.initialPrefetchPending ? Set(model.measuredAspects.keys) : nil)
+        // 主画面の照会は 1 回で済ませ、セルには量子化したバケットを渡す(ピンチの 1 フレームごとに
+        // 変わる生の目標値を渡すと、画像の変わらないセルまで作り直しになる)
+        let targetBucket = ThumbnailCache.resolutionBucket(forTarget: model.thumbnailTargetPixelSize)
         // ピンチ中は指に追従する固定サイズ、静止時は余白を均等吸収して
         // ビューポートを埋める(Photos 風: ジェスチャ中だけ生のサイズで滑らかに
         // 動き、離すと整列へ沈む)。行列はセルサイズ基準の自動算出なので原則
@@ -111,14 +112,7 @@ struct ThumbnailOverlayView: View {
                         ForEach(0..<layout.columns, id: \.self) { column in
                             let position = row * layout.columns + column
                             if position < groups.count {
-                                ThumbnailCell(
-                                    pageIndices: groups[position],
-                                    snapshot: model.snapshot,
-                                    targetPixelSize: model.thumbnailTargetPixelSize,
-                                    thumbnailCache: model.thumbnailCache,
-                                    requestablePages: requestablePages,
-                                    showRelativePaths: showRelativePaths,
-                                    onSelect: { model.onJump?(groups[position][0]) })
+                                cell(groups[position], targetBucket: targetBucket)
                                     .frame(width: cellWidth, height: cellHeight)
                             } else {
                                 Color.clear
@@ -147,6 +141,27 @@ struct ThumbnailOverlayView: View {
         .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
             model.updateViewport(size)
         }
+    }
+
+    private func cell(_ pageIndices: [Int], targetBucket: Int) -> ThumbnailCell {
+        let snapshot = model.snapshot
+        return ThumbnailCell(
+            pageIndices: pageIndices,
+            pages: pageIndices.filter(snapshot.entries.indices.contains).map { index in
+                ThumbnailCell.Page(
+                    index: index,
+                    entry: snapshot.entries[index],
+                    isBookmarked: snapshot.bookmarkedPages.contains(index),
+                    generationAllowed: model.allowsCellRequest(for: index))
+            },
+            isCurrent: !snapshot.displayedIndices.isDisjoint(with: pageIndices),
+            source: snapshot.source,
+            bookKey: snapshot.bookKey,
+            presentationEpoch: snapshot.presentationEpoch,
+            targetBucket: targetBucket,
+            thumbnailCache: model.thumbnailCache,
+            showRelativePaths: showRelativePaths,
+            model: model)
     }
 
     private func footer(_ layout: ThumbnailGridLayout) -> some View {
@@ -181,21 +196,35 @@ struct ThumbnailOverlayView: View {
 }
 
 /// 1 セル(単ページまたは見開き 2 ページ)。表示中のページを含むセルは
-/// アクセント色の塗り+発光枠+太字番号で強調する
+/// アクセント色の塗り+発光枠+太字番号で強調する。
+/// モデルの更新(ピンチの 1 フレーム、サムネイル 1 枚の完成)ごとに全セルを作り直さないよう、
+/// 自分の描画に要る値だけを受け取る。SwiftUI は全フィールドが前回と等しいセルの body を省くため、
+/// Snapshot 全体・ページの集合・body のたびに作るクロージャは持たせない
 private struct ThumbnailCell: View {
-    let pageIndices: [Int]  // 読み順
-    let snapshot: ThumbnailOverlayModel.Snapshot
-    let targetPixelSize: Int  // セル追従の目標解像度(cooViewer-vbv)
-    let thumbnailCache: ThumbnailCache
-    let requestablePages: Set<Int>?
-    let showRelativePaths: Bool
-    let onSelect: @MainActor () -> Void
-
-    private var isCurrent: Bool {
-        !snapshot.displayedIndices.isDisjoint(with: pageIndices)
+    struct Page: Equatable, Identifiable {
+        let index: Int
+        let entry: PageEntry
+        let isBookmarked: Bool
+        let generationAllowed: Bool
+        var id: Int { index }
     }
 
+    let pageIndices: [Int]  // 読み順
+    let pages: [Page]
+    let isCurrent: Bool
+    let source: (any BookSource)?
+    let bookKey: String
+    let presentationEpoch: Int
+    let targetBucket: Int  // セル追従の量子化バケット(256 / 512。cooViewer-vbv)
+    let thumbnailCache: ThumbnailCache
+    let showRelativePaths: Bool
+    /// 押下時のジャンプ先を呼ぶためだけの参照(監視はしない)
+    let model: ThumbnailOverlayModel
+
     var body: some View {
+        #if DEBUG
+        let _ = (model.cellBodyCount += 1)
+        #endif
         // 番号ラベルまで含めたセル全体を 1 つの当たり判定にする(穴を作らない)。
         // Button ではなく「押した瞬間に確定」のジェスチャを使う: サムネイル
         // 読み込み中は見開きペアの判明でセル組みが流動し(§4.8 mangaMode の
@@ -208,32 +237,34 @@ private struct ThumbnailCell: View {
                 // 最初のイベント(押下)のみ発火。移動が始まったら何もしない
                 guard abs(value.translation.width) < 1,
                       abs(value.translation.height) < 1 else { return }
-                onSelect()
+                jump()
             })
             // ジェスチャは支援技術に公開されないため、AXPress 相当を明示提供
             // (VoiceOver の VO+Space / フルキーボードアクセスでの起動)
             .accessibilityAddTraits(.isButton)
             .accessibilityLabel(Text(verbatim:
                 pageIndices.map { String($0 + 1) }.joined(separator: "-")))
-            .accessibilityAction { onSelect() }
+            .accessibilityAction { jump() }
+    }
+
+    private func jump() {
+        model.onJump?(pageIndices[0])
     }
 
     private var cellContent: some View {
         VStack(spacing: 2) {
             HStack(spacing: 1) {
-                ForEach(pageIndices, id: \.self) { index in
-                    if snapshot.entries.indices.contains(index) {
-                        ThumbnailPageImage(
-                            entry: snapshot.entries[index],
-                            source: snapshot.source,
-                            bookKey: snapshot.bookKey,
-                            targetPixelSize: targetPixelSize,
-                            thumbnailCache: thumbnailCache,
-                            generationAllowed: requestablePages?.contains(index) ?? true,
-                            isBookmarked: snapshot.bookmarkedPages.contains(index),
-                            presentationEpoch: snapshot.presentationEpoch,
-                            showRelativePaths: showRelativePaths)
-                    }
+                ForEach(pages) { page in
+                    ThumbnailPageImage(
+                        entry: page.entry,
+                        source: source,
+                        bookKey: bookKey,
+                        targetBucket: targetBucket,
+                        thumbnailCache: thumbnailCache,
+                        generationAllowed: page.generationAllowed,
+                        isBookmarked: page.isBookmarked,
+                        presentationEpoch: presentationEpoch,
+                        showRelativePaths: showRelativePaths)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -264,7 +295,7 @@ private struct ThumbnailPageImage: View {
     let entry: PageEntry
     let source: (any BookSource)?
     let bookKey: String
-    let targetPixelSize: Int  // セル追従の目標解像度(cooViewer-vbv)
+    let targetBucket: Int  // セル追従の量子化バケット(256 / 512。cooViewer-vbv)
     let thumbnailCache: ThumbnailCache
     let generationAllowed: Bool
     let isBookmarked: Bool
@@ -282,11 +313,6 @@ private struct ThumbnailPageImage: View {
 
     /// 本の識別子込みのページ識別キー
     private var pageKey: String { bookKey + "/" + String(entry.id) }
-
-    /// セル追従の量子化バケット(256 / 512)
-    private var targetBucket: Int {
-        ThumbnailCache.resolutionBucket(forTarget: targetPixelSize)
-    }
 
     /// 読み込みタスクの再実行キー: ページ識別+解像度バケット+提示世代。
     /// ピンチ等で 256 ↔ 512 境界を跨いだら新バケットを再取得する(取得中は
@@ -335,7 +361,7 @@ private struct ThumbnailPageImage: View {
                 guard !Task.isCancelled else { return }
                 if let image = await thumbnailCache.thumbnail(
                     for: entry, in: source, bookKey: bookKey,
-                    targetPixelSize: targetPixelSize, urgent: true) {
+                    targetPixelSize: bucket, urgent: true) {
                     loaded = (key, bucket, image)
                     return
                 }

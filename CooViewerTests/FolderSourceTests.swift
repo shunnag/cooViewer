@@ -51,6 +51,23 @@ final class FolderSourceTests: XCTestCase {
         XCTAssertTrue(entries.allSatisfy { $0.modificationDate != nil })
     }
 
+    /// 画像と本が混ざったフォルダでも、それぞれのパス順と番号は混ざり方に依らない。
+    /// 対応する拡張子を持つフォルダはどちらにも入らない
+    func testMixedImagesAndBooksKeepTheirOwnPathOrder() async throws {
+        for name in ["0.pdf", "a1.zip", "c.CBZ", "c.r00", "d.webp", "e.epub"] {
+            try Data("x".utf8).write(to: tempDir.appendingPathComponent(name))
+        }
+        for name in ["aa.png", "bb.zip"] {
+            try FileManager.default.createDirectory(at: tempDir.appendingPathComponent(name),
+                                                    withIntermediateDirectories: true)
+        }
+        let source = try FolderSource(url: tempDir, readSubFolders: false)
+        let entries = try await source.entries()
+        XCTAssertEqual(entries.map(\.pathInBook), ["a.png", "b.jpg", "d.webp"])
+        XCTAssertEqual(entries.map(\.id), [0, 1, 2])
+        XCTAssertEqual(source.nestedBookCandidates.map(\.relativePath), ["0.pdf", "a1.zip", "c.CBZ", "e.epub"])
+    }
+
     func testRecursiveIncludesSubfolderWithRelativePath() async throws {
         let source = try FolderSource(url: tempDir, readSubFolders: true)
         let entries = try await source.entries()

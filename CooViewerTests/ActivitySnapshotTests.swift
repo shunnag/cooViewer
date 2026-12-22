@@ -1,3 +1,4 @@
+import os
 import XCTest
 @testable import cooViewer
 
@@ -56,6 +57,28 @@ final class ActivitySnapshotTests: XCTestCase {
                                                             conserveEnergy: true, memoryPressure: .critical)
         XCTAssertEqual(plainConserving.pageBudget, 4)
         XCTAssertEqual(plainConserving.byteBudget, (2 << 30) / 16 / 4)
+    }
+
+    /// 窓は 0.7 秒ごとに更新するが、超解像のディスクキャッシュを毎回は走査しない。
+    /// 間隔を過ぎたら走査し直し、他の経路で増減した件数にも追い付く
+    @MainActor
+    func testDiskCacheIsNotRescannedOnEveryRefresh() async {
+        final class Clock { var value: TimeInterval = 100 }
+        let clock = Clock()
+        let scans = OSAllocatedUnfairLock(initialState: 0)
+        let monitor = ActivityMonitor(controller: nil, scanDiskCache: {
+            let count = scans.withLock { $0 += 1; return $0 }
+            return (count, Int64(count) * 10)
+        }, now: { clock.value })
+        var counts: [Int] = []
+        for _ in 0..<9 {
+            let stats = await monitor.diskCacheStats()
+            XCTAssertEqual(stats.bytes, Int64(stats.count) * 10)
+            counts.append(stats.count)
+            clock.value += 0.7
+        }
+        XCTAssertEqual(counts, [1, 1, 1, 1, 1, 1, 1, 1, 2], "走査は 5 秒に 1 回")
+        XCTAssertEqual(scans.withLock { $0 }, 2)
     }
 
     func testImageResamplerStatsAreConsistent() async {

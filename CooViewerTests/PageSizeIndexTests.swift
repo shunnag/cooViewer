@@ -16,25 +16,33 @@ final class PageSizeIndexTests: XCTestCase {
     private final class SizedStubSource: BookSource, @unchecked Sendable {
         let url = URL(fileURLWithPath: "/stub/sized-book")
         let sizes: [CGSize]
+        /// 巻の代理ページにする番号
+        let standalone: Set<Int>
         private let counter = OSAllocatedUnfairLock(initialState: 0)
+        private let sizeRequests = OSAllocatedUnfairLock(initialState: Set<Int>())
         var loadCount: Int { counter.withLock { $0 } }
+        var requestedSizeIDs: Set<Int> { sizeRequests.withLock { $0 } }
 
         var supportsDateSort: Bool { false }
 
-        init(sizes: [CGSize]) {
+        init(sizes: [CGSize], standalone: Set<Int> = []) {
             self.sizes = sizes
+            self.standalone = standalone
         }
 
         func entries() async throws -> [PageEntry] {
             sizes.indices.map { index in
                 PageEntry(id: index, name: String(format: "p%03d.png", index),
                           pathInBook: String(format: "p%03d.png", index),
-                          fileURL: nil, creationDate: nil, modificationDate: nil)
+                          fileURL: nil, creationDate: nil, modificationDate: nil,
+                          reflowEPUBURL: standalone.contains(index)
+                              ? URL(fileURLWithPath: "/stub/volume-\(index).epub") : nil)
             }
         }
 
         func imageSize(for entry: PageEntry) async -> CGSize? {
-            sizes[entry.id]
+            sizeRequests.withLock { _ = $0.insert(entry.id) }
+            return sizes[entry.id]
         }
 
         func image(for entry: PageEntry, maxPixelSize: Int?) async throws -> CGImage {
@@ -75,6 +83,33 @@ final class PageSizeIndexTests: XCTestCase {
         book = try await makeBook([portrait, landscape, portrait])
         spread = await book.currentSpread()
         XCTAssertEqual(spread.indices, [0])
+    }
+
+    /// 代理ページは寸法によらず単独なので、どの判定でもヘッダを読みに行かない(設計書 §7.4、§2.4)
+    func testStandalonePageStaysSingleWithoutSizeRequest() async throws {
+        let source = SizedStubSource(sizes: Array(repeating: portrait, count: 4), standalone: [1])
+        let book = try await Book.open(source: source)
+        book.readMode = .rightToLeftSpread
+
+        book.goTo(index: 2)
+        let reanchored = await book.reanchorToLeadingPartition()
+        XCTAssertTrue(reanchored)
+        XCTAssertEqual(book.currentPageIndex, 2)
+        let result = await book.movePrevious()
+        XCTAssertEqual(result, .moved)
+        XCTAssertEqual(book.currentPageIndex, 1)
+
+        book.goToFirst()
+        var spread = await book.currentSpread()
+        XCTAssertEqual(spread.indices, [0])
+        XCTAssertEqual(book.moveNext(), .moved)
+        spread = await book.currentSpread()
+        XCTAssertEqual(spread.indices, [1])
+        XCTAssertEqual(book.moveNext(), .moved)
+        spread = await book.currentSpread()
+        XCTAssertEqual(spread.indices, [2, 3])
+        XCTAssertFalse(source.requestedSizeIDs.contains(1))
+        await book.close().value
     }
 
     /// 後方めくりの見開き判定がデコードなしで行われること

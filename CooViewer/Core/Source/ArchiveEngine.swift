@@ -5,9 +5,6 @@ import os
 /// 書庫の読み込みと展開を actor 内へ閉じ込める最小境界(設計書 §2.4)。
 /// 非スレッド安全な実体は `ArchiveSource` または展開係の actor が一つずつ所有する。
 protocol ArchiveEngine: AnyObject {
-    init?(file path: String, role: ArchiveReaderRole)
-    init?(data: Data, role: ArchiveReaderRole)
-
     func numberOfEntries() -> Int32
     func name(ofEntry index: Int32) -> String?
     func contents(ofEntry index: Int32) -> Data?
@@ -15,6 +12,10 @@ protocol ArchiveEngine: AnyObject {
     /// (`KaitoError.io` 等)と誤パスワードを区別するために使う(cooViewer-3tfd)。
     /// 既定は `contents(ofEntry:)` の nil を「見つからない」として投げる
     func readContents(ofEntry index: Int32) throws -> Data
+    /// 展開結果をメモリに溜めず、所有者だけが読めるファイルへ書いて書いたバイト数を返す。byteLimit を
+    /// 超えると分かれば nil を返す。失敗の理由は `readContents(ofEntry:)` と同じ。fileURL に現れるのは
+    /// 最後まで検証できた内容だけで、それ以外では何も残さない(設計書 §2.4、cooViewer-b4xr.9)
+    func extract(entry index: Int32, to fileURL: URL, byteLimit: Int64) throws -> Int64?
     /// 展開後サイズ。サイズ不明または無効な番号では `Int64.max` を返す。
     func uncompressedSize(ofEntry index: Int32) -> Int64
     func entryHasSize(_ index: Int32) -> Bool
@@ -28,9 +29,6 @@ protocol ArchiveEngine: AnyObject {
     /// 展開係の実行予算で複製する。呼出しは主書庫を所有する actor 内に限る(設計書 §5、§7.3)。
     func reopened(role: ArchiveReaderRole) throws -> sending (any ArchiveEngine)?
     func discardDecodedState()
-
-    static var defaultZipLazyLocalHeaders: Bool { get }
-    static func setDefaultZipLazyLocalHeaders(_ enabled: Bool)
 }
 
 extension ArchiveEngine {
@@ -44,6 +42,14 @@ extension ArchiveEngine {
             throw KaitoError.notFound("entry \(index)")
         }
         return data
+    }
+    /// 逐次に読めないエンジン(テストの偽エンジン)向けの既定。
+    func extract(entry index: Int32, to fileURL: URL, byteLimit: Int64) throws -> Int64? {
+        let data = try readContents(ofEntry: index)
+        guard Int64(data.count) <= byteLimit else { return nil }
+        try data.write(to: fileURL, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+        return Int64(data.count)
     }
 }
 
@@ -217,7 +223,7 @@ final class KaitoKitEngine: ArchiveEngine {
         try self.init(input: .data(data), options: options)
     }
 
-    /// 生成窓口は errno を保持する。protocol の旧 failable init は偽エンジン向けに残す。
+    /// 生成窓口は errno を保持する。理由を捨てて nil にする下の init? は、成否だけを見るテスト向けに残す。
     static func open(file path: String, role: ArchiveReaderRole, password: String? = nil,
                      bookResources: ArchiveBookResources? = nil) throws -> KaitoKitEngine {
         var opts = Self.options(role: role)
@@ -267,7 +273,15 @@ final class KaitoKitEngine: ArchiveEngine {
 
     /// 従来の nil 条件(無効な番号・未設定パスワード)も KaitoError で表す
     func readContents(ofEntry index: Int32) throws -> Data {
-        do { return try readCurrentContents(ofEntry: index) }
+        try retryingWithoutQuickOpen { try readAll(readableEntry(at: index)) }
+    }
+
+    func extract(entry index: Int32, to fileURL: URL, byteLimit: Int64) throws -> Int64? {
+        try retryingWithoutQuickOpen { try writeAll(readableEntry(at: index), to: fileURL, byteLimit: byteLimit) }
+    }
+
+    private func retryingWithoutQuickOpen<Value>(_ read: () throws -> Value) throws -> Value {
+        do { return try read() }
         catch {
             guard options.rar5QuickOpenPolicy != .never, !quickOpenRecoveryAttempted,
                   ArchiveQuickOpenPolicy.isVerificationMismatch(error) else { throw error }
@@ -277,14 +291,14 @@ final class KaitoKitEngine: ArchiveEngine {
             reader = replacement
             options = safeOptions
             // 再試行は一度だけ。同じ一覧と確認できた通常索引の reader に限る。
-            return try readCurrentContents(ofEntry: index)
+            return try read()
         }
     }
 
-    private func readCurrentContents(ofEntry index: Int32) throws -> Data {
+    private func readableEntry(at index: Int32) throws -> ArchiveEntry {
         guard let entry = entry(at: index) else { throw KaitoError.notFound("entry \(index)") }
         guard !entry.isEncrypted || reader.password != nil else { throw KaitoError.passwordRequired }
-        return try readAll(entry)
+        return entry
     }
 
     /// reopen は未検証の一覧と不一致の状態も共有するため、元の入力から解析し直す。
@@ -340,6 +354,50 @@ final class KaitoKitEngine: ArchiveEngine {
         return result
     }
 
+    /// readAll と同じ読み取り単位・宣言サイズ不足時の失敗で、読んだ分から順にファイルへ書く。メモリには
+    /// 載せないが、開ける子の範囲を変えないよう maxInMemorySize の上限も同じに保つ。CRC や認証の判定は
+    /// 最後の読み取りで出るため別名で書き、読み切ったときだけ正式な名前にする。別名は長いエントリ名から
+    /// 作らない(設計書 §2.4、cooViewer-b4xr.9)。
+    private func writeAll(_ entry: ArchiveEntry, to fileURL: URL, byteLimit: Int64) throws -> Int64? {
+        let declaredSize = entry.uncompressedSize
+        let limit = UInt64(max(0, byteLimit))
+        // solid の stream は開くだけで手前のエントリを復号しうるため、収まらないと分かる子は開く前に断る。
+        if let declaredSize, declaredSize <= limits.maxInMemorySize, declaredSize > limit { return nil }
+        let stream = try reader.streamForRandomAccess(entry)
+        if let declaredSize, declaredSize > limits.maxInMemorySize {
+            throw KaitoError.limitExceeded("in-memory entry size")
+        }
+        let partialPath = fileURL.deletingLastPathComponent()
+            .appendingPathComponent("\(UUID().uuidString).partial", isDirectory: false).path
+        let descriptor = Darwin.open(partialPath, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+        guard descriptor >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        let output = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        var isComplete = false
+        defer { if !isComplete { unlink(partialPath) } }
+        let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: 256 * 1_024, alignment: 16)
+        defer { buffer.deallocate() }
+        var written: UInt64 = 0
+        while written < declaredSize ?? .max {
+            try Task.checkCancellation()
+            let wanted = Int(min(UInt64(buffer.count), (declaredSize ?? .max) - written))
+            let count = try stream.read(into: UnsafeMutableRawBufferPointer(rebasing: buffer[..<wanted]))
+            guard count > 0 else {
+                if declaredSize != nil { throw KaitoError.truncated }
+                break
+            }
+            // 1 回は 256 KiB 以下で、上限の判定を毎回通るため加算は溢れない。
+            written += UInt64(count)
+            guard written <= limits.maxInMemorySize else { throw KaitoError.limitExceeded("in-memory entry size") }
+            guard written <= limit else { return nil }
+            try output.write(contentsOf: Data(bytesNoCopy: buffer.baseAddress!, count: count, deallocator: .none))
+        }
+        try output.close()
+        // 再試行では、前の試行の子がまだ同じ名前のファイルを読んでいることがある。中身を書き換えず名前だけ差し替える。
+        guard rename(partialPath, fileURL.path) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        isComplete = true
+        return Int64(written)
+    }
+
     func uncompressedSize(ofEntry index: Int32) -> Int64 {
         guard let size = entry(at: index)?.uncompressedSize else { return .max }
         return Int64(exactly: size) ?? .max
@@ -379,7 +437,7 @@ final class KaitoKitEngine: ArchiveEngine {
         executionOptions.password = options.password
         // 設計書 §5 の展開係予算と open 時点の電力・入力遅延方針を適用する。
         // lazyLocalHeaders や rar5QuickOpenPolicy も設定変更で異なり得るが、reopen は変更を許さない。
-        // その場合は例外を呼出し側で受け、従来の openFile / openData へ戻す(設計書 §7.5)。
+        // その場合は例外を呼出し側で受け、ArchiveEngineFactory の生成窓口へ戻す(設計書 §7.5)。
         let reopened = try reader.reopen(options: executionOptions)
         return KaitoKitEngine(reader: reopened, input: input, options: executionOptions)
     }
@@ -410,32 +468,17 @@ struct ArchiveBookResources: Sendable {
 /// KaitoKit の生成窓口。テストでは open 失敗や列挙失敗を注入できる。
 /// クロージャは不変で、生成した非スレッド安全な実体を呼び出し側 actor が所有する。
 struct ArchiveEngineFactory: Sendable {
-    typealias FileOpener = @Sendable (ArchiveEngineKind, String, ArchiveReaderRole) throws
+    typealias PasswordFileOpener = @Sendable (String, ArchiveReaderRole, String?) throws
         -> (any ArchiveEngine)?
-    typealias DataOpener = @Sendable (ArchiveEngineKind, Data, ArchiveReaderRole) throws
-        -> (any ArchiveEngine)?
-    typealias PasswordFileOpener = @Sendable (ArchiveEngineKind, String, ArchiveReaderRole, String?) throws
-        -> (any ArchiveEngine)?
-    typealias PasswordDataOpener = @Sendable (ArchiveEngineKind, Data, ArchiveReaderRole, String?) throws
+    typealias PasswordDataOpener = @Sendable (Data, ArchiveReaderRole, String?) throws
         -> (any ArchiveEngine)?
 
     private(set) var bookResources: ArchiveBookResources?
-    let openFile: FileOpener
-    let openData: DataOpener
     let openFileWithPassword: PasswordFileOpener
     let openDataWithPassword: PasswordDataOpener
 
-    init(openFile: @escaping FileOpener, openData: @escaping DataOpener) {
-        self.openFile = openFile
-        self.openData = openData
-        self.openFileWithPassword = { kind, path, role, _ in try openFile(kind, path, role) }
-        self.openDataWithPassword = { kind, data, role, _ in try openData(kind, data, role) }
-    }
-
     init(openFileWithPassword: @escaping PasswordFileOpener,
          openDataWithPassword: @escaping PasswordDataOpener) {
-        self.openFile = { kind, path, role in try openFileWithPassword(kind, path, role, nil) }
-        self.openData = { kind, data, role in try openDataWithPassword(kind, data, role, nil) }
         self.openFileWithPassword = openFileWithPassword
         self.openDataWithPassword = openDataWithPassword
     }
@@ -459,17 +502,11 @@ struct ArchiveEngineFactory: Sendable {
 
     private init(bookResources: ArchiveBookResources?) {
         self.init(
-            openFileWithPassword: { kind, path, role, password in
-                switch kind {
-                case .kaitokit:
-                    try KaitoKitEngine.open(file: path, role: role, password: password, bookResources: bookResources)
-                }
+            openFileWithPassword: { path, role, password in
+                try KaitoKitEngine.open(file: path, role: role, password: password, bookResources: bookResources)
             },
-            openDataWithPassword: { kind, data, role, password in
-                switch kind {
-                case .kaitokit:
-                    try KaitoKitEngine.open(data: data, role: role, password: password, bookResources: bookResources)
-                }
+            openDataWithPassword: { data, role, password in
+                try KaitoKitEngine.open(data: data, role: role, password: password, bookResources: bookResources)
             }
         )
         self.bookResources = bookResources

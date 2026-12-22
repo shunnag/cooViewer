@@ -185,11 +185,11 @@ public final class PrintAppearanceEngine {
                      stop: (PrintAppearanceStopPoint) throws -> Void) throws -> PrintAppearanceGray {
         // 記憶域は切り上げた大きさで伸ばす(run の中の prepare は足りていれば何もしない)
         try engine.prepare(W: Self.storeExtent(page.width), H: Self.storeExtent(page.height))
-        let result = try page.withLuma {
+        let changed = try page.withLuma {
             try engine.run(src: $0.baseAddress!, W: page.width, H: page.height, geo: geo, threads: threads, stop: stop)
         }
         return PrintAppearanceGray(copying: engine.output, width: page.width, height: page.height,
-                                   changed: result.changed > 0)
+                                   changed: changed)
     }
 
     /// GPU の経路の作業域。GPU を使えない、または今は作れないときは nil

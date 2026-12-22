@@ -100,6 +100,52 @@ final class ThumbnailOverlayModelTests: XCTestCase {
         subscription.cancel()
     }
 
+    /// 初回の波ではサムネイルが 1 枚届くたびに画面が更新され、layout が読まれる。結果の変わらない
+    /// 組み直し(全ページぶんのセル組)をその回数だけ繰り返さず、横長のページが判明したときだけ組み直す
+    func testArrivingThumbnailsRebuildTheLayoutOnlyWhenItChanges() async throws {
+        let count = 120
+        let wide = 31
+        let portrait = CGSize(width: 70, height: 100)
+        var sizes = Array(repeating: portrait, count: count)
+        sizes[wide] = CGSize(width: 150, height: 100)
+        let root = try TestFixtures.makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        for (comicMode, expectedBuilds) in [(false, 0), (true, 1)] {
+            let source = NamedStubSource(names: (0..<count).map { String(format: "%03d.png", $0) }, sizes: sizes)
+            let suite = "ThumbnailLayoutBuilds-\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let model = ThumbnailOverlayModel(defaults: defaults, thumbnailCache: ThumbnailCache(
+                diskRoot: root.appendingPathComponent(suite), pressure: FixedMemoryPressure()))
+            model.comicMode = comicMode
+            // 先読みの範囲(前後 3 画面)に全ページが入る大きさ
+            model.updateViewport(CGSize(width: 2000, height: 1200))
+            var snapshot = ThumbnailOverlayModel.Snapshot()
+            snapshot.entries = try await source.entries()
+            snapshot.source = source
+            snapshot.bookKey = suite
+            model.present(snapshot: snapshot)
+            _ = model.layout
+
+            let built = model.layoutBuildCount
+            var updates = 0
+            // 一覧の body と同じく、変更の通知ごとに layout を読む
+            let subscription = model.objectWillChange.sink { _ in
+                updates += 1
+                _ = model.layout
+            }
+            await model.waitForPrefetch()
+            _ = model.layout
+            subscription.cancel()
+
+            XCTAssertEqual(model.measuredAspects.count, count)
+            XCTAssertGreaterThanOrEqual(updates, count, "初回の波は 1 枚ごとに画面を更新する")
+            XCTAssertEqual(model.layoutBuildCount - built, expectedBuilds, "comicMode=\(comicMode)")
+            XCTAssertTrue(model.layout.cellGroups.contains([wide]))
+            XCTAssertEqual(model.layout.cellGroups.count, comicMode ? 61 : count)
+        }
+    }
+
     /// marks の強制ペア指定は縦横比に優先し、強制単ページは計測前でも単独になる
     /// (マーク変更はスナップショット追従で即反映される。§4.2.1)
     func testMarksOverrideMeasuredAspectInPairing() async throws {
@@ -266,7 +312,7 @@ final class ThumbnailOverlayModelTests: XCTestCase {
 
         // 設定スライダ → applySettings 経由の同期
         ThumbnailZoomSetting.write(120, to: defaults)
-        model.syncCellSizeFromDefaults()
+        model.syncCellSize(SettingsStore(defaults: defaults).thumbnailCellSize)
         XCTAssertEqual(model.cellSize, 120)
     }
 

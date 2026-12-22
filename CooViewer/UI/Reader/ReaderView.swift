@@ -371,6 +371,7 @@ final class ReaderView: NSView {
     /// preResampled はリサンプル済みキャッシュの事前引き当て(サイズ+画像。
     /// 未命中は nil): 渡すと最初のレイアウトから完成画像を使うため、
     /// めくり効果のスナップショットにもフィルタ済みの絵が入る。
+    /// landAtEnd は読み始めの代わりにページの末尾から表示する(前ページへ戻ったとき。仕様書 §6.1)
     /// turn を渡すとページめくり効果を付ける(ページ送り系のみ。nil で即時)
     func setPages(_ images: [CGImage], ids: [Int] = [], readsFromLeft: Bool,
                   keyPrefix: String, printAppearanceTag: String,
@@ -378,6 +379,7 @@ final class ReaderView: NSView {
                   preparedDisplayImages: [CGImage?] = [],
                   decodedSources: [DecodedPageInfo]? = nil,
                   originalLoader: (@MainActor (Int) async -> CGImage?)? = nil,
+                  landAtEnd: Bool = false,
                   turn: PageTurn? = nil) {
         if let decodedSources {
             let pages = preResampled.compactMap { $0 }
@@ -439,7 +441,11 @@ final class ReaderView: NSView {
         resetZoom()  // ズームはページを跨いで持ち越さない(送りで下限へ)
         needsLayout = true
         layoutSubtreeIfNeeded()
-        scrollToHome()
+        // 着地する位置は内容の大きさが決まってから分かる。位置が動いたとき(横にあふれる右綴じのページや、末尾への
+        // 着地)は、スナップショットより前にもう一度レイアウトする。後回しにすると、カールの裏面に別の端が写り、
+        // めくり終わりに現れる表示と食い違う(cooViewer-b4xr.11)
+        if landAtEnd { scrollToEnd() } else { scrollToHome() }
+        layoutSubtreeIfNeeded()
         // ズームフェードは新内容のレイアウト確定後に container へ掛ける。
         // カールは旧内容と新内容のスナップショットからオーバーレイを組む
         if let interactive {
@@ -449,8 +455,8 @@ final class ReaderView: NSView {
             }
         } else if let turn {
             if turn.animation == .curl {
-                if let old = oldContentForCurl, let new = snapshotContent() {
-                    runCurlAnimation(oldContent: old, newContent: new,
+                if let old = oldContentForCurl, let new = snapshotContent(mirrored: true) {
+                    runCurlAnimation(oldContent: old, mirroredNewContent: new,
                                      forward: turn.forward)
                 }
             } else {
@@ -516,8 +522,9 @@ final class ReaderView: NSView {
     /// (internal: PageCurlRenderTests が実経路の向き検証に使う)。
     /// flipped ビューの layer を直接 render すると上下逆の像になるため
     /// 補正する(設定ウインドウの NSHostingView スナップショットと同じ癖。
-    /// 向きは PageCurlRenderTests の実描画比較で担保)
-    func snapshotContent() -> CGImage? {
+    /// 向きは PageCurlRenderTests の実描画比較で担保)。
+    /// mirrored はカールの裏面用で、水平に反転した像を同じ 1 パスで描く
+    func snapshotContent(mirrored: Bool = false) -> CGImage? {
         guard let layer else { return nil }
         let scale = window?.backingScaleFactor ?? 2
         let width = Int(bounds.width * scale)
@@ -529,6 +536,11 @@ final class ReaderView: NSView {
                 space: CGColorSpace(name: CGColorSpace.sRGB)!,
                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
         else { return nil }
+        if mirrored {
+            // 画素の幅を軸に反転する(幅×倍率が整数でない画面では、pt の幅だと 1 画素未満ずれる)
+            context.translateBy(x: CGFloat(width), y: 0)
+            context.scaleBy(x: -1, y: 1)
+        }
         context.scaleBy(x: scale, y: scale)
         context.translateBy(x: 0, y: bounds.height)
         context.scaleBy(x: 1, y: -1)
@@ -644,7 +656,7 @@ final class ReaderView: NSView {
     /// 本式のページめくり: 画面をノド(中央)で左右に分割し、空く側の半面が
     /// リーフとしてカールしながら反対側へ倒れる(構築は PageCurlOverlay)。
     /// 空いていく側は下にある live コンテンツ(新内容)がそのまま現れる
-    private func runCurlAnimation(oldContent: CGImage, newContent: CGImage,
+    private func runCurlAnimation(oldContent: CGImage, mirroredNewContent: CGImage,
                                   forward: Bool) {
         guard let layer else { return }
         let configuration = PageCurlOverlay.Configuration(
@@ -652,7 +664,7 @@ final class ReaderView: NSView {
             leafOnLeft: PageTurnAnimation.entersFromLeft(
                 forward: forward, readsFromLeft: readsFromLeft),
             oldContent: oldContent,
-            newContent: newContent)
+            mirroredNewContent: mirroredNewContent)
         guard let overlay = PageCurlOverlay.makeAnimated(configuration) else { return }
         layer.addSublayer(overlay)
         curlOverlay = overlay
@@ -1016,13 +1028,18 @@ final class ReaderView: NSView {
 
     /// ページ先頭へ(上端。水平は綴じ方向の読み始め側。仕様書 §5.5 action 28)
     func scrollToHome() {
-        scrollOffset = CGPoint(x: readsFromLeft ? 0 : maxScrollOffset.x, y: 0)
-        needsLayout = true
+        setScrollOffset(CGPoint(x: readsFromLeft ? 0 : maxScrollOffset.x, y: 0))
     }
 
     /// ページ末尾へ(下端。水平は読み終わり側)
     func scrollToEnd() {
-        scrollOffset = CGPoint(x: readsFromLeft ? maxScrollOffset.x : 0, y: maxScrollOffset.y)
+        setScrollOffset(CGPoint(x: readsFromLeft ? maxScrollOffset.x : 0, y: maxScrollOffset.y))
+    }
+
+    /// 位置が変わるときだけレイアウトし直す(あふれないページの差し替えで 2 度レイアウトしない)
+    private func setScrollOffset(_ offset: CGPoint) {
+        guard scrollOffset != offset else { return }
+        scrollOffset = offset
         needsLayout = true
     }
 
@@ -1282,20 +1299,12 @@ final class ReaderView: NSView {
     }
 
     override func swipe(with event: NSEvent) {
-        let virtualButton: Int
-        if abs(event.deltaX) >= abs(event.deltaY) {
-            virtualButton = event.deltaX > 0
-                ? VirtualButton.swipeLeft : VirtualButton.swipeRight
-        } else {
-            virtualButton = event.deltaY > 0
-                ? VirtualButton.swipeUp : VirtualButton.swipeDown
-        }
-        delegate?.readerView(self, gesture: virtualButton,
+        delegate?.readerView(self, gesture: VirtualButton.swipe(deltaX: event.deltaX, deltaY: event.deltaY),
                              modifiers: LegacyModifier.encode(flags: event.modifierFlags),
                              leftHalf: isLeftHalf(locationInWindow: event.locationInWindow))
     }
 
-    private var rotationSum: CGFloat = 0
+    private var rotationGesture = RotationGestureAccumulator()
     /// ライブズームのカーソルアンカー(.began で固定)
     private var zoomAnchorRatio = CGPoint(x: 0.5, y: 0.5)
     private var zoomAnchorCursor = CGPoint.zero
@@ -1384,13 +1393,8 @@ final class ReaderView: NSView {
     }
 
     override func rotate(with event: NSEvent) {
-        if event.phase == .began { rotationSum = 0 }
-        rotationSum += CGFloat(event.rotation)
-        guard event.phase == .ended else { return }
-        defer { rotationSum = 0 }
-        guard abs(rotationSum) > 5 else { return }
-        let virtualButton = rotationSum > 0
-            ? VirtualButton.rotateLeft : VirtualButton.rotateRight
+        guard case .button(let virtualButton) = rotationGesture.feed(
+            phase: event.phase, rotation: CGFloat(event.rotation)) else { return }
         delegate?.readerView(self, gesture: virtualButton,
                              modifiers: LegacyModifier.encode(flags: event.modifierFlags),
                              leftHalf: isLeftHalf(locationInWindow: event.locationInWindow))

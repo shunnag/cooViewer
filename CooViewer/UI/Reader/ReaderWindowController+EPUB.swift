@@ -34,8 +34,10 @@ extension ReaderWindowController: EPUBReaderViewDelegate {
 
     /// リフロー EPUB を同じウインドウで表示する(openBookFlow から)。
     /// atPage: 検証用の明示 spine 指定(0 始まり)。atLastPage: 末尾から開く
-    /// (ループ設定 2 の「前の本を末尾から」§4.3.4)。いずれも復元より優先
-    func presentReflowableEPUB(_ publication: EPUBPublication, url: URL,
+    /// (ループ設定 2 の「前の本を末尾から」§4.3.4)。いずれも復元より優先。
+    /// historyKeys は呼び出し側が世代と着地ページを照合する前に作る。ここで待つと、照合を済ませた後に
+    /// ページを離れた操作を見落とす
+    func presentReflowableEPUB(_ publication: EPUBPublication, url: URL, historyKeys: EPUBHistoryKeys,
                                atPage: Int? = nil, atLastPage: Bool = false,
                                atLocator: EPUBLocator? = nil,
                                collectionContext: EPUBCollectionContext? = nil,
@@ -45,6 +47,7 @@ extension ReaderWindowController: EPUBReaderViewDelegate {
         // (合本内 EPUB↔EPUB の横断連打で last-request-wins を保証。openGeneration は
         // 合本内移動で動かないため専用の epubPresentEpoch で照合する)
         guard epubPresentEpoch == epoch else { return }
+        let historyKey = historyKeys.state
 
         let spineCount = publication.readingOrder.count
         let locator: EPUBLocator?
@@ -59,7 +62,7 @@ extension ReaderWindowController: EPUBReaderViewDelegate {
             locator = EPUBLocator(spineIndex: min(max(0, atPage), spineCount - 1),
                                   progression: 0)
         } else {
-            locator = await restoredEPUBLocator(for: url, publication: publication,
+            locator = await restoredEPUBLocator(historyKeys: historyKeys, publication: publication,
                                                 epoch: epoch)
         }
         // cooViewer-oxr.23: 復元確認の modal が run loop を回している間(と復元
@@ -74,7 +77,7 @@ extension ReaderWindowController: EPUBReaderViewDelegate {
         collectionNavigation.returnPending = false
         // 永続層は Washi 非依存のタプルを返すため、復元位置と同じく境界で
         // EPUBLocator を直接構築する(matchingLocator 経路は導入しない)
-        let bookmarks = history.savedReflowBookmarks(forPath: url.epubHistoryKey)
+        let bookmarks = history.savedReflowBookmarks(forKey: historyKey)
             .map { bookmark in
                 (bookmark.name, EPUBLocator(
                     spineIndex: bookmark.spineIndex,
@@ -82,13 +85,13 @@ extension ReaderWindowController: EPUBReaderViewDelegate {
                     idref: bookmark.idref))
             }
         let session = EPUBReadingSession(
-            publication: publication, url: url, collectionContext: collectionContext,
-            bookmarks: bookmarks)
+            publication: publication, url: url, historyKey: historyKey,
+            collectionContext: collectionContext, bookmarks: bookmarks)
         epubSession = session
         restorePartialCollectionRecovery()
         epubMouseRecognizer = MouseGestureRecognizer()
         epubScrollGesture = EPUBScrollGestureRecognizer()
-        epubRotationSum = 0
+        epubRotationGesture = RotationGestureAccumulator()
 
         let view = ensureEPUBView()
         readerViewForInput.isHidden = true
@@ -123,7 +126,7 @@ extension ReaderWindowController: EPUBReaderViewDelegate {
         // plannedEPUBSettings のセッション引き継ぎ値を残す(cooViewer-0dh)
         session.isConfiguringView = true
         syncEPUBViewSettings()
-        if let saved = history.savedReflowColumnMode(forPath: url.epubHistoryKey),
+        if let saved = history.savedReflowColumnMode(forKey: historyKey),
            let mode = EPUBColumnMode(rawValue: saved) {
             var restored = view.settings
             restored.columnMode = mode
@@ -144,9 +147,9 @@ extension ReaderWindowController: EPUBReaderViewDelegate {
         // Washi 側が採用し、同一寸法での再オープンで再実測を省く(整合検証は
         // importCensus 側。不一致なら無視され通常どおり再実測する)
         let matchingCensus = history.savedReflowCensus(
-            forPath: url.epubHistoryKey, metricsKey: preferredCensusMetricsKey)
+            forKey: historyKey, metricsKey: preferredCensusMetricsKey)
         if let saved = matchingCensus
-            ?? history.savedReflowCensus(forPath: url.epubHistoryKey),
+            ?? history.savedReflowCensus(forKey: historyKey),
            saved.releaseIdentifier == url.epubCensusIdentifier(publication.metadata.releaseIdentifier) {
             view.importCensus(EPUBCensusRecord(
                 metricsKey: saved.metricsKey, counts: saved.counts,
@@ -156,7 +159,7 @@ extension ReaderWindowController: EPUBReaderViewDelegate {
         // コレクション経由では「本」はコレクション自体(開いた時点で記録済み)。
         // 子 EPUB で最近使った本を埋めない
         if collectionContext == nil, url.isFileURL {
-            history.noteOpened(path: url.path)
+            history.noteOpened(key: historyKey)
         }
         installEPUBKeyMonitorIfNeeded()
         installEPUBGestureMonitorIfNeeded()
@@ -184,13 +187,13 @@ extension ReaderWindowController: EPUBReaderViewDelegate {
     /// タイムアウトまで続き得るので、待ち明けに提示が後発要求へ移っていたら
     /// 確認ダイアログを出さずに降りる(旧本の modal が新しい本の上に出る混線を防ぐ。
     /// 設計書 §7.3: 待ち明けの世代/エポック照合)
-    func restoredEPUBLocator(for url: URL, publication: EPUBPublication,
+    func restoredEPUBLocator(historyKeys: EPUBHistoryKeys, publication: EPUBPublication,
                              epoch: Int) async -> EPUBLocator? {
         guard settings.goToLastPageMode < 2 else { return nil }
         // 復元ゲートの実在確認はメインアクター外(上限内なら I/O なし)
-        let inRecents = await history.isWithinRecentLimit(path: url.epubContainingFile.path)
+        let inRecents = await history.isWithinRecentLimit(key: historyKeys.file)
         guard epubPresentEpoch == epoch else { return nil }
-        guard let saved = history.savedReflowPosition(forPath: url.epubHistoryKey, inRecents: inRecents)
+        guard let saved = history.savedReflowPosition(forKey: historyKeys.state, inRecents: inRecents)
         else { return nil }
         let locator = EPUBLocator(spineIndex: saved.spineIndex,
                                   progression: saved.progression,
@@ -232,31 +235,34 @@ extension ReaderWindowController: EPUBReaderViewDelegate {
     /// SettingsStore から Washi 設定を組む(リーダー・一覧展開の画面計画で
     /// 共通の唯一の構築点。ページ番号表示 ShowNumber は下部中央のノンブルに
     /// 読み替え、下配置ではラベルとの重なりを避けて抑止する=epubShowsFolio)
-    func currentEPUBReaderSettings() -> EPUBReaderSettings {
+    ///
+    /// 値は applySettings が変更の有無を比べる EPUBSettingsFingerprint からだけ取る。
+    /// 比較に無い設定を本文へ渡して、変えても反映されない状態を作らない
+    private func currentEPUBReaderSettings(_ settings: EPUBSettingsFingerprint) -> EPUBReaderSettings {
         // cooViewer-oxr.32/33/35/38: 設計書 §2.4 の host 値を pure mapper
         // へまとめ、本文表示と画面計画が同一の単位変換を使う。
         EPUBSettingsMapper.readerSettings(from: EPUBSettingsValues(
-            pageTurnStyle: epubPageTurnStyle,
-            fontScale: settings.epubFontScale,
-            pinchAdjustsFontScale: settings.epubPinchFontScale,
+            pageTurnStyle: Self.epubPageTurnStyle(
+                for: PageTurnAnimation(rawValue: settings.pageTurnAnimation) ?? PageTurnAnimation.none),
+            fontScale: settings.fontScale,
+            pinchAdjustsFontScale: settings.pinchAdjustsFontScale,
             // 下配置では host の N/M ラベルと Washi のノンブルが重なるため抑止。
-            showsPageFurniture: Self.epubShowsFolio(
-                showNumber: settings.showNumber,
-                pageNumPosition: settings.pageNumPosition),
-            insets: Self.epubInsets(forMargins: settings.epubPageMargins),
-            defaultFontFamily: settings.epubDefaultFont,
-            theme: EPUBReaderTheme(rawValue: settings.epubTheme) ?? .system,
-            forcesReadableColors: settings.epubForceReadableColors,
-            wheelSensitivity: settings.wheelSensitivity,
-            horizontalWheelTurnsPages: settings.swipeToTurnPage,
-            reversesHorizontalWheelTurn: epubHorizontalWheelReversed,
-            hidesFootnoteAsides: settings.epubHidesFootnoteAsides,
-            lineHeightScale: settings.epubLineHeightScale,
-            letterSpacing: settings.epubLetterSpacing,
-            paragraphSpacing: settings.epubParagraphSpacing,
-            forceFont: settings.epubForceFont,
-            hidesRuby: settings.epubHidesRuby,
-            showsPrintPageInFurniture: settings.epubShowsPrintPage))
+            showsPageFurniture: settings.showsPageFurniture,
+            insets: Self.epubInsets(forMargins: settings.pageMargins),
+            defaultFontFamily: settings.defaultFontFamily,
+            theme: EPUBReaderTheme(rawValue: settings.theme) ?? .system,
+            forcesReadableColors: settings.forcesReadableColors,
+            wheelTurnsPages: settings.wheelTurnsPages,
+            horizontalWheelTurnsPages: settings.horizontalWheelTurnsPages,
+            reversesHorizontalWheelTurn: epubReversesHorizontalWheel(
+                flipSwipeDirection: settings.flipSwipeDirection),
+            hidesFootnoteAsides: settings.hidesFootnoteAsides,
+            lineHeightScale: settings.lineHeightScale,
+            letterSpacing: settings.letterSpacing,
+            paragraphSpacing: settings.paragraphSpacing,
+            forceFont: settings.forceFont,
+            hidesRuby: settings.hidesRuby,
+            showsPrintPageInFurniture: settings.showsPrintPage))
     }
 
     /// Washi の水平ホイールめくりを画像本のスワイプめくりと同じ論理方向へ
@@ -264,29 +270,38 @@ extension ReaderWindowController: EPUBReaderViewDelegate {
     /// Washi 側 g=「次」⟺ 本が RTL。両者が食い違うとき反転する(監査 #2。
     /// 混在方向コレクションでは Washi は本の宣言方向でめくるため、コレクション
     /// の readMode との差もここで吸収される)
-    private var epubHorizontalWheelReversed: Bool {
+    private func epubReversesHorizontalWheel(flipSwipeDirection: Bool) -> Bool {
         let bookRTL = epubPublication?.effectiveReadingDirection == .rtl
         // 実効綴じ方向(コレクション文脈はコレクション設定、単体は本の宣言)
         let effReadsFromLeft = epubCollectionContext?.readsFromLeft ?? !bookRTL
         let gIsNext = bookRTL
-        let fIsNext = effReadsFromLeft != settings.flipSwipeDirection
+        let fIsNext = effReadsFromLeft != flipSwipeDirection
         return gIsNext != fIsNext
     }
 
     /// 実際に(次に)開いたときのリーダー設定。columnMode(s キーの単/見開き
     /// 切替)はビューのセッション状態なので、既存ビューがあれば引き継ぐ
     func plannedEPUBSettings() -> EPUBReaderSettings {
-        var planned = currentEPUBReaderSettings()
+        plannedEPUBSettings(EPUBSettingsFingerprint(settings))
+    }
+
+    func plannedEPUBSettings(_ settings: EPUBSettingsFingerprint) -> EPUBReaderSettings {
+        var planned = currentEPUBReaderSettings(settings)
         if let epubView {
             planned.columnMode = epubView.settings.columnMode
         }
         return planned
     }
 
-    /// SettingsStore → Washi 設定の同期(applySettings と再入場時に使う)
+    /// SettingsStore → Washi 設定の同期(再入場時に使う)
     func syncEPUBViewSettings() {
+        syncEPUBViewSettings(EPUBSettingsFingerprint(settings))
+    }
+
+    /// 適用中の設定の控え → Washi 設定の同期(applySettings が使う)
+    func syncEPUBViewSettings(_ settings: EPUBSettingsFingerprint) {
         guard let epubView else { return }
-        epubView.settings = plannedEPUBSettings()
+        epubView.settings = plannedEPUBSettings(settings)
     }
 
     /// EPUB ルーペを現在のマウス位置で切り替える。検証時だけ初期位置を固定できる
@@ -352,12 +367,11 @@ extension ReaderWindowController: EPUBReaderViewDelegate {
         }
     }
 
-    /// EPUB ルーペ倍率を設定へ保存し、現在内容を取り直す
+    /// EPUB ルーペ倍率を設定へ保存する。現在内容は、保存を受けた applySettings が一度だけ取り直す
     func adjustEPUBLoupeRate(by delta: Double) {
         let rate = max(1.0, settings.loupeRate + delta)
         settings.loupeRate = rate
         epubLoupe?.rate = rate
-        refreshEPUBLoupeSnapshot()
     }
 
     /// Washi の raw スナップショットを既存 LoupeController の座標系へ詰める
@@ -421,8 +435,8 @@ extension ReaderWindowController: EPUBReaderViewDelegate {
     /// アプリの「ページめくり効果」→ Washi の内蔵スタイル。
     /// カールは delegate(animatePageTurn)が本物の PageCurlOverlay を駆動する
     /// ため、内蔵側は失敗時フォールバックのスライドにしておく
-    var epubPageTurnStyle: EPUBPageTurnStyle {
-        switch settings.pageTurnAnimation {
+    private static func epubPageTurnStyle(for animation: PageTurnAnimation) -> EPUBPageTurnStyle {
+        switch animation {
         case .none: .none
         case .fade, .zoomFade: .fade
         case .slide, .curl: .slide
@@ -435,7 +449,7 @@ extension ReaderWindowController: EPUBReaderViewDelegate {
             view = epubView
         } else {
             view = EPUBOffscreenSettings.makeReaderView()
-            view.settings = currentEPUBReaderSettings()
+            view.settings = currentEPUBReaderSettings(EPUBSettingsFingerprint(settings))
             view.delegate = self
             view.translatesAutoresizingMaskIntoConstraints = false
             // 自動隠しインジケータのためのマウス移動監視(owner に直接イベントが
@@ -476,7 +490,7 @@ extension ReaderWindowController: EPUBReaderViewDelegate {
                                 releaseIdentifier: session.url.epubCensusIdentifier($0.releaseIdentifier))
         }
         let result = history.saveReflowBook(
-            path: session.url.epubHistoryKey, snapshot: .init(
+            key: session.historyKey, snapshot: .init(
                 position: .init(spineIndex: locator.spineIndex,
                                 progression: locator.progression, idref: locator.idref),
                 columnMode: epubView.settings.columnMode.rawValue,
@@ -494,7 +508,7 @@ extension ReaderWindowController: EPUBReaderViewDelegate {
     func saveEPUBBookmarks() {
         guard let session = epubSession else { return }
         history.noteReflowBookmarks(
-            path: session.url.epubHistoryKey,
+            key: session.historyKey,
             bookmarks: session.bookmarks.map { bookmark in
                 (bookmark.name, bookmark.locator.spineIndex,
                  bookmark.locator.progression, bookmark.locator.idref)
@@ -519,9 +533,7 @@ extension ReaderWindowController: EPUBReaderViewDelegate {
         // 画像ページへの復帰・別 EPUB への横断もここから起きる)。
         // リーダー census が未完の間は表示が本単位なので、ジャンプも
         // 本単位に合わせる(表示とジャンプの基準系を常に一致させる)
-        if epubCollectionContext != nil,
-           epubView.currentGlobalPageRange != nil,
-           let map = activeCollectionPageMap() {
+        if let map = epubCollectionPageSpace {
             jumpToCollectionFraction(fraction, map: map)
             return
         }
@@ -540,17 +552,20 @@ extension ReaderWindowController: EPUBReaderViewDelegate {
                                     progression: scaled - Double(spine)))
     }
 
+    /// 合本全体の番号系を使えるときの全体マップ。全体マップとリーダー census の両方が
+    /// 揃うまでは nil(表示が本単位の間は、総数とジャンプも本単位に合わせる)
+    private var epubCollectionPageSpace: CollectionPageMap? {
+        guard epubCollectionContext != nil,
+              epubView?.currentGlobalPageRange != nil else { return nil }
+        return activeCollectionPageMap()
+    }
+
     /// goToPage 用の「現在の総ページ数」。表示(updateEPUBIndicators)と
     /// ジャンプ(epubJump)が使う総数に一致させる — census 未完・page map 未完
     /// では番号系が本単位近似になるため nil(番号ジャンプ不可)を返す
     var epubCurrentTotalPages: Int? {
         guard isEPUBMode, let epubView else { return nil }
-        // epubJump のコレクション分岐と同じ条件(全体マップ+リーダー census)
-        if epubCollectionContext != nil,
-           epubView.currentGlobalPageRange != nil,
-           let map = activeCollectionPageMap() {
-            return map.total
-        }
+        if let map = epubCollectionPageSpace { return map.total }
         if let total = epubView.censusTotalPages, total > 0 { return total }
         return nil
     }
@@ -883,32 +898,25 @@ extension ReaderWindowController: EPUBReaderViewDelegate {
     }
 
     /// swipe/rotate NSEvent を仮想ボタンへ写像して EPUB ジェスチャ処理へ。
-    /// 写像は ReaderView.swipe(with:)/rotate(with:) と同一
+    /// 写像は ReaderView.swipe(with:)/rotate(with:) と共用する
     private func handleEPUBGestureEvent(_ event: NSEvent) -> Bool {
         let modifiers = LegacyModifier.encode(flags: event.modifierFlags)
         let leftHalf = epubLeftHalf(locationInWindow: event.locationInWindow)
         switch event.type {
         case .swipe:
-            let button: Int
-            if abs(event.deltaX) >= abs(event.deltaY) {
-                button = event.deltaX > 0
-                    ? VirtualButton.swipeLeft : VirtualButton.swipeRight
-            } else {
-                button = event.deltaY > 0
-                    ? VirtualButton.swipeUp : VirtualButton.swipeDown
-            }
-            return handleEPUBGesture(virtualButton: button, modifiers: modifiers,
-                                     leftHalf: leftHalf)
+            return handleEPUBGesture(
+                virtualButton: VirtualButton.swipe(deltaX: event.deltaX, deltaY: event.deltaY),
+                modifiers: modifiers, leftHalf: leftHalf)
         case .rotate:
-            if event.phase == .began { epubRotationSum = 0 }
-            epubRotationSum += CGFloat(event.rotation)
-            guard event.phase == .ended else { return true }  // 途中は消費のみ
-            defer { epubRotationSum = 0 }
-            guard abs(epubRotationSum) > 5 else { return false }
-            let button = epubRotationSum > 0
-                ? VirtualButton.rotateLeft : VirtualButton.rotateRight
-            return handleEPUBGesture(virtualButton: button, modifiers: modifiers,
-                                     leftHalf: leftHalf)
+            switch epubRotationGesture.feed(phase: event.phase, rotation: CGFloat(event.rotation)) {
+            case .inProgress:
+                return true  // 途中は消費のみ
+            case .belowThreshold:
+                return false
+            case .button(let button):
+                return handleEPUBGesture(virtualButton: button, modifiers: modifiers,
+                                         leftHalf: leftHalf)
+            }
         default:
             return false
         }
@@ -1091,9 +1099,9 @@ extension ReaderWindowController: EPUBReaderViewDelegate {
             // 単/見開き固定は本ごとに永続化する(画像本の marks が
             // saveCurrentBookState で即保存されるのと同型。再起動で auto に
             // 戻る不具合 = cooViewer-0dh の修正)
-            if let epubBookURL {
+            if let epubSession {
                 history.noteReflowColumnMode(
-                    path: epubBookURL.epubHistoryKey,
+                    key: epubSession.historyKey,
                     columnMode: epubView.settings.columnMode.rawValue)
             }
         case .toggleSlideshow:
@@ -1272,21 +1280,18 @@ extension ReaderWindowController: EPUBReaderViewDelegate {
         }
         // 巻末/巻頭超えは画像本と同じループ設定に従う(仕様書 §4.3.4)
         if forward {
-            switch settings.loopCheck {
-            case 0: view.goToBookStart()
-            case 1, 2:
-                openAdjacentBook(forward: true, fromSlideshow: slideshowTimer != nil)
-            case 3:
-                if slideshowTimer != nil { stopSlideshow() }
-            default:
+            switch settings.loopPolicy.atEnd {
+            case .wrap: view.goToBookStart()
+            case .openAdjacent(let openLast):
+                openAdjacentBook(forward: true, openLast: openLast, fromSlideshow: slideshowTimer != nil)
+            case .stop:
                 if slideshowTimer != nil { stopSlideshow() }
             }
         } else {
-            switch settings.loopCheck {
-            case 0: view.goToBookEnd()
-            case 1: openAdjacentBook(forward: false)
-            case 2: openAdjacentBook(forward: false, openLast: true)
-            default: break
+            switch settings.loopPolicy.atStart {
+            case .wrap: view.goToBookEnd()
+            case .openAdjacent(let openLast): openAdjacentBook(forward: false, openLast: openLast)
+            case .stop: break
             }
         }
     }
@@ -1305,10 +1310,8 @@ extension ReaderWindowController: EPUBReaderViewDelegate {
         // （設計書 §2.4）。
         // 未割当なら false → Washi の既定(修飾なし左の左右端タップめくり)
         session.lastClickLocation = event.locationInView
-        var modifiers = 0
-        if event.shift { modifiers += LegacyModifier.shift }
-        if event.option { modifiers += LegacyModifier.option }
-        if event.control { modifiers += LegacyModifier.control }
+        let modifiers = LegacyModifier.encode(
+            shift: event.shift, option: event.option, control: event.control)
         guard let binding = bindings.resolveMouse(
             button: event.button, modifiers: modifiers,
             fitMode: 0, readsFromLeft: epubInputReadsFromLeft),
@@ -1339,10 +1342,8 @@ extension ReaderWindowController: EPUBReaderViewDelegate {
         guard let session = epubSession else { return menu }
         guard acceptsEPUBCallback(from: view), let event else { return menu }
         session.lastClickLocation = event.locationInView
-        var modifiers = 0
-        if event.shift { modifiers += LegacyModifier.shift }
-        if event.option { modifiers += LegacyModifier.option }
-        if event.control { modifiers += LegacyModifier.control }
+        let modifiers = LegacyModifier.encode(
+            shift: event.shift, option: event.option, control: event.control)
         // cooViewer-oxr.35: context-menu callback では右ボタンの割当だけを
         // イベント修飾付きで解決する（設計書 §2.4）。
         let binding = bindings.resolveMouse(
@@ -1388,10 +1389,10 @@ extension ReaderWindowController: EPUBReaderViewDelegate {
         }
         // 実測が完了したら永続化する。次回同一メトリクスで開くとき注入して
         // オフスクリーン再実測を省き、N/M・ページバーを即出す
-        if let url = epubBookURL, let record = view.exportCensus() {
+        if let session = epubSession, let record = view.exportCensus() {
             history.noteReflowCensus(
-                path: url.epubHistoryKey, metricsKey: record.metricsKey,
-                counts: record.counts, releaseIdentifier: url.epubCensusIdentifier(record.releaseIdentifier))
+                key: session.historyKey, metricsKey: record.metricsKey,
+                counts: record.counts, releaseIdentifier: session.url.epubCensusIdentifier(record.releaseIdentifier))
         }
     }
 

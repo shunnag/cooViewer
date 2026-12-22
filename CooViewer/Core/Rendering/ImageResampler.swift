@@ -22,10 +22,7 @@ actor ImageResampler {
     static let shared = ImageResampler()
     nonisolated let cacheResidency = ResampleCacheResidency()
 
-    private var cache: [String: CGImage] = [:]
-    private var order: [String] = []  // 末尾が最新(MRU)
-    private var costs: [String: Int] = [:]
-    private var totalCost = 0
+    private var cache = ByteBudgetLRU<String, CGImage>()
     /// 進行中の計算(key → タスク)。同一キーの並行 resample を1本の計算へ
     /// 合流させ、ML/CI の二重実行を避ける(preresample と表示要求が同じページを
     /// 同時に要求する経路。cooViewer-pag)。id は完了時の自己退去照合用
@@ -48,7 +45,7 @@ actor ImageResampler {
     private var reducedSourceCount = 0
     /// ML 恒久失敗中に ML 系キーへ焼いた CI フォールバックのキー(最終・中間とも)。
     /// モデルが .ready へ回復したら removeMLFallbackEntries で捨て、本物の ML で
-    /// 作り直させる(cooViewer-emx)。追い出し時は removeEntry が同期して外す
+    /// 作り直させる(cooViewer-emx)。追い出し時は forgetEntry が同期して外す
     private var mlFallbackKeys: Set<String> = []
     /// 別窓の本を巻き込まず、本ごとの現在・隣接見開きに原寸中間画像を残す(設計書 §5)。
     private var strongRetainedPageKeys: [String: (revision: UInt64, pageKeys: Set<String>)] = [:]
@@ -104,14 +101,14 @@ actor ImageResampler {
     private let superResolver: MLSuperResolver
 
     /// 同期の Metal/CG 待ちは協調スレッドの外へ置く。QoS は各要求の処理単位で指定し、
-    /// 先読みへ表示が合流しても、同じ処理を一度だけ続ける。
+    /// 先読みへ表示が合流しても、同じ処理を一度だけ続ける。超解像の保存済み画像の読み出しも同じ仕組みで走らせる。
     private static let workQueue: OperationQueue = {
         let queue = OperationQueue()
         queue.name = "jp.coo.cooViewer.imageResampler.work"
         return queue
     }()
 
-    private nonisolated static func runOffActor<T: Sendable>(
+    nonisolated static func runOffActor<T: Sendable>(
         request: SRJobRequest,
         _ work: @escaping @Sendable () -> T
     ) async -> T {
@@ -167,7 +164,7 @@ actor ImageResampler {
         let reducedSourceCount: Int
     }
     func stats() -> Stats {
-        Stats(count: cache.count, usedBytes: totalCost, limitBytes: byteLimit,
+        Stats(count: cache.count, usedBytes: cache.totalCost, limitBytes: byteLimit,
               computeCount: computeCount, reducedSourceCount: reducedSourceCount)
     }
 
@@ -263,7 +260,7 @@ actor ImageResampler {
                                width: width, height: height,
                                upscaleWithMetalFX: upscaleWithMetalFX,
                                noiseReduction: noiseReduction, displayTarget: displayTarget)
-        if let hit = touch(key) { return hit }
+        if let hit = cache.touch(key) { return hit }
         // 同一キーの計算が進行中なら合流する(ML/CI の二重実行を避ける。
         // preresample と表示要求が同じページを同時に要求する経路。cooViewer-pag)。
         // touch ミス・in-flight 照合・タスク生成・登録は最初の中断より前の同期
@@ -321,10 +318,10 @@ actor ImageResampler {
                       target: DisplayColorTarget) async -> CGImage? {
         if target.matches(image) { return image }
         let key = "\(cacheKey)|\(image.width)x\(image.height)|display|src-cs:\(image.colorSpace.map(DisplayColorTarget.identity) ?? "none")|cs:\(target.identity)"
-        if let hit = touch(key) { return hit }
+        if let hit = cache.touch(key) { return hit }
         guard let result = await Self.runOffActor(request: SRJobRequest(priority: .display), { target.converted(image) })
         else { return nil }
-        if let hit = touch(key) { return hit }
+        if let hit = cache.touch(key) { return hit }
         insert(result, for: key)
         return result
     }
@@ -354,7 +351,7 @@ actor ImageResampler {
             // 代替結果の印を引き継ぎ、モデル回復時にまとめて破棄する。
             usedMLFallback = mlFallbackKeys.contains(nrKey)
             sourceCacheable = true
-            _ = touch(nrKey)
+            _ = cache.touch(nrKey)
         } else {
             reducedSourceCount += 1
             // 圧縮ノイズ低減(JPEG のブロックノイズ)。最高・強は CoreML モデル、
@@ -374,7 +371,7 @@ actor ImageResampler {
                 // 推論待ちの間にめくられても、遠い中間画像を復活させない(設計書 §5)。
                 if retainsStrongIntermediate(pageKey: cacheKey) {
                     insert(source, for: nrKey)
-                    if cache[nrKey] != nil { strongIntermediatePageKeys[nrKey] = cacheKey }
+                    if cache.contains(nrKey) { strongIntermediatePageKeys[nrKey] = cacheKey }
                     if usedMLFallback { mlFallbackKeys.insert(nrKey) }  // 回復時に捨てる(emx)
                 }
             }
@@ -515,10 +512,10 @@ actor ImageResampler {
         guard let size = BitmapDimensions(pixelSize, rounding: .toNearestOrAwayFromZero) else { return nil }
         let width = size.width
         let height = size.height
-        return touch(Self.makeKey(cacheKey: cacheKey, source: source,
-                                  width: width, height: height,
-                                  upscaleWithMetalFX: upscaleWithMetalFX,
-                                  noiseReduction: noiseReduction, displayTarget: displayTarget))
+        return cache.touch(Self.makeKey(cacheKey: cacheKey, source: source,
+                                        width: width, height: height,
+                                        upscaleWithMetalFX: upscaleWithMetalFX,
+                                        noiseReduction: noiseReduction, displayTarget: displayTarget))
     }
 
     /// 設計書 §5: 常駐索引の照合も resample / cached と同じキーで行い、旧サイズ・旧品質を混ぜない。
@@ -561,16 +558,6 @@ actor ImageResampler {
             + "|\(upscaleWithMetalFX)|nr\(noiseReduction.rawValue)"
             + "|src-cs:\(source.colorSpaceIdentity)"
             + "|cs:\(displayTarget?.identity ?? "source")"
-    }
-
-    /// 命中エントリを MRU に上げて返す
-    private func touch(_ key: String) -> CGImage? {
-        guard let hit = cache[key] else { return nil }
-        if let index = order.firstIndex(of: key) {
-            order.remove(at: index)
-            order.append(key)
-        }
-        return hit
     }
 
     /// リサイズを伴わない圧縮ノイズ低減(ルーペ・原寸表示用)。
@@ -626,35 +613,30 @@ actor ImageResampler {
         return (image, requestedML, false)
     }
 
-    // MARK: - バイト基準 LRU(PageCache と同じ方針)
+    // MARK: - バイト基準 LRU(ByteBudgetLRU)と、キーごとの付帯情報
 
     private func insert(_ image: CGImage, for key: String) {
-        removeEntry(key)
-        let cost = image.bytesPerRow * image.height
-        cache[key] = image
-        costs[key] = cost
-        totalCost += cost
-        order.append(key)
+        forgetEntry(key)
+        cache.insert(image, for: key, cost: image.bytesPerRow * image.height)
         evictIfNeeded()
-        if cache[key] != nil { cacheResidency.insert(key) }
+        if cache.contains(key) { cacheResidency.insert(key) }
     }
 
     /// 上限超過分を古い順に破棄。1 枚だけで超過する場合はその 1 枚は保持
     /// (再リサンプルの繰り返しを防ぐ)
     private func evictIfNeeded() {
-        while totalCost > byteLimit, order.count > 1 {
-            removeEntry(order[0])
-        }
+        cache.evict(to: byteLimit) { forgetEntry($0) }
     }
 
     private func removeEntry(_ key: String) {
+        forgetEntry(key)
+        cache.remove(key)
+    }
+
+    /// 画像を捨てる・置き換える前に付帯情報を外す。常駐索引は actor の外から同期で読まれるため、
+    /// もうない完成画像を「ある」と答えさせない順序にする(設計書 §5)。
+    private func forgetEntry(_ key: String) {
         cacheResidency.remove(key)
-        guard cache[key] != nil else { return }
-        cache.removeValue(forKey: key)
-        totalCost -= costs.removeValue(forKey: key) ?? 0
-        if let index = order.firstIndex(of: key) {
-            order.remove(at: index)
-        }
         mlFallbackKeys.remove(key)  // 追い出したキーは回復対象から外す(emx)
         strongIntermediatePageKeys.removeValue(forKey: key)
     }

@@ -44,19 +44,10 @@ import ImageIO
 
 enum PageInput {
     static func prepare(_ data: Data, maxPixels: Int) throws -> PrintAppearancePreparation {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-              CGImageSourceGetCount(source) == 1,
-              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
-            return .passThrough(.format, raw: nil)
-        }
-        let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
-        let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
-        guard width > 0, height > 0 else { return .passThrough(.format, raw: nil) }
-        if let verdict = headerVerdict(source: source, properties: properties, width: width, height: height,
-                                       maxPixels: maxPixels) {
-            return .passThrough(verdict, raw: nil)
-        }
-        let headerGray = (properties[kCGImagePropertyColorModel] as? String) == (kCGImagePropertyColorModelGray as String)
+        guard let (source, header) = readHeader(data) else { return .passThrough(.format, raw: nil) }
+        if let verdict = header.verdict(maxPixels: maxPixels) { return .passThrough(verdict, raw: nil) }
+        if hasGainMap(source) { return .passThrough(.format, raw: nil) }
+        let width = header.width, height = header.height, headerGray = header.isGray
         // ヘッダがグレーのページは遅延デコードの画像から輝度の領域へ直接描く(デコードはその描画の中で起き、
         // ImageIO が全面のデコード結果を malloc に作らない。手放したそれが large-entry キャッシュに残るため。
         // 設計書 §5)。グレーのページは色で素通しにならないので、素通しの raw が要るのはまれな透明度・形式の
@@ -94,42 +85,61 @@ enum PageInput {
     /// 作業域の予約に使う大きさ(PrintAppearance.reservationSize)。ゲインマップの問い合わせはしない
     /// (まれな HDR の画像で予約が無駄になるだけで、判定は prepare が行う)
     static func reservationSize(_ data: Data, maxPixels: Int) -> (width: Int, height: Int, grayHeader: Bool)? {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-              CGImageSourceGetCount(source) == 1,
-              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else { return nil }
-        let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
-        let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
-        guard width > 0, height > 0, min(width, height) >= N,
-              ((properties[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1) == 1,
-              ((properties[kCGImagePropertyDepth] as? NSNumber)?.intValue ?? 8) == 8,
-              isAcceptedAspect(width: width, height: height) else { return nil }
-        let (pixels, overflow) = width.multipliedReportingOverflow(by: height)
-        guard !overflow, pixels <= maxPixels else { return nil }
-        let model = properties[kCGImagePropertyColorModel] as? String
-        if model == (kCGImagePropertyColorModelGray as String) { return (width, height, true) }
-        if model == nil || model == (kCGImagePropertyColorModelRGB as String) { return (width, height, false) }
-        return nil
+        guard let (_, header) = readHeader(data), header.verdict(maxPixels: maxPixels) == nil else { return nil }
+        return (header.width, header.height, header.isGray)
     }
 
-    /// デコードせずにヘッダだけで決まる素通しの理由
-    static func headerVerdict(source: CGImageSource, properties: [CFString: Any], width: Int, height: Int,
-                              maxPixels: Int) -> PrintAppearancePassReason? {
-        if min(width, height) < N { return .small }
-        let orientation = (properties[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
-        if orientation != 1 { return .orientation }
-        if let depth = (properties[kCGImagePropertyDepth] as? NSNumber)?.intValue, depth != 8 { return .format }
-        if let model = properties[kCGImagePropertyColorModel] as? String,
-           model != (kCGImagePropertyColorModelGray as String), model != (kCGImagePropertyColorModelRGB as String) {
-            return .format
+    /// ヘッダから読む判定の材料。prepare と予約の大きさが同じ判定を使う
+    struct HeaderFacts {
+        let width: Int
+        let height: Int
+        /// EXIF の向き(無ければ 1)
+        let orientation: Int
+        /// 1 成分のビット数(無ければ 8 とみなし、デコードした画像で確かめる)
+        let depth: Int
+        /// 色モデル(無ければ nil。デコードした画像で確かめる)
+        let model: String?
+
+        /// 幅か高さが無ければ nil
+        init?(_ properties: [CFString: Any]) {
+            func number(_ key: CFString) -> Int? { (properties[key] as? NSNumber)?.intValue }
+            guard let width = number(kCGImagePropertyPixelWidth), let height = number(kCGImagePropertyPixelHeight),
+                  width > 0, height > 0 else { return nil }
+            self.width = width
+            self.height = height
+            orientation = number(kCGImagePropertyOrientation) ?? 1
+            depth = number(kCGImagePropertyDepth) ?? 8
+            model = properties[kCGImagePropertyColorModel] as? String
         }
-        let (pixels, overflow) = width.multipliedReportingOverflow(by: height)
-        if overflow || pixels > maxPixels { return .tooLarge }
-        if !isAcceptedAspect(width: width, height: height) { return .aspect }
-        if CGImageSourceCopyAuxiliaryDataInfoAtIndex(source, 0, kCGImageAuxiliaryDataTypeHDRGainMap) != nil
-            || CGImageSourceCopyAuxiliaryDataInfoAtIndex(source, 0, kCGImageAuxiliaryDataTypeISOGainMap) != nil {
-            return .format
+
+        var isGray: Bool { model == (kCGImagePropertyColorModelGray as String) }
+
+        /// デコードせずに決まる素通しの理由(ゲインマップを除く。先に決まったものを返す)
+        func verdict(maxPixels: Int) -> PrintAppearancePassReason? {
+            if min(width, height) < N { return .small }
+            if orientation != 1 { return .orientation }
+            if depth != 8 { return .format }
+            if let model, !isGray, model != (kCGImagePropertyColorModelRGB as String) { return .format }
+            let (pixels, overflow) = width.multipliedReportingOverflow(by: height)
+            if overflow || pixels > maxPixels { return .tooLarge }
+            return isAcceptedAspect(width: width, height: height) ? nil : .aspect
         }
-        return nil
+    }
+
+    /// 新しいソースを作ってヘッダを読む。読めない・フレームが 1 つでない・大きさが無いなら nil。
+    /// 返すソースは問い合わせ済みなので、デコードには使わない(先頭の説明を参照)
+    private static func readHeader(_ data: Data) -> (source: CGImageSource, facts: HeaderFacts)? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              CGImageSourceGetCount(source) == 1,
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let facts = HeaderFacts(properties) else { return nil }
+        return (source, facts)
+    }
+
+    /// HDR のゲインマップがあるか
+    private static func hasGainMap(_ source: CGImageSource) -> Bool {
+        CGImageSourceCopyAuxiliaryDataInfoAtIndex(source, 0, kCGImageAuxiliaryDataTypeHDRGainMap) != nil
+            || CGImageSourceCopyAuxiliaryDataInfoAtIndex(source, 0, kCGImageAuxiliaryDataTypeISOGainMap) != nil
     }
 
     /// 幅 / 高さが 0.5 以上 1.6 以下(整数で比べるので境界は厳密)
@@ -217,7 +227,7 @@ enum PageInput {
                 for x in 0..<w where row[x * 4 + 3] != 255 { return .transparent }
             }
         }
-        let level = Params.printAppearance.colourLevel
+        let level = UInt8(Params.printAppearance.colourLevel)
         let out = try PageBuffer(byteCount: w * h)
         var colourPixels = 0
         let totalPixels = Double(w * h)
@@ -226,48 +236,90 @@ enum PageInput {
         for y in 0..<h {
             let row = base + y * bpr
             let outRow = op + y * w
-            for x in 0..<w {
-                let p = row + x * 4
-                // 式を分ける: 1 つの式のままだと Xcode 26 の型検査が時間切れになる(値は同じ)
-                let r = Int(p[0]), g = Int(p[1]), b = Int(p[2])
-                let weighted: Int = 299 * r + 587 * g + 114 * b + 500
-                outRow[x] = UInt8(weighted / 1000)
-                if mayBeColour, max(r, g, b) - min(r, g, b) >= level { colourPixels += 1 }
+            guard mayBeColour else {
+                lumaRow(row, to: outRow, width: w)
+                continue
             }
+            colourPixels += lumaRow(row, to: outRow, width: w, countingSpread: level)
             // カラーページは閾値を超えた行で即座に打ち切り、残りの画素走査と仮想記憶フォルトを省く。
-            if mayBeColour, Double(colourPixels) / totalPixels > colourFrac { return .colour }
+            if Double(colourPixels) / totalPixels > colourFrac { return .colour }
         }
         return .luma(out, mayBeColour ? SRGBRedraw(buffer: buffer, bytesPerRow: bpr, width: w, height: h) : nil)
     }
 
+    // 1 行の輝度と色の画素の数。行の中は SIMD になる形に保つ(cooViewer-b4xr.12。13.4 MP の輝度と色で
+    // 11.2 → 3.8 ms): 32 bit で計算し、UInt8 への変換と引き算は範囲の検査を付けない(検査の分岐が残ると
+    // 1 画素ずつの処理になる。輝度は (255000 + 500) / 1000 = 255 以下、max >= min なので検査は要らない)。
+    // 色の画素は輝度と同じ走査で数える: 数えるだけの走査に分けると SIMD にならず、分ける前より遅かった(実測)
+
+    /// 1 画素の輝度 Y = (299 R + 587 G + 114 B + 500) / 1000
+    @inline(__always)
+    private static func luma(_ r: UInt8, _ g: UInt8, _ b: UInt8) -> UInt8 {
+        // 式を分ける: 1 つの式のままだと Xcode 26 の型検査が時間切れになる(値は同じ)
+        let red = UInt32(r), green = UInt32(g), blue = UInt32(b)
+        let weighted: UInt32 = 299 * red + 587 * green + 114 * blue + 500
+        return UInt8(truncatingIfNeeded: weighted / 1000)
+    }
+
+    /// RGBA の 1 行の輝度
+    static func lumaRow(_ row: UnsafePointer<UInt8>, to out: UnsafeMutablePointer<UInt8>, width: Int) {
+        for x in 0..<width {
+            let p = row + x * 4
+            out[x] = luma(p[0], p[1], p[2])
+        }
+    }
+
+    /// RGBA の 1 行の輝度と、max - min が level 以上の画素の数
+    static func lumaRow(_ row: UnsafePointer<UInt8>, to out: UnsafeMutablePointer<UInt8>, width: Int,
+                        countingSpread level: UInt8) -> Int {
+        var count: UInt32 = 0
+        for x in 0..<width {
+            let p = row + x * 4
+            let r = p[0], g = p[1], b = p[2]
+            out[x] = luma(r, g, b)
+            if max(r, g, b) &- min(r, g, b) >= level { count &+= 1 }
+        }
+        return Int(count)
+    }
+
     // MARK: - 縮小
 
-    /// 出力と vImage の一時領域は仮想記憶に置く(設計書 §5。一時領域を渡しても結果は同じ)
     static func reduce(_ page: PrintAppearanceGray, width: Int, height: Int) throws -> PrintAppearanceGray {
         guard width > 0, height > 0 else { throw PrintAppearanceError.invalidPage("縮小先の大きさ \(width)x\(height)") }
         if width == page.width && height == page.height { return page }
         let rowBytes = PrintAppearanceGray.alignedRowBytes(width)
-        let pixels = try PageMemory.zeroedData(byteCount: rowBytes * height) { dst in
-            let error = page.pixels.withUnsafeBytes { src in
-                var s = vImage_Buffer(data: UnsafeMutableRawPointer(mutating: src.baseAddress!),
-                                      height: vImagePixelCount(page.height), width: vImagePixelCount(page.width),
-                                      rowBytes: page.bytesPerRow)
-                var d = vImage_Buffer(data: dst, height: vImagePixelCount(height),
-                                      width: vImagePixelCount(width), rowBytes: rowBytes)
-                let flags = vImage_Flags(kvImageHighQualityResampling)
-                return withScaleTemp(vImageScale_Planar8(&s, &d, nil, flags | vImage_Flags(kvImageGetTempBufferSize))) {
-                    vImageScale_Planar8(&s, &d, $0, flags)
-                }
-            }
-            guard error == kvImageNoError else { throw PrintAppearanceError.allocationFailed("vImageScale: \(error)") }
-        }
+        let pixels = try resampled(page.pixels, width: page.width, height: page.height, rowBytes: page.bytesPerRow,
+                                   toWidth: width, height: height, rowBytes: rowBytes, with: vImageScale_Planar8)
         return PrintAppearanceGray(width: width, height: height, bytesPerRow: rowBytes, pixels: pixels,
                                    changed: page.changed)
     }
 
+    /// vImageScale_Planar8 と vImageScale_ARGB8888 の形
+    typealias VImageScale = (UnsafePointer<vImage_Buffer>, UnsafePointer<vImage_Buffer>, UnsafeMutableRawPointer?,
+                             vImage_Flags) -> vImage_Error
+
+    /// 高品質の再標本化。グレーと RGB の縮小が画素の形に合う scale を渡して使う。
+    /// 出力と vImage の一時領域は仮想記憶に置く(設計書 §5。一時領域を渡しても結果は同じ)
+    static func resampled(_ pixels: Data, width: Int, height: Int, rowBytes: Int, toWidth: Int, height toHeight: Int,
+                          rowBytes toRowBytes: Int, with scale: VImageScale) throws -> Data {
+        try PageMemory.zeroedData(byteCount: toRowBytes * toHeight) { dst in
+            let error = pixels.withUnsafeBytes { src in
+                var s = vImage_Buffer(data: UnsafeMutableRawPointer(mutating: src.baseAddress!),
+                                      height: vImagePixelCount(height), width: vImagePixelCount(width), rowBytes: rowBytes)
+                var d = vImage_Buffer(data: dst, height: vImagePixelCount(toHeight), width: vImagePixelCount(toWidth),
+                                      rowBytes: toRowBytes)
+                let flags = vImage_Flags(kvImageHighQualityResampling)
+                return withScaleTemp(scale(&s, &d, nil, flags | vImage_Flags(kvImageGetTempBufferSize))) {
+                    scale(&s, &d, $0, flags)
+                }
+            }
+            guard error == kvImageNoError else { throw PrintAppearanceError.allocationFailed("vImageScale: \(error)") }
+        }
+    }
+
     /// vImageScale の一時領域を仮想記憶に用意して scale を呼ぶ。size は kvImageGetTempBufferSize の答え
     /// (負なら誤りの番号として返す。0 なら一時領域なしで呼ぶ)
-    static func withScaleTemp(_ size: vImage_Error, _ scale: (UnsafeMutableRawPointer?) -> vImage_Error) -> vImage_Error {
+    private static func withScaleTemp(_ size: vImage_Error, _ scale: (UnsafeMutableRawPointer?) -> vImage_Error) -> vImage_Error {
         guard size > 0 else { return size < 0 ? size : scale(nil) }
         guard let temp = try? PageBuffer(byteCount: size) else { return vImage_Error(kvImageMemoryAllocationError) }
         return withExtendedLifetime(temp) { scale(temp.base) }

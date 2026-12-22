@@ -158,9 +158,19 @@ final class ActivityMonitor: ObservableObject {
 
     private weak var controller: ReaderWindowController?
     private var refreshTask: Task<Void, Never>?
+    private let scanDiskCache: @Sendable () -> (count: Int, bytes: Int64)
+    private let now: @MainActor () -> TimeInterval
+    /// 直近の走査の結果と、それを得た時刻
+    private var scannedDiskCache: (stats: (count: Int, bytes: Int64), at: TimeInterval)?
+    /// ディスクキャッシュを走査し直す間隔(秒)
+    private static let diskCacheScanInterval: TimeInterval = 5
 
-    init(controller: ReaderWindowController?) {
+    init(controller: ReaderWindowController?,
+         scanDiskCache: @escaping @Sendable () -> (count: Int, bytes: Int64) = { MLSuperResolver.diskCacheStats() },
+         now: @escaping @MainActor () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
         self.controller = controller
+        self.scanDiskCache = scanDiskCache
+        self.now = now
         snapshot = .empty(ml: Self.mlSnapshot(encrypted: false, disk: (0, 0)))
     }
 
@@ -201,11 +211,20 @@ final class ActivityMonitor: ObservableObject {
         }
     }
 
+    /// 超解像のディスクキャッシュの件数とサイズ。数千件になり得るフォルダの列挙なので、
+    /// 更新のたびには行わず、間隔内は直近の結果を返す。数えるのは常に実際のフォルダで、
+    /// 掃除の判断用の概算(MLSuperResolver.trackedDirectoryBytes)は件数を持たず、ずれるので使わない
+    func diskCacheStats() async -> (count: Int, bytes: Int64) {
+        if let last = scannedDiskCache, now() - last.at < Self.diskCacheScanInterval { return last.stats }
+        let scan = scanDiskCache
+        let stats = await Task.detached(priority: .utility) { scan() }.value
+        scannedDiskCache = (stats, now())
+        return stats
+    }
+
     private func makeSnapshot() async -> ActivitySnapshot {
         let encrypted = controller?.currentBookIsEncrypted ?? false
-        let disk = await Task.detached(priority: .utility) {
-            MLSuperResolver.diskCacheStats()
-        }.value
+        let disk = await diskCacheStats()
         let ml = Self.mlSnapshot(encrypted: encrypted, disk: disk)
         let openBook = controller?.book.flatMap { $0.pageCount > 0 ? $0 : nil }
         let halftone = ActivitySnapshot.Halftone.current(book: openBook)

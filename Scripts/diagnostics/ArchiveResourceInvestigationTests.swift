@@ -44,7 +44,7 @@ final class ArchiveResourceInvestigationTests: XCTestCase {
         // NAS・外付け同様の file 入口をローカル合成 ZIP に使わせる。
         let factory = ArchiveEngineFactory(
             openFile: ArchiveEngineFactory.live.openFile,
-            openData: { _, _, _ in nil })
+            openData: { _, _ in nil })
         let folder = try FolderSource(url: root, readSubFolders: false)
         var source: NestedFolderSource? = NestedFolderSource(
             folder: folder, engineFactory: forceFile ? factory : .live)

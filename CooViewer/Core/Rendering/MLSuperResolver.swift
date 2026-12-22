@@ -26,8 +26,6 @@ import UniformTypeIdentifiers
 actor MLSuperResolver {
     static let shared = MLSuperResolver()
 
-    /// 同意ダイアログに表示する概算サイズ
-    static let modelSizeDescription = "9 MB"
     /// この長辺(px)を超える元画像は処理しない(タイル数と時間が伸び
     /// すぎるため「強」へフォールバックさせる)。十分に大きい画像は
     /// そもそも超解像の恩恵が小さい
@@ -66,18 +64,21 @@ actor MLSuperResolver {
 
     private let diskRoot: URL
     private let diskWriter: DeferredImageWriter
+    private let diskRead: (@Sendable (URL) -> CGImage?)?
     private let diskWrite: (@Sendable (CGImage, URL, SymmetricKey?) async throws -> Void)?
     private let upscaleOverride: (@Sendable (CGImage) async -> CGImage?)?
     private let jobs = SRJobQueue()
 
     init(diskRoot: URL? = nil, diskWriter: DeferredImageWriter = .shared,
          cacheEncryptionKey: SymmetricKey? = nil,
+         diskRead: (@Sendable (URL) -> CGImage?)? = nil,
          diskWrite: (@Sendable (CGImage, URL, SymmetricKey?) async throws -> Void)? = nil,
          upscaleOverride: (@Sendable (CGImage) async -> CGImage?)? = nil) {
         cacheKeyLoaded = cacheEncryptionKey != nil
         cacheKeyValue = cacheEncryptionKey
         self.diskRoot = diskRoot ?? Self.cacheDirectory
         self.diskWriter = diskWriter
+        self.diskRead = diskRead
         self.diskWrite = diskWrite
         self.upscaleOverride = upscaleOverride
     }
@@ -94,8 +95,10 @@ actor MLSuperResolver {
 
     /// image を 4 倍へ超解像した画像を返す。cacheKey を渡すとディスク
     /// キャッシュを使う(キーは呼び出し側が画像サイズまで含めて一意にする)。
-    /// 大きすぎる画像・モデル未導入・失敗時は nil
-    func upscale(_ image: CGImage, cacheKey: String?,
+    /// 大きすぎる画像・モデル未導入・失敗時は nil。
+    /// 保存済みの画像の読み出しと復号は actor の外で行い、保存が無いときだけ actor に入って推論する。
+    /// 1 ページの復号や遅いディスクが、別のページの推論と読み出しを止めないようにする(設計書 §5)
+    nonisolated func upscale(_ image: CGImage, cacheKey: String?,
                  encrypted: Bool = false, displaySize: CGSize? = nil,
                  writeGeneration: UUID? = nil,
                  request: SRJobRequest = SRJobRequest()) async -> CGImage? {
@@ -108,15 +111,31 @@ actor MLSuperResolver {
         // 暗号化してからディスクに残す(復号済みページを平文で残さない。CWE-312)。
         // 鍵が取得できないときはディスクキャッシュを諦めメモリのみで動く
         // (平文で書き出すことは絶対にしない)。非暗号化本は従来どおり平文。
-        let encryptionKey = encrypted ? diskEncryptionKey() : nil
+        let encryptionKey = encrypted ? await diskEncryptionKey() : nil
         let diskKey = (encrypted && encryptionKey == nil) ? nil : cacheKey
         if let diskKey {
             let url = Self.cacheFileURL(for: diskKey, at: diskRoot)
             if let pending = diskWriter.image(at: url) { return pending }
-            if let cached = Self.readDiskCache(at: url, directory: diskRoot,
-                encryptionKey: encryptionKey, maxPixelSize: Self.decodeCap(for: displaySize)) {
+            // 要求の優先度で走らせる。先読みに表示が合流したときの引き上げは request が受け持つ
+            let read = diskRead, directory = diskRoot
+            if let cached = await ImageResampler.runOffActor(request: request, {
+                if let read { return read(url) }
+                return Self.readDiskCache(at: url, directory: directory,
+                    encryptionKey: encryptionKey, maxPixelSize: Self.decodeCap(for: displaySize))
+            }) {
                 return cached
             }
+        }
+        return await infer(image, diskKey: diskKey, encryptionKey: encryptionKey,
+                           writeGeneration: writeGeneration, request: request)
+    }
+
+    /// 保存済みの画像が無かったページを推論し、結果を遅延保存に渡す
+    private func infer(_ image: CGImage, diskKey: String?, encryptionKey: SymmetricKey?,
+                       writeGeneration: UUID, request: SRJobRequest) async -> CGImage? {
+        // 読み出しの間に同じキーの推論が終わっていたら、その結果を使う
+        if let diskKey, let pending = diskWriter.image(at: Self.cacheFileURL(for: diskKey, at: diskRoot)) {
+            return pending
         }
         if ProcessInfo.processInfo.environment["COO_TRACE"] != nil {
             NSLog("SR start %@ (%dx%d)", diskKey ?? "-", image.width, image.height)
@@ -404,23 +423,24 @@ actor MLSuperResolver {
 
     /// 超解像ディスクキャッシュの件数・合計バイト(アクティビティ窓向け。
     /// FS 走査。集計 API が無いためここで数える)
-    nonisolated static func diskCacheStats() -> (count: Int, bytes: Int64) {
+    nonisolated static func diskCacheStats(at directory: URL? = nil) -> (count: Int, bytes: Int64) {
         guard let items = try? FileManager.default.contentsOfDirectory(
-            at: cacheDirectory, includingPropertiesForKeys: [.fileSizeKey]) else {
+            at: directory ?? cacheDirectory, includingPropertiesForKeys: [.fileSizeKey]) else {
             return (0, 0)
         }
+        var count = 0
         var bytes: Int64 = 0
         for url in items where url.pathExtension == "heic" {
+            count += 1
             bytes += Int64((try? url.resourceValues(forKeys: [.fileSizeKey]))?
                 .fileSize ?? 0)
         }
-        return (items.filter { $0.pathExtension == "heic" }.count, bytes)
+        return (count, bytes)
     }
 
     /// キャッシュファイルの場所(キーのハッシュをファイル名にする)
     nonisolated static func cacheFileURL(for key: String, at directory: URL? = nil) -> URL {
-        let digest = SHA256.hash(data: Data(key.utf8))
-            .map { String(format: "%02x", $0) }.joined()
+        let digest = SHA256.hash(data: Data(key.utf8)).lowercaseHex
         return (directory ?? cacheDirectory).appendingPathComponent(digest + ".heic")
     }
 

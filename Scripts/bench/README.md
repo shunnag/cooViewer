@@ -25,13 +25,16 @@ git 履歴 **8b726c1** の `Scripts/bench/` にも残している。
 
 ```zsh
 swiftc -swift-version 6 -target arm64-apple-macos26.0 \
-  -module-cache-path /tmp/cooviewer-review-module-cache -O -parse-as-library \
-  CooViewer/Core/Cache/PageCache.swift Scripts/bench/page-cache.swift \
+  -module-cache-path /tmp/cooviewer-review-module-cache -O -wmo -parse-as-library \
+  CooViewer/Core/Cache/PageCache.swift CooViewer/Core/Cache/ByteBudgetLRU.swift \
+  CooViewer/Core/MemoryPressureMonitor.swift Scripts/bench/page-cache.swift \
   -o /tmp/cooviewer-page-cache
 /tmp/cooviewer-page-cache
 ```
 
 128 件のキャッシュを MainActor から 20,000 回参照する。先頭ラウンドはウォームアップ。
+Release ビルドと同じ `-wmo` を付ける。ファイル単位の最適化では別ファイルのジェネリックな
+`ByteBudgetLRU` が特殊化されず、アプリより数倍遅い値になる。
 変更前の actor 版 PageCache と比較するときは、そのソースと `-D PAGE_CACHE_ACTOR`
 を指定して別バイナリを作る。チェックサムは各回 160,000。
 小さな同一画像を使う索引操作の計測であり、実画像のデコード・解放やアプリ全体の
@@ -39,17 +42,25 @@ swiftc -swift-version 6 -target arm64-apple-macos26.0 \
 
 ## 一冊の状態保存の計測
 
-リポジトリのルートで実行する。本番のストアと値型を直接コンパイルし、
-専用の一時ディレクトリと UserDefaults ドメインだけを使う。
+リポジトリのルートで実行する。先に Debug ビルドを済ませ、`Frameworks/` と
+`build/Debug/PrintAppearanceKit.framework` を用意しておく。
+本番の `BookHistoryStore` は依存をたどるとアプリ全体に及ぶため、`main.swift` を除くアプリの
+全ソースと一緒にコンパイルする(2 分ほどかかる)。`TestSupportExtensions.swift` は、
+`inRecents` を省ける `savedReflowPosition(forPath:)` のために加える。その
+`@testable import cooViewer` は自モジュールの import として無視され、警告になる。
+計測は専用の一時ディレクトリと UserDefaults ドメインだけを使う。
 
 ```zsh
-swiftc -swift-version 6 -O -parse-as-library \
-  Scripts/bench/book-state.swift \
-  CooViewer/Persistence/{BookHistoryStore,BookStateRecord,ReadingStateSnapshot}.swift \
-  CooViewer/Core/Book/{PageBookmark,ReadMode,PageLayout}.swift \
-  CooViewer/Core/Sort/SortMode.swift CooViewer/Core/Source/PageEntry.swift \
-  CooViewer/Core/{CanonicalPath,PersistedFile,FileManager+UserDomain}.swift \
-  -o /tmp/cooviewer-book-state
+clang -c -target arm64-apple-macos26.0 \
+  CooViewer/Core/Audit/ArchiveAuditException.m -o /tmp/cooviewer-audit-exception.o
+swiftc -swift-version 6 -target arm64-apple-macos26.0 \
+  -module-cache-path /tmp/cooviewer-review-module-cache -O -parse-as-library \
+  -module-name cooViewer -F Frameworks -F build/Debug \
+  -I Frameworks/Washi.framework/Modules -framework Washi \
+  -Xlinker -rpath -Xlinker "$PWD/Frameworks" -Xlinker -rpath -Xlinker "$PWD/build/Debug" \
+  $(find CooViewer -name '*.swift' -not -name main.swift) \
+  CooViewerTests/TestSupportExtensions.swift Scripts/bench/book-state.swift \
+  /tmp/cooviewer-audit-exception.o -o /tmp/cooviewer-book-state
 /tmp/cooviewer-book-state
 ```
 

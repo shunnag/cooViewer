@@ -8,11 +8,6 @@ enum OpenFailureStorage {
         let timedOut: Bool
     }
 
-    static func isReachable(at bookURL: URL, policy: AssemblyRetryPolicy,
-                            mountPointExists: @escaping @Sendable (URL) async -> Bool) async throws -> Bool {
-        try await probe(at: bookURL, policy: policy, mountPointExists: mountPointExists).isReachable
-    }
-
     static func probe(at bookURL: URL, policy: AssemblyRetryPolicy,
                       mountPointExists: @escaping @Sendable (URL) async -> Bool) async throws -> Result {
         let probe = policy.reachabilityProbe

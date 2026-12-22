@@ -185,13 +185,12 @@ final class ReaderWindowController: NSWindowController {
         let readSubFolders: Bool
         let passwordProvider: NestedPasswordProvider?
         let publication: EPUBPublication?
-        let engine: ArchiveEngineKind
         let unlocker: NestedUnlocker?
     }
     var openSourceFactory: (SourceRequest) async throws -> any BookSource = { request in
         try await BookSourceFactory.make(for: request.url, readSubFolders: request.readSubFolders,
             nestedPasswordProvider: request.passwordProvider, preparsedEPUB: request.publication,
-            archiveEngine: request.engine, unlocker: request.unlocker)
+            unlocker: request.unlocker)
     }
 
     /// オープン進捗 HUD(大書庫入りフォルダの統合など、開くのに時間が
@@ -244,8 +243,8 @@ final class ReaderWindowController: NSWindowController {
     var epubMouseMonitor: Any?
     /// 中・サイドボタンの押下〜解放を分類し、EPUB 退出時にリセットする
     var epubMouseRecognizer = MouseGestureRecognizer()
-    /// 回転ジェスチャの累積角(.began でリセット・.ended で発火。ReaderView と同型)
-    var epubRotationSum: CGFloat = 0
+    /// EPUB モードで拾った回転ジェスチャの累積。前の本の途中の角度は次の提示へ持ち越さない
+    var epubRotationGesture = RotationGestureAccumulator()
     /// EPUB 提示の世代。presentReflowableEPUB へ至る全入口(単体オープン・合本
     /// 自動入場・合本横断)で採番し、提示直前で照合する。合本内の EPUB↔EPUB 移動は
     /// openBookFlow(openGeneration)を通らないため、提示専用にもう 1 本持つ
@@ -269,7 +268,7 @@ final class ReaderWindowController: NSWindowController {
     }
     /// アプリと同寿命のため解除しない(Swift 6 の nonisolated deinit 制約)
     private var settingsObserver: (any NSObjectProtocol)?
-    private var appliedSpoolSettings: (book: ObjectIdentifier, limit: Int64, spoolOverride: Bool?, adaptive: Bool)?
+    private var appliedSpoolSettings: (book: ObjectIdentifier, settings: ReaderSettingsSnapshot.Spool)?
     private var powerStateObserver: (any NSObjectProtocol)?
     private var memoryPressureObserver: (any NSObjectProtocol)?
     /// ウインドウの隠蔽・アプリの前面性(先読みの実行モードを変える)
@@ -295,11 +294,7 @@ final class ReaderWindowController: NSWindowController {
     var bookmarkEditorWindow: NSWindow?
 
     /// 事前準備済みの「次の本」(巻末接近時にバックグラウンドでスプール開始)。
-    /// 書庫エンジンの設定変更後に旧エンジンの準備結果を再利用しないよう、
-    /// 生成時の選択もキャッシュ同一性へ含める(設計書 §2.4)。
-    var preparedNextBook: (
-        path: String, source: any BookSource, archiveEngine: ArchiveEngineKind
-    )?
+    var preparedNextBook: (path: String, source: any BookSource)?
     /// 次の EPUB は展開せず publication の解析だけ先行する
     /// （cooViewer-oxr.45、設計書 §2.4）。
     private(set) var backgroundPreparationTask: Task<Void, Never>?
@@ -318,13 +313,21 @@ final class ReaderWindowController: NSWindowController {
     private let pageBarBubble = NSView()
     private let bubbleImageView = NSImageView()
     private let bubbleLabel = NSTextField(labelWithString: "")
-    private var bubbleHoverIndex = -1
+    /// 吹き出しが指す先。画像本と EPUB、合本全体と 1 冊では同じ番号でも別の画面なので区別する。
+    enum BubbleHoverKey: Equatable {
+        case imageBookPage(Int)
+        case epubCollectionPage(Int)
+        case epubBookPage(Int)
+        /// census 未完了で進行率だけを出している
+        case epubProgress
+    }
+    private var bubbleHoverKey: BubbleHoverKey?
     /// ホバーサムネイルの進行中/待機中ジョブ(スクラブで EPUB のオフスクリーン
     /// レンダー FIFO にジョブを積み残さないよう、常に in-flight 1 本+最新 1 本
-    /// にコアレスする。配達ガードだけでは「結果」しか捨てられない)
-    private var bubbleThumbnailInFlight = false
+    /// にコアレスする。配達ガードだけでは「結果」しか捨てられない)。
+    /// bubbleThumbnailTask が nil でない間が in-flight
     private var bubbleThumbnailTask: (id: UUID, task: Task<Void, Never>)?
-    private var bubbleThumbnailPending: (key: Int, request: () async -> CGImage?)?
+    private var bubbleThumbnailPending: (key: BubbleHoverKey, request: () async -> CGImage?)?
 
     /// 壊れページ用の実行時生成プレースホルダ(多言語対応。旧 broken.png の置換)
     private lazy var brokenPlaceholder: CGImage? = PlaceholderImage.make(
@@ -439,7 +442,6 @@ final class ReaderWindowController: NSWindowController {
     var currentArchiveSource: ArchiveSource? { book?.source as? ArchiveSource }
     /// 再計画は止めても、新計画に残るページ処理は別の所有者で保つ(設計書 §5)。
     private var preresampleTask: Task<Void, Never>?
-    private var decodedRetentionTask: Task<Void, Never>?
     private var animationTasks: [UUID: Task<Void, Never>] = [:]
     private(set) var imageBookUnloadTask: Task<Void, Never>?
     let preresampleJobs = PreresampleJobs()
@@ -450,7 +452,7 @@ final class ReaderWindowController: NSWindowController {
     private var lastPreresampleMode: PreresamplePolicy.Mode?
     /// 表示中スプレッドのエントリ ID 集合(上記判定に使う)
     private var displayedEntryIDs: Set<Int> = []
-    private var indicatorLayoutSignature = ""
+    private var appliedIndicatorLayout: ReaderSettingsSnapshot.IndicatorLayout?
     /// 自動隠し(仕様書 §3.4: マウス移動で復活+2 秒で非表示)
     private lazy var indicatorHideTimer = AutoHideTimer(interval: 2) { [weak self] in
         guard let self else { return }
@@ -460,9 +462,16 @@ final class ReaderWindowController: NSWindowController {
     private var indicatorsTemporarilyVisible = true
     /// applySettings の一括化フラグ(defaults 連続書込対策)
     private var applySettingsScheduled = false
-    /// 最後に確認した EPUB 描画設定。UserDefaults 通知は変更キーを持たないため、
-    /// ウインドウ移動による枠保存だけなら検索着地を維持する(cooViewer-oxr.83)。
-    private var appliedEPUBSettingsFingerprint: EPUBSettingsFingerprint?
+    /// 最後に適用した設定と、そのときの表示対象。設定が同じでも、本・ページの有無・EPUB モードが
+    /// 変わっていれば、表示対象に依存する種類だけを適用し直す(オープン中の設定変更は新しい本へ届いていない)
+    private struct AppliedSettings {
+        let settings: ReaderSettingsSnapshot
+        /// 解放後に同じ番地へ作られた別の本と取り違えないよう、識別子ではなく弱参照で照合する
+        weak var book: Book?
+        let hasPages: Bool
+        let isEPUBMode: Bool
+    }
+    private var appliedSettings: AppliedSettings?
 
     init(window: NSWindow?, history: BookHistoryStore = .shared, settings: SettingsStore = .shared,
          thumbnailOverlayModel: ThumbnailOverlayModel = ThumbnailOverlayModel()) {
@@ -518,7 +527,7 @@ final class ReaderWindowController: NSWindowController {
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 // 1 runloop 内の連続書込(スライダー操作・ウインドウ枠保存等)を
-                // 1 回の適用にまとめる(バインディング再読込を含む全再適用のため)
+                // 1 回の適用にまとめる(続けて書く複数のキーの途中の組合せを適用しない)
                 guard let self, !self.applySettingsScheduled else { return }
                 self.applySettingsScheduled = true
                 DispatchQueue.main.async {
@@ -610,82 +619,95 @@ final class ReaderWindowController: NSWindowController {
         }
     }
 
-    /// 設定を即時反映する(設計書 §2.4: 旧 Cancel ロールバック方式からの仕様変更)
+    /// 設定を即時反映する(設計書 §2.4: 旧 Cancel ロールバック方式からの仕様変更)。
+    /// defaults の変更通知のたびに呼ばれるので、設定の控えが前回と同じなら何もせず、違えば変わった種類だけを
+    /// 適用する(cooViewer-b4xr)。設定は控えからだけ使う(ReaderSettingsSnapshot)
     func applySettings() {
-        bindings = BindingConfiguration.load()  // 編集タブの変更を即時反映
-        let epubSettingsFingerprint = currentEPUBSettingsFingerprint()
+        // 同名のプロパティを隠し、控えに無い設定をここで使えないようにする
+        let settings = ReaderSettingsSnapshot(self.settings)
+        // サムネイルのセルサイズ(設定スライダ → 開いている一覧へ即時反映。
+        // 一覧側のピンチ確定が書いた同値は equality ガードで無視される)。
+        // 未確定のピンチで動く一覧側の値と照合するため、控えが同じでも通す
+        thumbnailOverlayModel.syncCellSize(settings.thumbnailCellSize)
+        let hasPages = (book?.pageCount ?? 0) > 0
+        let previous = appliedSettings?.settings
+        let contextChanged = appliedSettings.map {
+            $0.book !== book || $0.hasPages != hasPages || $0.isEPUBMode != isEPUBMode
+        } ?? true
+        guard contextChanged || previous != settings else { return }
+        appliedSettings = AppliedSettings(settings: settings, book: book, hasPages: hasPages, isEPUBMode: isEPUBMode)
+
+        if previous?.bindings != settings.bindings {
+            bindings = BindingConfiguration.load(from: settings.bindings)  // 編集タブの変更を即時反映
+        }
+        // EPUB は設定どうしだけを比べ、表示対象の変化では適用し直さない。入場直後の無関係な書込
+        // (ウインドウ枠の保存)で検索着地を消さないため(cooViewer-oxr.83)
         let epubSettingsChanged = Self.epubSettingsActuallyChanged(
-            previous: appliedEPUBSettingsFingerprint,
-            current: epubSettingsFingerprint)
+            previous: previous?.epub, current: settings.epub)
         let epubThumbnailSettingsChanged = Self.epubThumbnailSettingsActuallyChanged(
-            previous: appliedEPUBSettingsFingerprint,
-            current: epubSettingsFingerprint)
-        appliedEPUBSettingsFingerprint = epubSettingsFingerprint
+            previous: previous?.epub, current: settings.epub)
         // EPUB 表示モード中のみ設定を反映する(退出後の隠れたビューへ流すと、
         // 見えない本の再ページ割り+全文 census が走る。再入場時は
         // presentReflowableEPUB が syncEPUBViewSettings で追い付かせる)
         if epubSettingsChanged {
             if isEPUBMode {
                 clearEPUBSearchHighlight()
-                if !settings.epubFootnotePopover {
+                if !settings.epub.footnotePopover {
                     // 表示中に設定を OFF にした場合も旧ポップオーバーと抽出 Task を
                     // 直ちに畳む(cooViewer-oxr.32、設計書 §2.4)。
                     dismissEPUBFootnote()
                 }
-                syncEPUBViewSettings()
+                syncEPUBViewSettings(settings.epub)
             }
         }
         if epubThumbnailSettingsChanged {
             refreshVisibleEPUBThumbnailOverlay()
         }
-        if isEPUBMode {
+        // ルーペの内容は版面・配色か倍率が変わったときだけ取り直す
+        if epubThumbnailSettingsChanged || previous?.loupeRate != settings.loupeRate {
             refreshEPUBLoupeSnapshot()
         }
-        let filterChanged = readerView.interpolation != settings.interpolation
-            || readerView.noiseReductionLevel != settings.noiseReductionLevel
-        readerView.interpolation = settings.interpolation
-        readerView.noiseReductionLevel = settings.noiseReductionLevel
+        let display = settings.display
+        let filterChanged = readerView.interpolation != display.interpolation
+            || readerView.noiseReductionLevel != display.noiseReductionLevel
+        readerView.interpolation = display.interpolation
+        readerView.noiseReductionLevel = display.noiseReductionLevel
         // 描画品質が変われば新条件で再計画し、同じキーでも処理条件を照合する(設計書 §5)。
         if filterChanged {
             preresampleAdjacentSpread()
         }
         // 網点処理を入れたらエンジンの準備を積み、切ったら手放す。本の有無によらず、切 ↔ 入の変わり目だけ
         // (設計書 §5)。準備は直列キューで、続いて積まれる新しい見開きの処理より先に走る
-        printAppearanceLifecycle.observe(enabled: settings.printAppearanceRequest != nil)
-        // 網点処理の設定は変わったときだけ反映する(この関数は defaults の変更のたびに呼ばれる)
-        if let book, book.printAppearanceLevel != settings.printAppearanceRequest {
-            applyPrintAppearance(to: book)
+        printAppearanceLifecycle.observe(enabled: display.printAppearanceRequest != nil)
+        // 本はすでに同じ段階で読み込まれていることがあるので、本の側の値と比べる
+        if let book, book.printAppearanceLevel != display.printAppearanceRequest {
+            applyPrintAppearance(display, to: book)
         }
-        readerView.backgroundColor = settings.viewBackgroundColor
-        // サムネイルのセルサイズ(設定スライダ → 開いている一覧へ即時反映。
-        // 一覧側のピンチ確定が書いた同値は equality ガードで無視される)
-        thumbnailOverlayModel.syncCellSizeFromDefaults()
-        // ページ番号/ページバーの見た目(仕様書 §3.4, §6.1)
-        pageLabel.font = settings.pageNumFont
-        pageLabel.textColor = settings.pageNumTextColor
-        pageLabel.backgroundColor = settings.pageNumBackgroundColor
-        pageLabel.layer?.borderColor = settings.pageNumBorderColor.cgColor
-        pageLabel.layer?.borderWidth = 1
-        pageBar.backgroundColor = settings.pageBarBackgroundColor
-        pageBar.borderColor = settings.pageBarBorderColor
-        pageBar.readColor = settings.pageBarReadColor
-        layoutPageIndicators()
-        updateIndicatorVisibility()
+        if previous?.viewBackgroundColor != settings.viewBackgroundColor {
+            readerView.backgroundColor = settings.viewBackgroundColor
+        }
+        if previous?.indicatorStyle != settings.indicatorStyle {
+            applyIndicatorStyle(settings.indicatorStyle)
+        }
+        layoutPageIndicators(settings.indicatorLayout)
+        if contextChanged || previous?.indicatorVisibility != settings.indicatorVisibility {
+            updateIndicatorVisibility(settings.indicatorVisibility)
+        }
         // 表示モードは設定ウインドウ/メニューのどちらからでも変わる
         // (共に defaults "FitMode" 経由。ここが唯一の反映点)
-        if readerView.fitMode != settings.fitMode {
-            readerView.fitMode = settings.fitMode
+        if readerView.fitMode != display.fitMode {
+            readerView.fitMode = display.fitMode
             refreshDisplayIfCapRaised()
         }
         if let book, book.pageCount > 0 {
             // 見開きしきい値・表紙単ページの変更は現表示を再判定する(仕様書 §6.3)
             var pairingChanged = false
-            if book.singleSetting != settings.singleSetting {
-                book.singleSetting = settings.singleSetting
+            if book.singleSetting != display.singleSetting {
+                book.singleSetting = display.singleSetting
                 pairingChanged = true
             }
-            if book.coverSingleFirst != settings.spreadCoverSingle {
-                book.coverSingleFirst = settings.spreadCoverSingle
+            if book.coverSingleFirst != display.spreadCoverSingle {
+                book.coverSingleFirst = display.spreadCoverSingle
                 pairingChanged = true
             }
             if pairingChanged {
@@ -696,34 +718,52 @@ final class ReaderWindowController: NSWindowController {
                     await refreshDisplay()
                 }
             }
-            applyAdvancedSettings(to: book)
-            applySpoolSettings(to: book)
+            if contextChanged || previous?.display != display {
+                applyAdvancedSettings(display, to: book)
+            }
+            // オープン側も同じ控え(appliedSpoolSettings)へ刻印するので、比較は受け手に任せる
+            applySpoolSettings(settings.spool, to: book)
         }
-        readerView.singleSetting = settings.singleSetting
+        readerView.singleSetting = display.singleSetting
+    }
+
+    /// ページ番号/ページバーの見た目(仕様書 §3.4, §6.1)
+    private func applyIndicatorStyle(_ settings: ReaderSettingsSnapshot.IndicatorStyle) {
+        pageLabel.font = settings.pageNumFont
+        pageLabel.textColor = settings.pageNumTextColor
+        pageLabel.backgroundColor = settings.pageNumBackgroundColor
+        pageLabel.layer?.borderColor = settings.pageNumBorderColor.cgColor
+        pageLabel.layer?.borderWidth = 1
+        pageBar.backgroundColor = settings.pageBarBackgroundColor
+        pageBar.borderColor = settings.pageBarBorderColor
+        pageBar.readColor = settings.pageBarReadColor
     }
 
     /// 網点処理の設定の反映(設計書 §5)。表示先の色の変更と同じ手順: 本のキャッシュを新しい印へ替え、
     /// 進行中の表示・事前リサンプル・ルーペの要求を失効させてから表示し直す。表示中の見開きは
     /// 新しい見開きが揃うまで残り、一度に差し替わる(未処理の画素や古い印の画素を挟まない)。
     /// 先読みの深さも先に組み直し、切っていたときの深さで最初の先読みを計画しない
-    private func applyPrintAppearance(to book: Book) {
+    private func applyPrintAppearance(_ settings: ReaderSettingsSnapshot.Display, to book: Book) {
         guard book.updatePrintAppearance(settings.printAppearanceRequest) else { return }
         invalidatePendingDisplay()
         cancelPreresampling()
-        updatePrefetchDepth(book: book, images: readerViewForInput.images)
+        updatePrefetchDepth(settings, book: book, images: readerViewForInput.images)
         // EPUB 表示モード中は隠れた画像の表示を作り直さない(戻るときの refreshDisplay が新しい印で読む)
         guard !isEPUBMode else { return }
         Task { [weak self] in await self?.refreshDisplay() }
     }
 
     private func applySpoolSettings(to book: Book, refineProfile: Bool = false) {
+        applySpoolSettings(.init(settings), to: book, refineProfile: refineProfile)
+    }
+
+    private func applySpoolSettings(_ settings: ReaderSettingsSnapshot.Spool, to book: Book,
+                                    refineProfile: Bool = false) {
         let limit = settings.archiveSpoolSizeLimit
-        let spoolOverride = settings.archiveSpoolPolicy.override
         let id = ObjectIdentifier(book)
         if !refineProfile, let appliedSpoolSettings, appliedSpoolSettings.book == id,
-           appliedSpoolSettings.limit == limit, appliedSpoolSettings.spoolOverride == spoolOverride,
-           appliedSpoolSettings.adaptive == settings.adaptiveMediaTuning { return }
-        appliedSpoolSettings = (id, limit, spoolOverride, settings.adaptiveMediaTuning)
+           appliedSpoolSettings.settings == settings { return }
+        appliedSpoolSettings = (id, settings)
         // 設定変更前に先読み準備済みの次巻書庫は古いスプール設定を抱えるため破棄する(cooViewer-lskj)。
         preparedNextBook = nil
         backgroundPreparationTask?.cancel()
@@ -778,43 +818,15 @@ final class ReaderWindowController: NSWindowController {
             || previous.showsPrintPage != current.showsPrintPage
     }
 
-    private func currentEPUBSettingsFingerprint() -> EPUBSettingsFingerprint {
-        EPUBSettingsFingerprint(
-            pageTurnAnimation: settings.pageTurnAnimation.rawValue,
-            fontScale: settings.epubFontScale,
-            pinchAdjustsFontScale: settings.epubPinchFontScale,
-            showsPageFurniture: Self.epubShowsFolio(
-                showNumber: settings.showNumber,
-                pageNumPosition: settings.pageNumPosition),
-            pageMargins: settings.epubPageMargins,
-            defaultFontFamily: settings.epubDefaultFont,
-            theme: settings.epubTheme,
-            forcesReadableColors: settings.epubForceReadableColors,
-            footnotePopover: settings.epubFootnotePopover,
-            hidesFootnoteAsides: settings.epubHidesFootnoteAsides,
-            lineHeightScale: settings.epubLineHeightScale,
-            letterSpacing: settings.epubLetterSpacing,
-            paragraphSpacing: settings.epubParagraphSpacing,
-            forceFont: settings.epubForceFont,
-            hidesRuby: settings.epubHidesRuby,
-            showsPrintPage: settings.epubShowsPrintPage,
-            wheelTurnsPages: settings.wheelPageTurnsEnabled,
-            horizontalWheelTurnsPages: settings.swipeToTurnPage,
-            flipSwipeDirection: settings.flipSwipeDirection)
-    }
-
     /// 位置(4 隅)と寸法の制約を設定から組み直す(仕様書 §6.1
     /// PageNumPosition/PageBarPosition: 0=左上/1=右上/2=左下/3=右下)。
     /// 同じ隅を指すときはページ番号とバーを縦に積む(旧既定の並び)
-    private func layoutPageIndicators() {
-        guard let contentView = window?.contentView else { return }
+    private func layoutPageIndicators(_ settings: ReaderSettingsSnapshot.IndicatorLayout) {
+        guard let contentView = window?.contentView, settings != appliedIndicatorLayout else { return }
+        appliedIndicatorLayout = settings
         let numPosition = settings.pageNumPosition
         let barPosition = settings.pageBarPosition
         let barSize = settings.pageBarSize
-        // showPageBar は「バーとの間隔制約を張るか」を変えるため署名に含める
-        let signature = "\(numPosition)-\(barPosition)-\(barSize)-\(settings.showPageBar)"
-        guard signature != indicatorLayoutSignature else { return }
-        indicatorLayoutSignature = signature
 
         NSLayoutConstraint.deactivate(indicatorConstraints)
         var constraints = [
@@ -893,6 +905,10 @@ final class ReaderWindowController: NSWindowController {
     /// Washi が担うが、下配置(2/3)では帯が重なるため currentEPUBReaderSettings が
     /// ノンブル側を抑止する(epubShowsFolio。設計書 §2.4)
     func updateIndicatorVisibility() {
+        updateIndicatorVisibility(.init(settings))
+    }
+
+    private func updateIndicatorVisibility(_ settings: ReaderSettingsSnapshot.IndicatorVisibility) {
         let hasPages = (book?.pageCount ?? 0) > 0
         // EPUB は census(全文ページ数の実測)完了後に N/M を表示できる
         let epubHasNumber = isEPUBMode && epubSession?.pageLabelText != nil
@@ -1003,9 +1019,10 @@ final class ReaderWindowController: NSWindowController {
     }
 
     private func mediaResolution(for url: URL, allowBenchmark: Bool) async -> MediaSpeedProbe.Resolution {
-        var resolution = settings.adaptiveMediaTuning
+        // 方針は判定を待った後の値を使うので、前後で別々に読む
+        var resolution = ReaderSettingsSnapshot.Spool(settings).adaptiveMediaTuning
             ? await mediaProbe(url, allowBenchmark) : MediaSpeedProbe.Resolution(profile: .unknown)
-        resolution.profile.spoolOverride = settings.archiveSpoolPolicy.override
+        resolution.profile.spoolOverride = ReaderSettingsSnapshot.Spool(settings).spoolOverride
         return resolution
     }
 
@@ -1015,10 +1032,14 @@ final class ReaderWindowController: NSWindowController {
     /// refreshDisplay で updatePrefetchDepth がメモリ予算連動へ引き上げる。
     /// ON なら明示値を尊重する
     private func applyAdvancedSettings(to book: Book) {
+        applyAdvancedSettings(.init(settings), to: book)
+    }
+
+    private func applyAdvancedSettings(_ settings: ReaderSettingsSnapshot.Display, to book: Book) {
         if !settings.advancedSettingsEnabled, book === self.book, !readerView.images.isEmpty {
-            // 無関係な UserDefaults 変更で updatePrefetchDepth が引き上げた先読み深さを
-            // 媒体別下限へ戻してしまわないよう、現在表示中の画像から実効値を保ち直す
-            updatePrefetchDepth(book: book, images: readerView.images)
+            // 表示中の本では、updatePrefetchDepth が引き上げた先読み深さを媒体別下限へ
+            // 戻さないよう、現在表示中の画像から実効値を組み直す(次の表示更新まで浅いままにしない)
+            updatePrefetchDepth(settings, book: book, images: readerView.images)
         } else {
             let depth = book.mediaProfile.prefetchDepth(
                 explicitAhead: settings.advancedSettingsEnabled ? settings.prefetchAheadCount : nil,
@@ -1037,6 +1058,10 @@ final class ReaderWindowController: NSWindowController {
     /// (固定 12-20 ページのままでは大容量機でリサンプル先読みに追い越され、
     /// I/O と ML 計算が直列化していた)。高度設定 ON は明示値を尊重
     private func updatePrefetchDepth(book: Book, images: [CGImage]) {
+        updatePrefetchDepth(.init(settings), book: book, images: images)
+    }
+
+    private func updatePrefetchDepth(_ settings: ReaderSettingsSnapshot.Display, book: Book, images: [CGImage]) {
         if settings.advancedSettingsEnabled {
             book.prefetchAhead = settings.prefetchAheadCount
             book.prefetchBehind = settings.prefetchBehindCount
@@ -1083,6 +1108,7 @@ final class ReaderWindowController: NSWindowController {
 
     /// いまのウインドウ実寸・原寸表示設定から適切なデコード上限を求める
     private func currentDisplayPixelCap() -> Int {
+        let settings = ReaderSettingsSnapshot.Display(self.settings)
         let scale = window?.backingScaleFactor ?? 2
         let size = window?.contentView?.bounds.size ?? .zero
         // 連続ズーム確定時は拡大ぶんだけ長辺を段階的(1x/2x/4x)に引き上げて
@@ -1100,13 +1126,6 @@ final class ReaderWindowController: NSWindowController {
             windowLongEdgePixels: edge,
             userCap: settings.displayPixelCap,
             usesUserCap: usesUserCap)
-    }
-
-    /// キャップの再評価。上がった(ウインドウ拡大・原寸表示切替)なら
-    /// 低解像度キャッシュを捨てて現スプレッドを再デコードする
-    func updateDisplayPixelCapIfNeeded() async {
-        guard let book else { return }
-        _ = book.updateDisplayPixelCap(currentDisplayPixelCap())
     }
 
     func setUpContentViews(in window: NSWindow) {
@@ -1385,12 +1404,7 @@ final class ReaderWindowController: NSWindowController {
         // 消す唯一の合流点。DRM/壊れ EPUB の routeEPUBIfNeeded 早期 return や
         // 世代失効 return も含めて残さない。世代ガードは、この古いフローの defer が
         // より新しいオープンの立てたフラグを潰さないため(cooViewer-s7j/ari)
-        defer {
-            if openGeneration == generation {
-                collectionNavigation.returnPending = false
-                isOpeningBook = false
-            }
-        }
+        defer { endOpenAttempt(generation: generation) }
         // EPUB 提示専用のエポックも進める。画像本オープンでも採番するのは、
         // dismissEPUBMode より前に in-flight の openCollectionEPUB のパースが
         // 完走して古い EPUB が画像本 commit の前に提示されるのを防ぐため
@@ -1500,9 +1514,6 @@ final class ReaderWindowController: NSWindowController {
                                  name: bookURL.lastPathComponent)
         }
 
-        // オープン途中の設定変更で親とネスト子の選択が混ざらないよう、
-        // この一回の要求に使う値を固定する(設計書 §2.4)。
-        let requestedArchiveEngine = settings.effectiveArchiveEngine
         let canonical = await canonicalBookPath(bookURL)
         guard generation == openGeneration, !Task.isCancelled else { return }
         if let retrying, book !== retrying.placeholder { return }
@@ -1514,7 +1525,7 @@ final class ReaderWindowController: NSWindowController {
         func makeSource(unlocker: NestedUnlocker? = nil) async throws -> any BookSource {
             try await openSourceFactory(SourceRequest(url: bookURL, readSubFolders: settings.readSubFolder,
                 passwordProvider: nestedPasswordProvider(), publication: preparsedEPUB,
-                engine: requestedArchiveEngine, unlocker: unlocker))
+                unlocker: unlocker))
         }
         do {
             let source: any BookSource
@@ -1557,8 +1568,7 @@ final class ReaderWindowController: NSWindowController {
                 source = context.source
                 returningToCollection = true
             } else if let prepared = preparedNextBook,
-                      prepared.path == bookURL.path,
-                      prepared.archiveEngine == requestedArchiveEngine {
+                      prepared.path == bookURL.path {
                 preparedNextBook = nil
                 if await prepared.source.hasSkippedLockedContent() {
                     // バックグラウンド準備(パスワード UI なし)がロック済みの
@@ -1578,9 +1588,8 @@ final class ReaderWindowController: NSWindowController {
                 // データを抱えたまま居座るリーク。監査 #11)。同フォルダ内なら
                 // 巻末で maybePrepareNextBook が置換するので保持のままでよい
                 if let prepared = preparedNextBook,
-                   prepared.archiveEngine != requestedArchiveEngine
-                    || URL(fileURLWithPath: prepared.path).deletingLastPathComponent().path
-                        != bookURL.deletingLastPathComponent().path {
+                   URL(fileURLWithPath: prepared.path).deletingLastPathComponent().path
+                    != bookURL.deletingLastPathComponent().path {
                     preparedNextBook = nil
                 }
                 source = try await makeSource(unlocker: (matchingRetry?.source as? NestedFolderSource)?.unlocker)
@@ -1597,55 +1606,19 @@ final class ReaderWindowController: NSWindowController {
             else { unlockResult = await unlock(source, generation: generation) }
             // 取消/試行超過も表示を変更するため、成功と同じ所有権で守る。
             guard generation == openGeneration else { return }
-            switch unlockResult {
-            case .unlocked:
-                break
-            case .cancelled:
-                guard await waitForRetryFeedback(generation: generation) else { return }
-                endOpeningProgress(generation: generation)
-                presentLockedPlaceholder(
-                    source: source,
-                    reason: String(localized: "Password entry was canceled."))
-                return
-            case .attemptsExceeded:
-                guard await waitForRetryFeedback(generation: generation) else { return }
-                endOpeningProgress(generation: generation)
-                presentLockedPlaceholder(
-                    source: source,
-                    reason: String(localized: "Too many failed password attempts."))
-                return
-            case .limitExceeded:
-                guard await waitForRetryFeedback(generation: generation) else { return }
-                endOpeningProgress(generation: generation)
-                presentLockedPlaceholder(source: source,
-                    reason: String(localized: "This archive exceeds the reading limits."))
-                return
-            case .unreadable:
+            if let reason = unlockResult.failureReason {
                 guard await waitForRetryFeedback(generation: generation) else { return }
                 // 読めない本も開けなかった本と同じ空の状態で見せ、次の本へ進める
                 // (§4.17 の無音 beep では保存パスワードが「失敗」したように見える)
                 endOpeningProgress(generation: generation)
-                presentLockedPlaceholder(
-                    source: source,
-                    reason: String(localized:
-                        "This archive could not be read. Check the connection and try opening it again."))
+                presentLockedPlaceholder(source: source, reason: reason)
                 return
             }
 
             guard generation == openGeneration else { return }
 
             // 統合ソースの組み立て(全書庫の一覧取得)の進捗を HUD へ流す
-            await source.setAssemblyProgressHandler { [weak self] done, total in
-                Task { @MainActor [weak self] in
-                    self?.noteOpeningProgress(generation: generation,
-                                              done: done, total: total)
-                }
-            }
-            await source.setAssemblyRetryHandler { [weak self] path in
-                Task { @MainActor [weak self] in
-                    self?.noteOpeningRetry(generation: generation, relativePath: path)
-                }
-            }
+            await bindAssemblyHandlers(source: source, generation: generation)
             guard generation == openGeneration else { return }
 
             let returningPartial = collectionNavigation.returnPending
@@ -1657,12 +1630,7 @@ final class ReaderWindowController: NSWindowController {
             dismissEPUBMode()  // EPUB モード中なら位置を保存して画像表示へ戻す
 
             // 初表示が準備を開始できるので、組み立て前に実プロファイルと設定を確定する(設計書 §5)。
-            let preOpenSpoolLimit = settings.archiveSpoolSizeLimit
-            let preOpenAdaptive = settings.adaptiveMediaTuning
-            let initialMedia = await mediaResolution(for: bookURL, allowBenchmark: false)
-            let realProfile = initialMedia.profile
-            await source.configureSpooling(sizeLimit: preOpenSpoolLimit)
-            await source.applyMediaProfile(realProfile)
+            let mediaSetup = await configureMedia(of: source, at: bookURL)
             guard generation == openGeneration, !Task.isCancelled else { return }
             if let collection = source as? NestedFolderSource,
                !isThumbnailOverlayVisible, failedOpen == nil, window?.attachedSheet == nil,
@@ -1674,12 +1642,8 @@ final class ReaderWindowController: NSWindowController {
             let book: Book
             if let returningPartial, let previous = returningPartial.partialState,
                returningPartial.source.url == source.url {
-                let probe = fileSystemProbe
-                let prepared = await Task.detached(priority: .userInitiated) {
-                    let identity = await probe.identity(at: source.url)
-                    return Book.prepare(url: source.url, entries: previous.entries,
-                        sortMode: previous.sortMode, identity: identity)
-                }.value
+                let prepared = await Book.prepareOffMain(url: source.url, entries: previous.entries,
+                                                         sortMode: previous.sortMode, probe: fileSystemProbe)
                 book = Book(source: source, prepared: prepared, sortMode: previous.sortMode,
                             cacheByteLimit: settings.pageCacheByteLimit,
                             printAppearance: settings.printAppearanceRequest)
@@ -1742,7 +1706,7 @@ final class ReaderWindowController: NSWindowController {
                 useLayoutHints: settings.useComicInfoLayoutHints)
             book.singleSetting = settings.singleSetting
             book.coverSingleFirst = settings.spreadCoverSingle
-            book.mediaProfile = realProfile
+            book.mediaProfile = mediaSetup.profile
             applyAdvancedSettings(to: book)
             // comicInfo/loadComicInfoState/applyMediaProfile の await を跨いだ間に
             // 新しいオープンが始まっていたら、ここで自己状態を commit しない
@@ -1799,31 +1763,15 @@ final class ReaderWindowController: NSWindowController {
             preparedNextEPUB = nil
             replaceBook(book, persistence: persistence)
             if !returningToCollection { applyBookWindowSize() }
-            // オープン前に実際に適用したスプール設定を刻印し、オープン中に設定が変わっていれば即座に追従する(cooViewer-lskj)。
-            appliedSpoolSettings = (ObjectIdentifier(book), preOpenSpoolLimit, realProfile.spoolOverride, preOpenAdaptive)
-            applySpoolSettings(to: book)
-            if book.isPartial, var retained = returningPartial {
-                retained.placeholder = book
-                retained.partialState = PartialBookState(entries: book.entries, sortMode: book.sortMode,
-                                                        readMode: book.readMode)
-                failedOpen = retained
-                observeOpenFailure(generation: generation)
+            commitAdoptedBook(book, mediaSetup: mediaSetup, encrypted: hasProtectedContent, title: bookTitle)
+            if book.isPartial, let returningPartial {
+                retainPartialRecovery(returningPartial, for: book, generation: generation)
             }
-            loadedAnimationFrameCaps.removeAll()
-            currentBookIsEncrypted = hasProtectedContent
-            readerView.superResDiskCacheEncrypted = hasProtectedContent
             if atLastPage { collectionNavigation.arrivalForward = false }
-            if !book.isSyntheticPreview { history.noteOpened(path: book.source.url.path) }
-            window?.title = bookTitle + book.incompleteSuffix
-            lockedBookReason = nil
-            statusLabel.isHidden = true
-            failureButtons.isHidden = true
-            updateIndicatorVisibility()
             await refreshDisplay()
             guard generation == openGeneration else { return }  // refreshDisplay 後の UI 変異を守る
 
-            if initialMedia.needsBenchmark { applySpoolSettings(to: book, refineProfile: true) }
-            startBackgroundPreparation(for: book, generation: generation)
+            startBackgroundPreparation(for: book, mediaSetup: mediaSetup, generation: generation)
             // サムネイル表示中に本が切り替わったら一覧も新しい本で組み直す。
             // 非表示中はスナップショットを空にして旧本のソース保持を解く
             // (書庫のスプール/ネスト展開の一時ファイル回収のため)
@@ -1917,9 +1865,10 @@ final class ReaderWindowController: NSWindowController {
             // 画像パイプラインへ引き渡す（設計書 §2.4）。
             return .notHandled(preparsed: publication)
         }
+        let historyKeys = await EPUBHistoryKeys.resolve(for: url)
         guard await waitForRetryFeedback(generation: generation) else { return .handled }
         endAnyOpeningProgress()
-        await presentReflowableEPUB(publication, url: url,
+        await presentReflowableEPUB(publication, url: url, historyKeys: historyKeys,
                                     atPage: atPage, atLastPage: atLastPage, epoch: epoch,
                                     fromSlideshow: fromSlideshow)
         return .handled
@@ -1944,10 +1893,7 @@ final class ReaderWindowController: NSWindowController {
         preparedNextEPUB = nil
         hideThumbnailOverlay()
         thumbnailOverlayModel.clear()
-        lockedBookReason = nil
-        statusLabel.isHidden = true
-        failureButtons.isHidden = true
-        updateIndicatorVisibility()
+        clearBookStatusMessage()
     }
 
     /// 開けなかった本(パスワードのキャンセル/試行超過)を「現在の本」として
@@ -2022,13 +1968,19 @@ final class ReaderWindowController: NSWindowController {
         openFailureObservers.removeAll()
     }
 
-    private func clearFailedOpen() {
+    /// 失敗画面が抱える最低表示の待機・監視・到達確認だけを止める。失敗の記録は
+    /// 捨てる場合と新しい本の採用まで保つ場合があるため、呼び出し側が扱う(設計書 §7.4)。
+    private func cancelOpenFailureWork() {
         minimumRetryFeedback?.task?.cancel()
         minimumRetryFeedback = nil
         removeOpenFailureObservers()
         openFailureProbe?.task.cancel()
         openFailureProbe = nil
         openFailureProbeNeedsRecheck = false
+    }
+
+    private func clearFailedOpen() {
+        cancelOpenFailureWork()
         failedOpenRetryGeneration = nil
         failedOpen = nil
         failureButtons.isHidden = true
@@ -2048,13 +2000,8 @@ final class ReaderWindowController: NSWindowController {
 
     private func beginOpeningFromFailure(generation: Int, name: String) {
         guard let failed = failedOpen, displaysFailedBook(failed) else { clearFailedOpen(); return }
-        minimumRetryFeedback?.task?.cancel()
-        minimumRetryFeedback = nil
         // 別の本を開く操作も失敗し得るため、新しい本の採用までは元の操作手段を保持する(設計書 §7.4)。
-        removeOpenFailureObservers()
-        openFailureProbe?.task.cancel()
-        openFailureProbe = nil
-        openFailureProbeNeedsRecheck = false
+        cancelOpenFailureWork()
         failedOpenRetryGeneration = generation
         statusLabel.isHidden = true
         failureButtons.isHidden = true
@@ -2080,11 +2027,17 @@ final class ReaderWindowController: NSWindowController {
         return generation == openGeneration && !Task.isCancelled
     }
 
+    /// 失効した試行の終了処理は、より新しいオープンが立てたフラグに触れない(cooViewer-s7j/ari)。
+    private func endOpenAttempt(generation: Int) {
+        guard openGeneration == generation else { return }
+        collectionNavigation.returnPending = false
+        isOpeningBook = false
+    }
+
     private func finishOpeningFromFailure(generation: Int) {
         guard openGeneration == generation, failedOpenRetryGeneration == generation else { return }
         failedOpenRetryGeneration = nil
-        isOpeningBook = false
-        collectionNavigation.returnPending = false
+        endOpenAttempt(generation: generation)
         endOpeningProgress(generation: generation)
         restoreOpenFailurePresentation()
     }
@@ -2221,10 +2174,7 @@ final class ReaderWindowController: NSWindowController {
         partial.goTo(index: 1)
         replaceBook(partial)
         window?.title = partial.displayName + partial.incompleteSuffix
-        lockedBookReason = nil
-        statusLabel.isHidden = true
-        failureButtons.isHidden = true
-        updateIndicatorVisibility()
+        clearBookStatusMessage()
         await refreshDisplay()
     }
 
@@ -2238,6 +2188,9 @@ final class ReaderWindowController: NSWindowController {
             if book.updateDisplayPixelCap(self.currentDisplayPixelCap()) {
                 await self.refreshDisplay()  // 再表示がアニメも再デコードする
             } else {
+                // 先読みの深さは表示寸法からも決まる。リサイズや画面の移動の後に組み直すのを、
+                // ウインドウ枠の自動保存が起こす設定の再適用に頼らない(cooViewer-b4xr、設計書 §5)
+                self.updatePrefetchDepth(book: book, images: self.readerView.images)
                 // バケット内のリサイズでもアニメの表示枠は伸び得る
                 self.restartAnimationsIfFrameGrew()
             }
@@ -2270,6 +2223,9 @@ final class ReaderWindowController: NSWindowController {
     func windowDidChangeBackingProperties(_ notification: Notification) {
         refreshDisplayColorTarget(notification)
         refreshDisplayIfCapRaised()
+        // EPUB ルーペの内容は backing scale の原寸なので、移った先の画面で取り直す。ウインドウ枠の
+        // 自動保存が起こす設定の再適用には頼らない(cooViewer-b4xr)
+        refreshEPUBLoupeSnapshot()
     }
 
     func windowDidChangeScreen(_ notification: Notification) {
@@ -2370,6 +2326,19 @@ final class ReaderWindowController: NSWindowController {
         case limitExceeded
         /// 保存パスワードの検証プローブが二度続けて読めなかった(cooViewer-3tfd)
         case unreadable
+
+        /// 開けなかった本の状態表示に出す理由。解錠できたときだけ nil
+        var failureReason: String? {
+            switch self {
+            case .unlocked: nil
+            case .cancelled: String(localized: "Password entry was canceled.")
+            case .attemptsExceeded: String(localized: "Too many failed password attempts.")
+            case .limitExceeded: String(localized: "This archive exceeds the reading limits.")
+            case .unreadable:
+                String(localized:
+                    "This archive could not be read. Check the connection and try opening it again.")
+            }
+        }
     }
 
     /// ネスト書庫/PDF 用のパスワード入力コールバック(仕様書 §4.1.3 のネスト版)。
@@ -2383,42 +2352,49 @@ final class ReaderWindowController: NSWindowController {
                 guard let self, generation == self.openGeneration else { return nil }
                 // UI 検証用の隠しフック/XCTest/--snapshot 実行(モーダルを出さずキャンセル扱い)
                 if Self.suppressesPasswordModal() { return nil }
-                let alert = NSAlert()
-                alert.messageText = Self.nestedPasswordMessage(name: name)
-                // 2 回目以降は誤入力を伝える(外側書庫のダイアログと同じ書式)
-                alert.informativeText = attempt == 1
-                    ? String(localized: "Enter the password to include it.")
-                    : String(localized: "Wrong password. \(4 - attempt) attempts left.")
-                alert.addButton(withTitle: String(localized: "OK"))
-                alert.addButton(withTitle: String(localized: "Skip"))
-                let field = NSSecureTextField(
-                    frame: NSRect(x: 0, y: 0, width: 240, height: 24))
-                let saveCheckbox = Self.makeSaveCheckbox()
-                alert.accessoryView = vaultEnabled
-                    ? Self.passwordAccessory(field: field, checkbox: saveCheckbox)
-                    : field
-                alert.window.initialFirstResponder = field
-                guard alert.runModal() == .alertFirstButtonReturn,
+                guard let answer = self.runPasswordAlert(
+                    message: Self.nestedPasswordMessage(name: name),
+                    // 2 回目以降は誤入力を伝える(外側書庫のダイアログと同じ書式)
+                    informative: attempt == 1
+                        ? String(localized: "Enter the password to include it.")
+                        : String(localized: "Wrong password. \(4 - attempt) attempts left."),
+                    dismissTitle: String(localized: "Skip"), vaultEnabled: vaultEnabled),
                       generation == self.openGeneration else { return nil }
-                let save = vaultEnabled && saveCheckbox.state == .on
-                if vaultEnabled {
-                    UserDefaults.standard.set(save, forKey: "PasswordVaultSaveByDefault")
-                }
-                return NestedPasswordAnswer(password: field.stringValue,
-                                            saveRequested: save)
+                if vaultEnabled { self.settings.passwordVaultSaveByDefault = answer.save }
+                return NestedPasswordAnswer(password: answer.password,
+                                            saveRequested: answer.save)
             }
         }
     }
 
+    /// 本(unlock)とネスト書庫/PDF に共通のパスワード入力。OK 以外は nil。
+    /// モーダルの間に別のオープンが始まり得るため、世代の照合と、それを通った後の
+    /// 「保存」の記憶は呼び出し側が行う
+    private func runPasswordAlert(message: String, informative: String, dismissTitle: String,
+                                  vaultEnabled: Bool) -> (password: String, save: Bool)? {
+        let alert = NSAlert()
+        alert.messageText = message
+        alert.informativeText = informative
+        alert.addButton(withTitle: String(localized: "OK"))
+        alert.addButton(withTitle: dismissTitle)
+        let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
+        let saveCheckbox = makeSaveCheckbox()
+        alert.accessoryView = vaultEnabled
+            ? Self.passwordAccessory(field: field, checkbox: saveCheckbox)
+            : field
+        alert.window.initialFirstResponder = field
+        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
+        return (field.stringValue, vaultEnabled && saveCheckbox.state == .on)
+    }
+
     /// パスワードダイアログの「保存」チェックボックス(既定は前回の選択。
     /// 初期値はオフ=保存はユーザーの明示チェックから。設計書 §2.4)
-    private static func makeSaveCheckbox() -> NSButton {
+    private func makeSaveCheckbox() -> NSButton {
         let checkbox = NSButton(
             checkboxWithTitle: String(
                 localized: "Save this password (unlock automatically next time)"),
             target: nil, action: nil)
-        checkbox.state = UserDefaults.standard
-            .bool(forKey: "PasswordVaultSaveByDefault") ? .on : .off
+        checkbox.state = settings.passwordVaultSaveByDefault ? .on : .off
         return checkbox
     }
 
@@ -2428,7 +2404,7 @@ final class ReaderWindowController: NSWindowController {
         let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
         field.placeholderString = String(localized: "Enter the password to open it.")
         let accessory = Self.passwordAccessory(
-            field: field, checkbox: Self.makeSaveCheckbox())
+            field: field, checkbox: makeSaveCheckbox())
         let container = NSView(frame: accessory.frame.insetBy(dx: -20, dy: -20))
         container.wantsLayer = true
         container.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
@@ -2487,29 +2463,19 @@ final class ReaderWindowController: NSWindowController {
         while await source.isEncrypted() {
             guard generation == openGeneration else { return .cancelled }
             guard attemptsLeft > 0 else { return .attemptsExceeded }
-            let alert = NSAlert()
-            alert.messageText = String(localized: "This archive is password-protected.")
-            alert.informativeText = prompt
-            alert.addButton(withTitle: String(localized: "OK"))
-            alert.addButton(withTitle: String(localized: "Cancel"))
-            let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
-            let saveCheckbox = Self.makeSaveCheckbox()
-            alert.accessoryView = settings.passwordVaultEnabled
-                ? Self.passwordAccessory(field: field, checkbox: saveCheckbox)
-                : field
-            alert.window.initialFirstResponder = field
-            guard alert.runModal() == .alertFirstButtonReturn,
+            let vaultEnabled = settings.passwordVaultEnabled
+            guard let answer = runPasswordAlert(
+                message: String(localized: "This archive is password-protected."),
+                informative: prompt, dismissTitle: String(localized: "Cancel"),
+                vaultEnabled: vaultEnabled),
                   generation == openGeneration else { return .cancelled }
-            let save = settings.passwordVaultEnabled && saveCheckbox.state == .on
-            if settings.passwordVaultEnabled {
-                // チェック状態は誤入力でも記憶する(ネスト側ダイアログと同じ)
-                settings.passwordVaultSaveByDefault = save
-            }
-            switch await source.checkAndSetPassword(field.stringValue) {
+            // チェック状態は誤入力でも記憶する(ネスト側ダイアログと同じ)
+            if vaultEnabled { settings.passwordVaultSaveByDefault = answer.save }
+            switch await source.checkAndSetPassword(answer.password) {
             case .accepted:
-                if save {
-                    await PasswordVault.shared.save(field.stringValue, for: vaultKey)
-                    await source.notePasswordSaveConsent(field.stringValue)
+                if answer.save {
+                    await PasswordVault.shared.save(answer.password, for: vaultKey)
+                    await source.notePasswordSaveConsent(answer.password)
                 }
                 return .unlocked
             case .rejected:
@@ -2593,10 +2559,7 @@ final class ReaderWindowController: NSWindowController {
             for task in tasks { task.cancel() }
             animationTasks.removeAll()
             bubbleThumbnailTask = nil
-            bubbleThumbnailPending = nil
-            bubbleThumbnailInFlight = false
-            bubbleHoverIndex = -1
-            pageBarBubble.isHidden = true
+            resetPageBarBubble()
             let pending = imageBookUnloadTask
             imageBookUnloadTask = Task(priority: .utility) {
                 await pending?.value
@@ -2624,7 +2587,9 @@ final class ReaderWindowController: NSWindowController {
         cancelLoupeHighResolution()
     }
 
-    func refreshDisplay(interactiveCurl session: InteractiveCurlSession? = nil) async {
+    /// landAtEnd はページの末尾から表示する指定。この呼び出しの表示だけに効き、追い越されて捨てられれば一緒に消える。
+    /// pendingTurnForward のように後の表示へは引き継がないので、無関係なページを末尾から開くことがない
+    func refreshDisplay(interactiveCurl session: InteractiveCurlSession? = nil, landAtEnd: Bool = false) async {
         guard let book, !Task.isCancelled else { return }
         if let session, !ownsInteractiveCurlDestination(session) { return }
         // 旧計画だけを止め、ページ処理の取消しは新しい予測との照合後に決める(設計書 §5)。
@@ -2645,12 +2610,15 @@ final class ReaderWindowController: NSWindowController {
         displayGeneration += 1
         let generation = displayGeneration
         let position = book.navigationCheckpoint
+        func stillCurrent() -> Bool {
+            generation == displayGeneration && book === self.book && !Task.isCancelled
+                && book.isAtNavigationCheckpoint(position)
+        }
         var cachedSpread: Book.Spread?
         if pendingZoom == nil, readerView.allowsResampledDisplay,
            let candidate = book.resampledDisplayCandidate() {
             let pages = await cachedDisplayPages(book: book, indices: candidate.indices, sources: candidate.sources)
-            guard generation == displayGeneration, book === self.book, !Task.isCancelled,
-                  book.isAtNavigationCheckpoint(position) else { return }
+            guard stillCurrent() else { return }
             if let pages { cachedSpread = book.acceptResampledDisplay(candidate, pages: pages) }
             else { book.clearResampledDisplayMiss(candidate) }
         }
@@ -2658,8 +2626,7 @@ final class ReaderWindowController: NSWindowController {
         if let cachedSpread { spread = cachedSpread }
         else { spread = await book.currentSpread() }
         // 連打等でより新しい表示更新が始まっていたら、この結果は捨てる
-        guard generation == displayGeneration, book === self.book, !Task.isCancelled,
-              book.isAtNavigationCheckpoint(position) else { return }
+        guard stillCurrent() else { return }
         if let session, !ownsInteractiveCurlDestination(session) { return }
         // 画像とキーは同じ Book の状態から組にする: 以降のキーはすべて見開きを読み込んだときの renderKey と
         // その印で作り、網点処理の設定が変わっていたら表示しない(設計書 §5)
@@ -2681,7 +2648,7 @@ final class ReaderWindowController: NSWindowController {
                 preparedDisplayImages.append(image)
             } else {
                 let prepared = await ImageResampler.shared.displayImage(
-                    image, cacheKey: "\(renderKey)#\(ids[position])", target: colorTarget)
+                    image, cacheKey: Book.pageKey(renderKey: renderKey, entryID: ids[position]), target: colorTarget)
                 preparedDisplayImages.append(prepared)
             }
         }
@@ -2691,7 +2658,7 @@ final class ReaderWindowController: NSWindowController {
             for (position, image) in images.enumerated() {
                 let hit = await ImageResampler.shared.cached(
                     image, to: targets[position],
-                    cacheKey: "\(renderKey)#\(ids[position])",
+                    cacheKey: Book.pageKey(renderKey: renderKey, entryID: ids[position]),
                     upscaleWithMetalFX: processing.interpolation == .high,
                     noiseReduction: processing.noiseReduction, displayTarget: colorTarget)
                 preResampled.append(hit.map {
@@ -2810,6 +2777,7 @@ final class ReaderWindowController: NSWindowController {
                                 let image = await PageRequestIntent.$isDisplay.withValue(true) { await book.image(at: index) }
                                 return book.renderKey == renderKey ? image : nil
                             },
+                            landAtEnd: landAtEnd,
                             turn: turn)
         if spread.resampledPages != nil { updatePrefetchDepth(book: book, images: readerView.images) }
         // スマートズーム直後の再デコード(キャップ上昇)では setPages が
@@ -2864,10 +2832,29 @@ final class ReaderWindowController: NSWindowController {
         scheduleDecodedOriginalRetention()
     }
 
+    /// 完成画像をそのまま表示できる条件。Book は中身を見ず、前回と等しいかだけを比べる(設計書 §5)。
+    private struct ResampledDisplayContext: Hashable {
+        let viewSize: CGSize
+        let backingScale: CGFloat
+        let fitMode: ReaderFitMode
+        let singleSetting: Int
+        let spreadLayoutRevision: Int
+        /// 網点処理の印を含む
+        let processing: ImageProcessingSettings
+        let colorIdentity: String
+    }
+
     /// 設計書 §5: サイズ・配置・色・品質が変わると、復号先読みの省略条件も一緒に失効させる。
     private func updateResampledDisplayContext(book: Book) {
         let context = readerView.allowsResampledDisplay
-            ? "\(readerView.bounds.size)|\(readerView.window?.backingScaleFactor ?? 2)|\(readerView.fitMode.rawValue)|\(readerView.singleSetting)|layout:\(book.spreadLayoutRevision)|\(readerView.imageProcessingSettings(printAppearanceTag: book.printAppearanceTag))|\(readerView.displayColorTarget.identity)"
+            ? ResampledDisplayContext(
+                viewSize: readerView.bounds.size,
+                backingScale: readerView.window?.backingScaleFactor ?? 2,
+                fitMode: readerView.fitMode,
+                singleSetting: readerView.singleSetting,
+                spreadLayoutRevision: book.spreadLayoutRevision,
+                processing: readerView.imageProcessingSettings(printAppearanceTag: book.printAppearanceTag),
+                colorIdentity: readerView.displayColorTarget.identity)
             : nil
         book.updateResampledDisplayContext(context)
     }
@@ -2894,8 +2881,6 @@ final class ReaderWindowController: NSWindowController {
 
     /// 設計書 §5、§7.3: 常駐索引を同期照会して ImageResampler の LRU を温めずに不要入力を解放する。
     private func scheduleDecodedOriginalRetention() {
-        decodedRetentionTask?.cancel()
-        decodedRetentionTask = nil
         guard let book, readerView.allowsResampledDisplay else { return }
         updateResampledDisplayContext(book: book)
         let candidates = book.decodedRetentionCandidates()
@@ -2930,12 +2915,23 @@ final class ReaderWindowController: NSWindowController {
     /// 本・窓・表示先の失効では、計画と所有するページ処理の両方を止める(設計書 §5、§7.3)。
     @discardableResult
     private func cancelPreresampling() -> Task<Void, Never> {
-        decodedRetentionTask?.cancel()
-        decodedRetentionTask = nil
         preresampleRun += 1
         preresampleTask?.cancel()
         preresampleTask = nil
         return preresampleJobs.cancelAllAndDrain()
+    }
+
+    /// 事前リサンプル 1 ページの処理条件。同じページでもこれが変わったら、進行中の処理をやり直す(設計書 §5)。
+    private struct PreresampleConfiguration: Hashable {
+        let sourceWidth: Int
+        let sourceHeight: Int
+        let targetSize: CGSize
+        let useMetalFX: Bool
+        let noiseReduction: NoiseReductionLevel
+        let isEncrypted: Bool
+        let colorIdentity: String
+        /// 切っているときは空
+        let printAppearanceTag: String
     }
 
     /// 進行方向の隣のスプレッド列を表示ピクセルサイズへ事前リサンプルして
@@ -2950,6 +2946,7 @@ final class ReaderWindowController: NSWindowController {
     /// (scheduleHighQualityResample)と GPU を奪い合わないよう少し遅らせて
     /// 始め、表示が先へ進んでいたら計画を差し替える
     private func preresampleAdjacentSpread() {
+        let settings = ReaderSettingsSnapshot.Display(self.settings)
         guard let book, book.pageCount > 0 else { return }
         let forward = book.lastMoveForward
         let generation = displayGeneration
@@ -2975,12 +2972,15 @@ final class ReaderWindowController: NSWindowController {
             guard let self, let book, !Task.isCancelled,
                   generation == self.displayGeneration, run == self.preresampleRun,
                   book === self.book, book.renderKey == renderKey else { return }
+            @MainActor func stillCurrent() -> Bool {
+                !Task.isCancelled && generation == self.displayGeneration
+                    && run == self.preresampleRun && book === self.book
+            }
             let maxPages = PreresamplePolicy.pageLimit(usesML: usesML, conserveEnergy: conserveEnergy)
             let predicted = await book.predictedAdjacentSpreads(forward: forward, maxPages: maxPages)
             let spreads = PreresamplePolicy.spreadsToProcess(
                 predicted, usesML: usesML, conserveEnergy: conserveEnergy)
-            guard !Task.isCancelled, generation == self.displayGeneration,
-                  run == self.preresampleRun, book === self.book else { return }
+            guard stillCurrent() else { return }
             @MainActor func retainPlannedJobs(pageLimit: Int) {
                 var remaining = pageLimit
                 let planned = spreads.prefix { spread in
@@ -2990,7 +2990,7 @@ final class ReaderWindowController: NSWindowController {
                 }
                 let entries = Set(planned.flatMap { $0 }.map { book.entries[$0].id })
                     .union(self.displayedEntryIDs)
-                self.preresampleJobs.replacePlan(Set(entries.map { "\(renderKey)#\($0)" }))
+                self.preresampleJobs.replacePlan(Set(entries.map { Book.pageKey(renderKey: renderKey, entryID: $0) }))
             }
             // 待機前に計画外を停止し、残るページは同じ処理へ合流できるよう保持する(設計書 §5)。
             retainPlannedJobs(pageLimit: maxPages)
@@ -2998,7 +2998,9 @@ final class ReaderWindowController: NSWindowController {
             guard !spreads.isEmpty else { return }
             defer {
                 if run == self.preresampleRun {
-                    self.preresampleJobs.replacePlan(Set(self.displayedEntryIDs.map { "\(renderKey)#\($0)" }))
+                    self.preresampleJobs.replacePlan(Set(self.displayedEntryIDs.map {
+                        Book.pageKey(renderKey: renderKey, entryID: $0)
+                    }))
                     self.scheduleDecodedOriginalRetention()
                 }
             }
@@ -3007,12 +3009,11 @@ final class ReaderWindowController: NSWindowController {
             while self.readerViewForInput.isResamplingDisplayedPages, !Task.isCancelled {
                 await self.readerViewForInput.waitForDisplayedResampleIdle()
             }
-            guard !Task.isCancelled, generation == self.displayGeneration,
-                  run == self.preresampleRun, book === self.book else { return }
+            guard stillCurrent() else { return }
             // 先読み処理中の薄い進行表示(タスク終了時に必ず対で消す)
             self.setPrefetchIndicator(true)
             defer { self.setPrefetchIndicator(false) }
-            let useMetalFX = self.settings.interpolation == .high
+            let useMetalFX = ReaderSettingsSnapshot.Display(self.settings).interpolation == .high
             // ページ数の予算は最初のスプレッドの表示サイズが判明した時点で確定する
             var pageLimit = maxPages
             var limitComputed = false
@@ -3025,8 +3026,7 @@ final class ReaderWindowController: NSWindowController {
                 // 設計書 §5: 戻り読みの先行リサンプルも完成画像を照会し、解放済み入力を埋め直さない。
                 if book.hasMissingOriginal(at: indices), let sources = book.decodedSources(at: indices),
                    await self.cachedDisplayPages(book: book, indices: indices, sources: sources) != nil {
-                    guard !Task.isCancelled, generation == self.displayGeneration,
-                          run == self.preresampleRun, book === self.book else { return }
+                    guard stillCurrent() else { return }
                     book.noteResampleLayout(indices)
                     resampledPages += indices.count
                     self.notePrefetchProgress(done: resampledPages)
@@ -3048,8 +3048,7 @@ final class ReaderWindowController: NSWindowController {
                 }
                 // デコード待ちの間に表示が進んでいたら残りを破棄する
                 // (次の refreshDisplay が改めて予約する)
-                guard !Task.isCancelled, generation == self.displayGeneration,
-                      run == self.preresampleRun, book === self.book else { return }
+                guard stillCurrent() else { return }
                 let sizes = images.map { CGSize(width: $0.width, height: $0.height) }
                 guard let targets = self.readerViewForInput.predictedResampleSizes(
                     for: sizes) else { return }
@@ -3077,12 +3076,14 @@ final class ReaderWindowController: NSWindowController {
                     guard book.entries.indices.contains(index) else { continue }
                     // ページの所有者を計画から分離し、再計画の取消しで SR を失わない(設計書 §5)。
                     let entryID = book.entries[index].id
-                    let key = "\(renderKey)#\(entryID)"
+                    let key = Book.pageKey(renderKey: renderKey, entryID: entryID)
                     let target = targets[position]
                     let encrypted = self.currentBookIsEncrypted
-                    // 網点処理の印も処理の同一性に入れる(切っているときは空で従来の文字列のまま)
-                    let configuration = "\(image.width)x\(image.height)|\(target.width)x\(target.height)|\(useMetalFX)|\(reduction.rawValue)|\(encrypted)|\(colorTarget.identity)"
-                        + printAppearanceTag
+                    // 網点処理の印も処理の同一性に入れる
+                    let configuration = PreresampleConfiguration(
+                        sourceWidth: image.width, sourceHeight: image.height, targetSize: target,
+                        useMetalFX: useMetalFX, noiseReduction: reduction, isEncrypted: encrypted,
+                        colorIdentity: colorTarget.identity, printAppearanceTag: printAppearanceTag)
                     await self.preresampleJobs.run(key: key, entryID: entryID, configuration: configuration) {
                         _ = await ImageResampler.shared.resample(
                             image, to: target, cacheKey: key, upscaleWithMetalFX: useMetalFX,
@@ -3144,6 +3145,7 @@ final class ReaderWindowController: NSWindowController {
     /// 再デコードする。表示キャップのバケット(1024 刻み・最低 2048)が
     /// 変わらないリサイズでは refreshDisplay が走らないため、ここで補う
     func restartAnimationsIfFrameGrew() {
+        let settings = ReaderSettingsSnapshot.Display(self.settings)
         guard settings.playAnimatedImages, let book else { return }
         for (position, index) in lastSpreadIndices.enumerated() {
             guard book.entries.indices.contains(index) else { continue }
@@ -3161,12 +3163,17 @@ final class ReaderWindowController: NSWindowController {
         }
     }
 
+    /// 吹き出しを閉じ、待機中の要求を捨てる。進行中の 1 本は結果だけがキーの照合で捨てられる。
+    private func resetPageBarBubble() {
+        pageBarBubble.isHidden = true
+        bubbleHoverKey = nil
+        bubbleThumbnailPending = nil
+    }
+
     /// ページバーホバー: ページ番号+サムネイルの吹き出し(仕様書 §3.4)
     private func handlePageBarHover(_ info: (x: CGFloat, fraction: Double)?) {
         guard let info, let contentView = window?.contentView else {
-            pageBarBubble.isHidden = true
-            bubbleHoverIndex = -1
-            bubbleThumbnailPending = nil
+            resetPageBarBubble()
             return
         }
         if isEPUBMode {
@@ -3174,9 +3181,7 @@ final class ReaderWindowController: NSWindowController {
             return
         }
         guard let book, book.pageCount > 0 else {
-            pageBarBubble.isHidden = true
-            bubbleHoverIndex = -1
-            bubbleThumbnailPending = nil
+            resetPageBarBubble()
             return
         }
         // 合本の全体マップがあるときは吹き出しも全体基準に揃える
@@ -3204,23 +3209,10 @@ final class ReaderWindowController: NSWindowController {
             case .bookPage(let bookIndex):
                 thumbnailRequest = imageThumbnail(bookIndex)
             case .epubPage(let url, _, let spineIndex, let pageInItem, _):
-                // EPUB 区間は該当画面の実プレビュー(代理表紙ではなく)。
-                // マップの census と同一メトリクスで整合させる
-                // (EPUB モード側の「別 URL」分岐と同じ経路)
-                let metrics = EPUBScreenMetrics(
-                    viewportSize: contentView.bounds.size,
-                    settings: plannedEPUBSettings())
-                let isDark = isDarkWindowAppearance
-                let source = book.source
-                thumbnailRequest = {
-                    // 対象本の spread 派生はアトラス内で行うため基底値を渡す
-                    let preparsed = await source
-                        .preparsedReflowPublication(for: url)
-                    return await EPUBAtlasStore.shared.thumbnail(
-                        for: url, spineIndex: spineIndex,
-                        pageInItem: pageInItem, metrics: metrics,
-                        isDark: isDark, maxPixelSize: 296, preparsed: preparsed)
-                }
+                // EPUB 区間は該当画面の実プレビュー(代理表紙ではなく)
+                thumbnailRequest = atlasThumbnailRequest(
+                    url: url, spineIndex: spineIndex, pageInItem: pageInItem,
+                    source: book.source, contentView: contentView)
             }
         } else {
             globalPage = min(book.pageCount - 1,
@@ -3228,23 +3220,51 @@ final class ReaderWindowController: NSWindowController {
             totalLabel = book.pageCount
             thumbnailRequest = imageThumbnail(globalPage)
         }
-        // EPUB モードのキー空間(page / 1_000_000+page / -2)と衝突させない
-        let hoverKey = 2_000_000 + globalPage
-        let showsThumbnail = settings.pageBarShowThumbnail
-            && thumbnailRequest != nil
-        layoutPageBarBubble(hoverX: info.x, label: "\(globalPage + 1)/\(totalLabel)",
+        if let request = thumbnailRequest {
+            thumbnailRequest = { [weak self, weak book] in
+                let image = await request()
+                // 本の切替を跨いだ配達を防ぐ(キーは本をまたいで重複し得る)
+                guard let book else { return nil }
+                return self?.book === book ? image : nil
+            }
+        }
+        presentPageBarBubble(hoverX: info.x, label: "\(globalPage + 1)/\(totalLabel)",
+                             key: .imageBookPage(globalPage), contentView: contentView,
+                             request: thumbnailRequest)
+    }
+
+    /// リーダーで開いていない EPUB の画面プレビュー。版面と配色はホバー時点で確定し、
+    /// 全体マップの census と同一メトリクスで整合させる
+    private func atlasThumbnailRequest(url: URL, spineIndex: Int, pageInItem: Int,
+                                       source: any BookSource,
+                                       contentView: NSView) -> () async -> CGImage? {
+        let metrics = EPUBScreenMetrics(
+            viewportSize: contentView.bounds.size,
+            settings: plannedEPUBSettings())
+        let isDark = isDarkWindowAppearance
+        return {
+            // 対象本の spread 派生はアトラス内で行うため基底値を渡す
+            let preparsed = await source
+                .preparsedReflowPublication(for: url)
+            return await EPUBAtlasStore.shared.thumbnail(
+                for: url, spineIndex: spineIndex,
+                pageInItem: pageInItem, metrics: metrics,
+                isDark: isDark, maxPixelSize: 296, preparsed: preparsed)
+        }
+    }
+
+    /// 吹き出しの表示(画像本/EPUB 共用)。位置と番号は毎回合わせ、サムネイルは指す先が変わったときだけ取り直す
+    private func presentPageBarBubble(hoverX: CGFloat, label: String, key: BubbleHoverKey,
+                                      contentView: NSView, request: (() async -> CGImage?)?) {
+        let showsThumbnail = settings.pageBarShowThumbnail && request != nil
+        layoutPageBarBubble(hoverX: hoverX, label: label,
                             showsThumbnail: showsThumbnail,
                             contentView: contentView)
-        guard hoverKey != bubbleHoverIndex else { return }
-        bubbleHoverIndex = hoverKey
+        guard key != bubbleHoverKey else { return }
+        bubbleHoverKey = key
         bubbleImageView.image = nil
-        guard showsThumbnail, let thumbnailRequest else { return }
-        requestBubbleThumbnail(hoverKey: hoverKey) { [weak self, weak book] in
-            let image = await thumbnailRequest()
-            // 本の切替を跨いだ配達を防ぐ(キーは本をまたいで重複し得る)
-            guard let book else { return nil }
-            return self?.book === book ? image : nil
-        }
+        guard showsThumbnail, let request else { return }
+        requestBubbleThumbnail(hoverKey: key, request: request)
     }
 
     /// バブルの寸法・位置・番号の共通レイアウト(画像本/EPUB 共用)。
@@ -3272,25 +3292,23 @@ final class ReaderWindowController: NSWindowController {
     /// 完了時に待機分があれば 1 本だけ流す。EPUB の画面レンダラは FIFO 直列で
     /// キャンセル不能のため、要求側で本数を絞らないとスクラブで放棄ジョブが
     /// 積もり、最後のプレビューが全排出後まで届かない(レビュー指摘)
-    func requestBubbleThumbnail(hoverKey: Int,
-                                        request: @escaping () async -> CGImage?) {
+    func requestBubbleThumbnail(hoverKey: BubbleHoverKey,
+                                request: @escaping () async -> CGImage?) {
         bubbleThumbnailPending = (hoverKey, request)
         pumpBubbleThumbnail()
     }
 
     private func pumpBubbleThumbnail() {
-        guard !bubbleThumbnailInFlight,
+        guard bubbleThumbnailTask == nil,
               let pending = bubbleThumbnailPending else { return }
         bubbleThumbnailPending = nil
-        bubbleThumbnailInFlight = true
         let id = UUID()
         let task = Task { [weak self] in
             let image = await pending.request()
             // 取消し済みの旧本が、新しい本のプレビュー待機を解除しないよう同一性を照合する(設計書 §7.3)。
             guard let self, self.bubbleThumbnailTask?.id == id, !Task.isCancelled else { return }
             self.bubbleThumbnailTask = nil
-            self.bubbleThumbnailInFlight = false
-            if self.bubbleHoverIndex == pending.key, let image {
+            if self.bubbleHoverKey == pending.key, let image {
                 self.bubbleImageView.image = NSImage(
                     cgImage: image,
                     size: NSSize(width: image.width, height: image.height))
@@ -3307,14 +3325,12 @@ final class ReaderWindowController: NSWindowController {
     private func handleEPUBPageBarHover(_ info: (x: CGFloat, fraction: Double),
                                         contentView: NSView) {
         guard let epubView else {
-            pageBarBubble.isHidden = true
-            bubbleHoverIndex = -1
-            bubbleThumbnailPending = nil
+            resetPageBarBubble()
             return
         }
         let fraction = min(max(info.fraction, 0), 1)
         let label: String
-        let hoverKey: Int
+        let hoverKey: BubbleHoverKey
         var thumbnailRequest: (() async -> CGImage?)?
         if let map = activeCollectionPageMap(),
            epubView.currentGlobalPageRange != nil,
@@ -3322,7 +3338,7 @@ final class ReaderWindowController: NSWindowController {
             // 合本全体基準
             let page = Int((fraction * Double(max(1, map.total - 1))).rounded())
             label = "\(page + 1)/\(map.total)"
-            hoverKey = page
+            hoverKey = .epubCollectionPage(page)
             switch map.target(forGlobalPage: page) {
             case .bookPage(let index):
                 if context.entries.indices.contains(index) {
@@ -3345,20 +3361,9 @@ final class ReaderWindowController: NSWindowController {
                             maxPixelSize: 296)
                     }
                 } else {
-                    let metrics = EPUBScreenMetrics(
-                        viewportSize: contentView.bounds.size,
-                        settings: plannedEPUBSettings())
-                    let isDark = isDarkWindowAppearance
-                    let source = context.source
-                    thumbnailRequest = {
-                        // 対象本の spread 派生はアトラス内で行うため基底値を渡す
-                        let preparsed = await source
-                            .preparsedReflowPublication(for: url)
-                        return await EPUBAtlasStore.shared.thumbnail(
-                            for: url, spineIndex: spineIndex,
-                            pageInItem: pageInItem, metrics: metrics,
-                            isDark: isDark, maxPixelSize: 296, preparsed: preparsed)
-                    }
+                    thumbnailRequest = atlasThumbnailRequest(
+                        url: url, spineIndex: spineIndex, pageInItem: pageInItem,
+                        source: context.source, contentView: contentView)
                 }
             }
         } else if let counts = epubView.pageCensus,
@@ -3366,7 +3371,7 @@ final class ReaderWindowController: NSWindowController {
             // 本単位(単体 EPUB、または合本マップ未構築)
             let page = Int((fraction * Double(max(1, total - 1))).rounded())
             label = "\(page + 1)/\(total)"
-            hoverKey = 1_000_000 + page  // 合本キーと区別
+            hoverKey = .epubBookPage(page)
             var spineIndex = max(0, counts.count - 1)
             var pageInItem = max(0, max(1, counts.last ?? 1) - 1)
             var cursor = page
@@ -3388,35 +3393,29 @@ final class ReaderWindowController: NSWindowController {
         } else {
             // census 未完了: 進行率だけ(バー表示と同じ近似基準)
             label = "\(Int((fraction * 100).rounded()))%"
-            hoverKey = -2
+            hoverKey = .epubProgress
         }
-        let showsThumbnail = settings.pageBarShowThumbnail
-            && thumbnailRequest != nil
-        layoutPageBarBubble(hoverX: info.x, label: label,
-                            showsThumbnail: showsThumbnail,
-                            contentView: contentView)
-        guard hoverKey != bubbleHoverIndex else { return }
-        bubbleHoverIndex = hoverKey
-        bubbleImageView.image = nil
-        guard showsThumbnail, let thumbnailRequest else { return }
-        requestBubbleThumbnail(hoverKey: hoverKey, request: thumbnailRequest)
+        presentPageBarBubble(hoverX: info.x, label: label, key: hoverKey,
+                             contentView: contentView, request: thumbnailRequest)
     }
 
     // MARK: - オープン進捗 HUD
 
     private func requestOpeningVolume(from source: NestedFolderSource, initialPageURL: URL?, atPage: Int?,
                                       atLastPage: Bool, generation: Int) async {
-        let path = source.url.path
-        let saved = history.settings(displayName: source.displayName, path: path)
+        // この時点では本がまだ無いので、保存先の鍵をここでもメインアクターの外で作る(設計書 §7.3)。
+        let key = await BookHistoryKey.resolve(for: source.url.path)
+        guard generation == openGeneration, !Task.isCancelled else { return }
+        let saved = history.settings(forKey: key)
         let sort = saved?.sortMode ?? settings.sortMode
         let readsFromLeft = (saved?.readMode ?? settings.readMode).readsFromLeft
         var landing: NestedFolderSource.OpeningLanding = .index(0)
         if let initialPageURL { landing = .file(initialPageURL) }
         else if let atPage { landing = .index(atPage) }
         else if atLastPage { landing = .last }
-        else if settings.goToLastPageMode < 2, history.savedPage(forPath: path, inRecents: true) != nil {
-            let inRecents = await history.isWithinRecentLimit(path: path)
-            if let saved = history.savedPage(forPath: path, inRecents: inRecents) {
+        else if settings.goToLastPageMode < 2, history.savedPage(forKey: key, inRecents: true) != nil {
+            let inRecents = await history.isWithinRecentLimit(key: key)
+            if let saved = history.savedPage(forKey: key, inRecents: inRecents) {
                 // 確認前に一方のページへ着地しない。自動復元の旧番号は先行巻の合計で解決する。
                 guard settings.goToLastPageMode == 1 else { return }
                 landing = saved.pagePath.map(NestedFolderSource.OpeningLanding.path) ?? .index(saved.page)
@@ -3561,6 +3560,14 @@ final class ReaderWindowController: NSWindowController {
         }
     }
 
+    /// 開けなかった本の理由と操作を畳み、ページ番号とページバーの表示へ戻す。
+    private func clearBookStatusMessage() {
+        lockedBookReason = nil
+        statusLabel.isHidden = true
+        failureButtons.isHidden = true
+        updateIndicatorVisibility()
+    }
+
     /// ページのない本(空/開けなかった)の理由と操作案内を中央に表示する
     func showBookStatusMessage(_ reason: String) {
         let text = reason + "\n" + String(localized: "Turn the page or use Next Book to continue.")
@@ -3639,20 +3646,32 @@ final class ReaderWindowController: NSWindowController {
         }
     }
 
-    private func showPrevious() {
+    /// 前ページへ戻る。landAtEnd(ページ内スクロールで先頭を超えたとき)は、
+    /// PrevPageMode=1 ならページ末尾から表示する(仕様書 §6.1)
+    func showPrevious(landAtEnd: Bool = false) {
         guard let book else { return }
-        Task {
-            let result = await book.movePrevious()
-            guard book === self.book else { return }
-            switch result {
-            case .moved:
-                pendingTurnForward = false
-                await refreshDisplay()
-            case .hitStart:
-                handleStartOfBook()
-            case .hitEnd, .superseded:
-                break
+        Task { await showPrevious(in: book, landAtEnd: landAtEnd) }
+    }
+
+    /// showPrevious の本体。移動先の表示を終えてから戻る(テストは、めくり効果の層が片付く前にここで調べる)
+    func showPrevious(in book: Book, landAtEnd: Bool) async {
+        let result = await book.movePrevious()
+        guard book === self.book else { return }
+        switch result {
+        case .moved:
+            pendingTurnForward = false
+            let landAtEnd = landAtEnd && settings.prevPageMode == 1
+            let destination = book.navigationCheckpoint
+            await refreshDisplay(landAtEnd: landAtEnd)
+            // 着地は setPages が済ませている。その後の処理が動かした位置を末尾へ戻すためにもう一度揃えるが、
+            // 読み込みを待つ間に別のページへ移っていたら、そのページには触れない
+            if landAtEnd, book === self.book, book.isAtNavigationCheckpoint(destination) {
+                readerView.scrollToEnd()
             }
+        case .hitStart:
+            handleStartOfBook()
+        case .hitEnd, .superseded:
+            break
         }
     }
 
@@ -3664,8 +3683,8 @@ final class ReaderWindowController: NSWindowController {
             openAdjacentBook(forward: true)
             return
         }
-        switch settings.loopCheck {
-        case 0:
+        switch settings.loopPolicy.atEnd {
+        case .wrap:
             book.goToFirst()
             // 先頭が合本内リフロー EPUB 代理なら、前方ループは「先頭巻を最初から」
             // 開く(保存位置の復元・確認ダイアログをバイパス)。EPUB 側の巻末ラップ
@@ -3674,10 +3693,9 @@ final class ReaderWindowController: NSWindowController {
             collectionNavigation.arrivalForward = true
             collectionNavigation.arrivalAtFirst = true
             Task { await refreshDisplay() }
-        case 1, 2:
-            // 前方は 1/2 とも「次の本の先頭」(仕様書 §4.3.4)
-            openAdjacentBook(forward: true)
-        default:
+        case .openAdjacent(let openLast):
+            openAdjacentBook(forward: true, openLast: openLast)
+        case .stop:
             break
         }
     }
@@ -3688,8 +3706,8 @@ final class ReaderWindowController: NSWindowController {
             openAdjacentBook(forward: false)
             return
         }
-        switch settings.loopCheck {
-        case 0:
+        switch settings.loopPolicy.atStart {
+        case .wrap:
             Task {
                 // 巻頭ループで同じ合本の末尾へ戻る。末尾が代理 EPUB のとき
                 // 後退到達として末尾から開く(監査 #1。設定なしだと先頭で開く)
@@ -3697,13 +3715,9 @@ final class ReaderWindowController: NSWindowController {
                 guard await book.goToLast(), book === self.book else { return }
                 await refreshDisplay()
             }
-        case 1:
-            // 前の本の先頭へ(GoToLastPage 復元が働き得る。仕様書 §4.3.4)
-            openAdjacentBook(forward: false)
-        case 2:
-            // 前の本を必ず末尾から(復元バイパス。仕様書 §4.3.4)
-            openAdjacentBook(forward: false, openLast: true)
-        default:
+        case .openAdjacent(let openLast):
+            openAdjacentBook(forward: false, openLast: openLast)
+        case .stop:
             break
         }
     }
@@ -3711,27 +3725,6 @@ final class ReaderWindowController: NSWindowController {
     /// ジャンプ系アクション後の再表示(+Input.swift から使用)
     func refreshAfterJump() {
         Task { await refreshDisplay() }
-    }
-
-    /// 前ページへ戻り、PrevPageMode=1 ならページ末尾から表示(仕様書 §6.1)
-    func performPreviousFromEnd() {
-        guard let book else { return }
-        Task {
-            let result = await book.movePrevious()
-            guard book === self.book else { return }
-            switch result {
-            case .moved:
-                pendingTurnForward = false
-                await refreshDisplay()
-                if book === self.book, settings.prevPageMode == 1 {
-                    readerView.scrollToEnd()
-                }
-            case .hitStart:
-                handleStartOfBook()
-            case .hitEnd, .superseded:
-                break
-            }
-        }
     }
 
     // MARK: - メニューアクション
@@ -4018,14 +4011,20 @@ final class ReaderWindowController: NSWindowController {
     // MARK: - フルスクリーンのカーソル自動非表示(仕様書 §3.3)
 
     func windowDidEnterFullScreen(_ notification: Notification) {
-        SettingsStore.shared.lastWindowWasFullscreen = true
+        settings.lastWindowWasFullscreen = true
         scheduleCursorHide()
+        // 出入りの記録は適用する設定に含まれず、上の書込では何も組み直されない。遷移中のリサイズ通知にも頼らず、
+        // 最終の寸法で表示キャップ・先読みの深さ・EPUB ルーペを合わせる(cooViewer-b4xr、設計書 §5)
         refreshDisplayIfCapRaised()
+        refreshEPUBLoupeSnapshot()
     }
 
     func windowDidExitFullScreen(_ notification: Notification) {
-        SettingsStore.shared.lastWindowWasFullscreen = false
+        settings.lastWindowWasFullscreen = false
         cursorHideTimer.cancel()
+        // 入ったときと同じく、最終の寸法で合わせ直す
+        refreshDisplayIfCapRaised()
+        refreshEPUBLoupeSnapshot()
     }
 
     func noteMouseMoved() {
@@ -4157,11 +4156,8 @@ extension ReaderWindowController {
             do {
                 let entries = try await source.partialEntries()
                 let sortMode = settings.sortMode
-                let probe = fileSystemProbe
-                let prepared = await Task.detached(priority: .userInitiated) {
-                    let identity = await probe.identity(at: source.url)
-                    return Book.prepare(url: source.url, entries: entries, sortMode: sortMode, identity: identity)
-                }.value
+                let prepared = await Book.prepareOffMain(url: source.url, entries: entries,
+                                                         sortMode: sortMode, probe: fileSystemProbe)
                 guard openGeneration == generation, book === failed.placeholder, !Task.isCancelled else { return }
                 let partial = Book(source: source, prepared: prepared, sortMode: sortMode,
                     cacheByteLimit: settings.pageCacheByteLimit, printAppearance: settings.printAppearanceRequest)
@@ -4190,6 +4186,7 @@ extension ReaderWindowController {
             do {
                 await bindAssemblyHandlers(source: failed.source, generation: generation)
                 guard generation == openGeneration, !Task.isCancelled else { return }
+                // 切断中のボリュームでは媒体の判定に時間がかかり得るため、変わった上限は判定を待たずに渡す(設計書 §5、§7.3)。
                 await failed.source.configureSpooling(sizeLimit: settings.archiveSpoolSizeLimit)
                 await failed.source.applyMediaProfile(await mediaResolution(for: failed.source.url, allowBenchmark: false).profile)
                 guard generation == openGeneration, !Task.isCancelled else { return }
@@ -4211,7 +4208,9 @@ extension ReaderWindowController {
         }
     }
 
-    private func startBackgroundPreparation(for book: Book, generation: Int) {
+    /// 採用した本の初表示が済んでから呼ぶ。refreshDisplay を待つ間の失効は呼び出し側が照合する。
+    private func startBackgroundPreparation(for book: Book, mediaSetup: AdoptedMediaSetup, generation: Int) {
+        if mediaSetup.resolution.needsBenchmark { applySpoolSettings(to: book, refineProfile: true) }
         // 初表示の待機中に方針や容量が変わっても、その変更を適用するタスクが準備まで担当する。
         applySpoolSettings(to: book)
         guard backgroundPreparationTask == nil else { return }
@@ -4239,13 +4238,8 @@ extension ReaderWindowController {
     private func adoptRecoveredBook(_ next: Book, replacing failed: FailedOpen, generation: Int) async {
         next.isSyntheticPreview = failed.isSynthetic
         next.readMode = settings.readMode
-        let preAdoptSpoolLimit = settings.archiveSpoolSizeLimit
-        let preAdoptAdaptive = settings.adaptiveMediaTuning
-        let initialMedia = await mediaResolution(for: next.source.url, allowBenchmark: false)
-        let realProfile = initialMedia.profile
-        await next.source.configureSpooling(sizeLimit: preAdoptSpoolLimit)
-        await next.source.applyMediaProfile(realProfile)
-        next.mediaProfile = realProfile
+        let mediaSetup = await configureMedia(of: next.source, at: next.source.url)
+        next.mediaProfile = mediaSetup.profile
         // 読み方向は巻の欠落でずれないため、番号ヒントと分けて従来の優先順位を保つ(設計書 §7.4、§2.4)。
         if settings.respectComicInfoReadingDirection,
            let rtl = await next.comicInfo()?.manga.readsRightToLeft {
@@ -4298,36 +4292,65 @@ extension ReaderWindowController {
         preparedNextEPUB = nil
         replaceBook(next, persistence: persistence)
         if !failed.isPartial { applyBookWindowSize() }
-        appliedSpoolSettings = (ObjectIdentifier(next), preAdoptSpoolLimit, realProfile.spoolOverride, preAdoptAdaptive)
-        applySpoolSettings(to: next)
-        loadedAnimationFrameCaps.removeAll()
-        currentBookIsEncrypted = encrypted
-        readerView.superResDiskCacheEncrypted = encrypted
-        if !next.isSyntheticPreview { history.noteOpened(path: next.source.url.path) }
-        window?.title = title + next.incompleteSuffix
-        lockedBookReason = nil
-        statusLabel.isHidden = true
-        failureButtons.isHidden = true
+        commitAdoptedBook(next, mediaSetup: mediaSetup, encrypted: encrypted, title: title)
         if next.isPartial {
-            var retained = failed
-            retained.placeholder = next
-            retained.partialState = PartialBookState(entries: next.entries, sortMode: next.sortMode,
-                                                     readMode: next.readMode)
-            failedOpen = retained
-            observeOpenFailure(generation: generation)
+            retainPartialRecovery(failed, for: next, generation: generation)
             let count = next.missingVolumeCount
             let name = next.displayName
             NSAccessibility.post(element: readerView, notification: .announcementRequested,
                 userInfo: [.announcement: String(localized: "Opened “\(name)” without \(count) unreadable volumes."),
                            .priority: NSAccessibilityPriorityLevel.high.rawValue])
         }
-        updateIndicatorVisibility()
         window?.makeFirstResponder(readerView)
         await refreshDisplay()
         guard generation == openGeneration, book === next else { return }
-        if initialMedia.needsBenchmark { applySpoolSettings(to: next, refineProfile: true) }
-        startBackgroundPreparation(for: next, generation: generation)
+        startBackgroundPreparation(for: next, mediaSetup: mediaSetup, generation: generation)
         if isThumbnailOverlayVisible { presentThumbnailOverlay(for: next) }
         else { thumbnailOverlayModel.clear() }
+    }
+
+    /// 本へ適用した準備設定の控え。待つ前の設定値を持ち、採用時の刻印に使う。
+    private struct AdoptedMediaSetup {
+        let spoolLimit: Int64
+        let adaptive: Bool
+        let resolution: MediaSpeedProbe.Resolution
+        var profile: MediaProfile { resolution.profile }
+    }
+
+    /// 初表示が準備を開始できるので、表示より前に実プロファイルとスプール上限をソースへ渡す(設計書 §5)。
+    /// 設定は最初の await より前に読む。待つ間の変更は採用時の刻印との差で追従する(cooViewer-lskj)。
+    private func configureMedia(of source: any BookSource, at url: URL) async -> AdoptedMediaSetup {
+        let spoolLimit = settings.archiveSpoolSizeLimit
+        let adaptive = settings.adaptiveMediaTuning
+        let resolution = await mediaResolution(for: url, allowBenchmark: false)
+        await source.configureSpooling(sizeLimit: spoolLimit)
+        await source.applyMediaProfile(resolution.profile)
+        return AdoptedMediaSetup(spoolLimit: spoolLimit, adaptive: adaptive, resolution: resolution)
+    }
+
+    /// replaceBook の直後に、採用した本の設定・保護状態・履歴・タイトルを同期で揃える。
+    /// 世代の照合は呼び出し側が replaceBook より前に済ませ、ここまでに await を挟まない。
+    private func commitAdoptedBook(_ book: Book, mediaSetup: AdoptedMediaSetup, encrypted: Bool, title: String) {
+        // オープン前に実際に適用したスプール設定を刻印し、オープン中に設定が変わっていれば即座に追従する(cooViewer-lskj)。
+        appliedSpoolSettings = (ObjectIdentifier(book), .init(
+            archiveSpoolSizeLimit: mediaSetup.spoolLimit, spoolOverride: mediaSetup.profile.spoolOverride,
+            adaptiveMediaTuning: mediaSetup.adaptive))
+        applySpoolSettings(to: book)
+        loadedAnimationFrameCaps.removeAll()
+        currentBookIsEncrypted = encrypted
+        readerView.superResDiskCacheEncrypted = encrypted
+        if !book.isSyntheticPreview { history.noteOpened(key: book.historyKey) }
+        window?.title = title + book.incompleteSuffix
+        clearBookStatusMessage()
+    }
+
+    /// 採用した部分本へ失敗の記録を付け替え、欠けた巻の復帰を引き続き待つ(設計書 §7.4)。
+    private func retainPartialRecovery(_ recovery: FailedOpen, for book: Book, generation: Int) {
+        var retained = recovery
+        retained.placeholder = book
+        retained.partialState = PartialBookState(entries: book.entries, sortMode: book.sortMode,
+                                                 readMode: book.readMode)
+        failedOpen = retained
+        observeOpenFailure(generation: generation)
     }
 }

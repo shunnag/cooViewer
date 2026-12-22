@@ -84,6 +84,7 @@ extension ReaderWindowController {
         guard let session = epubSession else { return }
         guard isEPUBMode, let targetURL = epubBookURL, let epubView, let window,
               bookmarkEditorWindow == nil else { return }
+        let targetKey = session.historyKey
         let pageBase: Int
         let pageRange: ClosedRange<Int>?
         let segmentPageCount: Int?
@@ -146,7 +147,7 @@ extension ReaderWindowController {
                         // 名前・並び替え・削除のみ適用する(ページ編集は原 locator を
                         // 保持。cooViewer-rxj)
                         self.history.noteReflowBookmarks(
-                            path: targetURL.epubHistoryKey,
+                            key: targetKey,
                             bookmarks: resolved.map {
                                 ($0.name, $0.locator.spineIndex,
                                  $0.locator.progression, $0.locator.idref)

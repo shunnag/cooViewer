@@ -9,9 +9,6 @@ final class SettingsStore {
     private let defaults: UserDefaults
     /// 電力方針の受け手。テストは隔離した監視器を渡し、共有の状態に触れない(設計書 §5)
     private let powerMonitor: PowerStateMonitor
-    /// スナップショット CLI の 1 実行だけに使う上書き。UserDefaults へは書かず、
-    /// A/B 撮影後も通常起動の選択を変えない(設計書 §2.4 検証可能性)。
-    private var archiveEngineOverride: ArchiveEngineKind?
 
     init(defaults: UserDefaults = .standard, powerMonitor: PowerStateMonitor = .shared) {
         self.defaults = defaults
@@ -26,7 +23,7 @@ final class SettingsStore {
             "WheelSensitivity": 1.0,
             "CanScrollMode": 0,
             "PrevPageMode": 0,
-            "OpenRecentLimit": 10,
+            "OpenRecentLimit": Self.defaultOpenRecentLimit,
             "OpenLastFolder": true,
             "SingleSetting": 740,
             "SwipeToTurnPage": true,
@@ -81,8 +78,8 @@ final class SettingsStore {
         set { defaults.set(newValue.rawValue, forKey: "SortMode") }
     }
 
-    /// 端超え動作(仕様書 §4.3.4): 0=ループ/1=次の本の先頭/2=前は末尾から/3=何もしない
-    var loopCheck: Int { defaults.integer(forKey: "LoopCheck") }
+    /// 端超え動作(仕様書 §4.3.4)。値の意味は LoopPolicy だけが持つ
+    var loopPolicy: LoopPolicy { LoopPolicy(storedValue: defaults.integer(forKey: "LoopCheck")) }
 
     /// 最終ページ復元(仕様書 §7.3): 0=確認/1=自動/2=無効
     var goToLastPageMode: Int { defaults.integer(forKey: "GoToLastPage") }
@@ -91,6 +88,8 @@ final class SettingsStore {
     var rememberBookSettings: Bool { defaults.bool(forKey: "RememberBookSettings") }
     var openLastFolder: Bool { defaults.bool(forKey: "OpenLastFolder") }
     var openRecentLimit: Int { defaults.integer(forKey: "OpenRecentLimit") }
+    /// OpenRecentLimit の既定。未設定を自分で補う BookHistoryStore と設定画面も同じ値を使う
+    static let defaultOpenRecentLimit = 10
 
     static let bookWindowSizeKey = "BookWindowSize"
 
@@ -196,20 +195,28 @@ final class SettingsStore {
     /// 標準として扱う(選択肢からは廃止)
     var renderQuality: RenderQuality {
         get {
-            switch noiseReductionLevel {
-            case .maximum: return .mlSuperRes
-            case .strong: return .mlDenoise
-            case .none, .light, .medium: break  // 弱・中(旧設定)は基礎補間で表示
-            }
-            switch interpolation {
-            case .none: return .none
-            case .high: return .high
-            case .systemDefault, .low: return .standard
-            }
+            Self.renderQuality(interpolation: defaults.integer(forKey: "Interpolation"),
+                               noiseReduction: defaults.integer(forKey: "NoiseReductionLevel"))
         }
         set {
             defaults.set(newValue.interpolationRawValue, forKey: "Interpolation")
             defaults.set(newValue.noiseReductionRawValue, forKey: "NoiseReductionLevel")
+        }
+    }
+
+    /// 2 キーの保存値から描画品質を導く。未知の値は、その軸の既定として読む
+    static func renderQuality(interpolation: Int, noiseReduction: Int) -> RenderQuality {
+        let level: NoiseReductionLevel = NoiseReductionLevel(rawValue: noiseReduction) ?? .none
+        switch level {
+        case .maximum: return .mlSuperRes
+        case .strong: return .mlDenoise
+        case .none, .light, .medium: break  // 弱・中(旧設定)は基礎補間で表示
+        }
+        let base: ImageInterpolation = ImageInterpolation(rawValue: interpolation) ?? .systemDefault
+        switch base {
+        case .none: return .none
+        case .high: return .high
+        case .systemDefault, .low: return .standard
         }
     }
 
@@ -416,24 +423,12 @@ final class SettingsStore {
         set { defaults.set(newValue, forKey: "AdaptiveMediaTuning") }
     }
 
-    /// 新しく開く書庫に使うエンジン。未知値は既定の KaitoKit へ写像する。
-    /// 旧版との往復で選択が残るよう、保存値は書き戻さない(設計書 §2.4)。
+    /// 保存されている書庫エンジンの選択。実装は KaitoKit のみなので、旧 `"xadmaster"` 等の
+    /// 未知値も KaitoKit へ写像する。旧版との往復で選択が残るよう、保存値は書き戻さない
+    /// (読み取り専用。設計書 §2.4)。
     var archiveEngine: ArchiveEngineKind {
-        get {
-            defaults.string(forKey: "ArchiveEngine")
-                .flatMap(ArchiveEngineKind.init(rawValue:)) ?? .kaitokit
-        }
-        set { defaults.set(newValue.rawValue, forKey: "ArchiveEngine") }
-    }
-
-    /// CLI 上書きを含む、このプロセスで新しく開く書庫の実効値。
-    var effectiveArchiveEngine: ArchiveEngineKind {
-        archiveEngineOverride ?? archiveEngine
-    }
-
-    /// `--engine` の指定をこのプロセス内だけへ適用する。
-    func overrideArchiveEngineForCurrentRun(_ engine: ArchiveEngineKind?) {
-        archiveEngineOverride = engine
+        defaults.string(forKey: "ArchiveEngine")
+            .flatMap(ArchiveEngineKind.init(rawValue:)) ?? .kaitokit
     }
 
     /// ZIP のローカルヘッダをデータ取得時まで遅延する(既定 ON)。
@@ -527,6 +522,9 @@ final class SettingsStore {
                          forKey: "ViewBackgroundColorSRGB")
         }
     }
+
+    /// サムネイル一覧のセル幅(pt)。書くのは一覧のピンチと設定スライダ
+    var thumbnailCellSize: CGFloat { ThumbnailZoomSetting.read(from: defaults) }
 
     /// ページ名の表示: false=ファイル名のみ / true=本の中の相対パス(新設キー)
     var showRelativePaths: Bool {

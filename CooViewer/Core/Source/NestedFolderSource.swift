@@ -12,8 +12,6 @@ actor NestedFolderSource: ArchiveThumbnailOrdering {
     nonisolated let url: URL
     private let folder: FolderSource
     nonisolated let unlocker: NestedUnlocker
-    /// コレクション内の各書庫も本を開いた時点の選択で揃える(設計書 §2.4)。
-    private let preferredEngine: ArchiveEngineKind
     private let engineFactory: ArchiveEngineFactory
     private let retryPolicy: AssemblyRetryPolicy
 
@@ -133,7 +131,7 @@ actor NestedFolderSource: ArchiveThumbnailOrdering {
     private var mediaProfile: MediaProfile = .unknown
 
     /// ネストページの id 基数(ArchiveSource と同じ 1M 刻み)
-    static let nestedIDStride = 1_000_000
+    static let nestedIDStride = PageEntry.nestedIDStride
     @TaskLocal static var testingAssemblyLanes: Int?
 
     static func acceptsPageOffset(_ offset: Int) -> Bool { offset >= 0 && offset < nestedIDStride - 1 }
@@ -144,13 +142,11 @@ actor NestedFolderSource: ArchiveThumbnailOrdering {
     }
 
     init(folder: FolderSource, unlocker: NestedUnlocker? = nil,
-         preferredEngine: ArchiveEngineKind = .kaitokit,
          engineFactory: ArchiveEngineFactory = .forBook(),
          retryPolicy: AssemblyRetryPolicy = .default) {
         self.url = folder.url
         self.folder = folder
         self.unlocker = unlocker ?? NestedUnlocker()
-        self.preferredEngine = preferredEngine
         self.engineFactory = engineFactory
         self.retryPolicy = retryPolicy
     }
@@ -323,7 +319,6 @@ actor NestedFolderSource: ArchiveThumbnailOrdering {
         let spoolLimit = spoolLimit
         let profileApplied = mediaProfileApplied
         let lanes = Self.testingAssemblyLanes ?? profile.collectionAssemblyLanes
-        let preferredEngine = preferredEngine
         let engineFactory = engineFactory
         let policy = retryPolicy
         let identity = candidates.map { CandidateIdentity(url: $0.fileURL, path: $0.relativePath) }
@@ -360,7 +355,7 @@ actor NestedFolderSource: ArchiveThumbnailOrdering {
             }) { candidate in
                 try await Self.prepareChild(
                     candidate: (candidate.url, candidate.relativePath), unlocker: unlocker, profile: profile, spoolLimit: spoolLimit, profileApplied: profileApplied,
-                    preferredEngine: preferredEngine, engineFactory: engineFactory, retryPolicy: policy)
+                    engineFactory: engineFactory, retryPolicy: policy)
             }
         guard buildTask?.id == id else { throw CancellationError() }
 
@@ -415,12 +410,12 @@ actor NestedFolderSource: ArchiveThumbnailOrdering {
     private static func prepareChild(
         candidate: (fileURL: URL, relativePath: String),
         unlocker: NestedUnlocker, profile: MediaProfile, spoolLimit: Int64?, profileApplied: Bool,
-        preferredEngine: ArchiveEngineKind, engineFactory: ArchiveEngineFactory,
+        engineFactory: ArchiveEngineFactory,
         retryPolicy: AssemblyRetryPolicy
     ) async throws -> AssemblyChildPreparation {
         do {
             return try await prepareReadableChild(candidate: candidate, unlocker: unlocker,
-                profile: profile, spoolLimit: spoolLimit, profileApplied: profileApplied, preferredEngine: preferredEngine, engineFactory: engineFactory,
+                profile: profile, spoolLimit: spoolLimit, profileApplied: profileApplied, engineFactory: engineFactory,
                 retryPolicy: retryPolicy)
         } catch {
             if SourceReadFailure.mustPropagate(error) { throw error }
@@ -431,7 +426,7 @@ actor NestedFolderSource: ArchiveThumbnailOrdering {
     private static func prepareReadableChild(
         candidate: (fileURL: URL, relativePath: String),
         unlocker: NestedUnlocker, profile: MediaProfile, spoolLimit: Int64?, profileApplied: Bool,
-        preferredEngine: ArchiveEngineKind, engineFactory: ArchiveEngineFactory,
+        engineFactory: ArchiveEngineFactory,
         retryPolicy: AssemblyRetryPolicy
     ) async throws -> AssemblyChildPreparation {
         // コレクション内の子はディスク上の実ファイルなので、保存キーは
@@ -465,7 +460,7 @@ actor NestedFolderSource: ArchiveThumbnailOrdering {
         } else {
             let nested = try ArchiveSource(
                 url: candidate.fileURL, nestingDepth: 1, unlocker: unlocker,
-                persistenceKey: childKey, preferredEngine: preferredEngine,
+                persistenceKey: childKey,
                 engineFactory: engineFactory, retryPolicy: retryPolicy)
             child = nested
         }
@@ -479,12 +474,7 @@ actor NestedFolderSource: ArchiveThumbnailOrdering {
         }
         if let spoolLimit { await child.configureSpooling(sizeLimit: spoolLimit) }
         if profileApplied { await child.applyMediaProfile(profile) }
-        let childEntries = try await AssemblyPreparation.entriesForOwnedChild(child)
-        guard !childEntries.isEmpty else {
-            return await child.excludedChildCount() > 0 ? .excluded : .skipped
-        }
-        return .ready(AssemblyPreparedChild(source: child, entries: childEntries,
-                                            excludedCount: await child.excludedChildCount()))
+        return try await AssemblyPreparation.finishOwnedChild(child)
     }
 
     private func appendFolderImage(_ image: PageEntry, into result: inout [PageEntry]) {

@@ -345,6 +345,30 @@ final class NoiseReductionTests: XCTestCase {
         XCTAssertEqual(store.renderQuality, .standard)
     }
 
+    /// 設定画面とストアは同じ関数で描画品質を導く。1.x や将来の版が書いた未知の値も含めて固定する
+    @MainActor
+    func testRenderQualityFromStoredValues() {
+        let suiteName = "RenderQualityGrid-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = SettingsStore(defaults: defaults)
+        let base: [Int: RenderQuality] = [1: .none, 3: .high]
+        for interpolation in -1...5 {
+            for noiseReduction in -1...6 {
+                let expected: RenderQuality = switch noiseReduction {
+                case 3: .mlDenoise
+                case 4: .mlSuperRes
+                default: base[interpolation] ?? .standard
+                }
+                defaults.set(interpolation, forKey: "Interpolation")
+                defaults.set(noiseReduction, forKey: "NoiseReductionLevel")
+                XCTAssertEqual(store.renderQuality, expected, "\(interpolation), \(noiseReduction)")
+                XCTAssertEqual(SettingsStore.renderQuality(interpolation: interpolation,
+                                                           noiseReduction: noiseReduction), expected)
+            }
+        }
+    }
+
     /// 設計書 §2.4: ML 処理の適用範囲は ML 段階が 0 のときだけ選べなくする。2.0b16 以前の
     /// CI 弱・中(1・2)も適用範囲がルーペ・原寸表示で効くため選べるまま(2.0b57 と同じ条件)
     @MainActor
