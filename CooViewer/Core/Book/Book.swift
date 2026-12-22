@@ -571,17 +571,36 @@ final class Book {
         return nil
     }
 
+    /// 寸法が判っているページの見開き候補判定(仕様書 §4.2.1)。本の配置条件はここだけで渡し、
+    /// 判定ごとの条件の渡し漏れで、再配置が現在ページを含まない見開きに着地するズレを防ぐ。
+    /// 巻の代理ページは寸法によらず単独なので、呼び出し側が寸法を取る前に isStandalone で外す
+    private func isSmall(size: CGSize, at index: Int) -> Bool {
+        PageLayout.isSmall(size: size, index: index,
+                           marks: marks, singleSetting: singleSetting,
+                           coverSingle: coverSingleFirst,
+                           comicSingleIndices: comicSingleIndices)
+    }
+
+    /// 巻の代理ページを単独にし、EPUB 入場や欠落の案内を隣の画像へ埋め込まない(仕様書 §4.17、設計書 §7.4、§2.4)。
+    /// 寸法の照会より先に見て、代理ページのヘッダ I/O を待たない
+    private func isStandalone(at index: Int) -> Bool {
+        entries.indices.contains(index) && entries[index].isStandalonePage
+    }
+
     /// サイズ索引による見開き候補判定。寸法が取れなければ nil(従来判定へ)
     private func isSmallFromIndex(at index: Int) async -> Bool? {
-        // 巻の代理ページを単独にし、EPUB 入場や欠落の案内を隣の画像へ埋め込まない(仕様書 §4.17、設計書 §7.4、§2.4)。
-        if entries.indices.contains(index), entries[index].isStandalonePage {
-            return false
-        }
+        if isStandalone(at: index) { return false }
         guard let size = await pageSize(at: index) else { return nil }
-        return PageLayout.isSmall(size: size, index: index,
-                                  marks: marks, singleSetting: singleSetting,
-                                  coverSingle: coverSingleFirst,
-                                  comicSingleIndices: comicSingleIndices)
+        return isSmall(size: size, at: index)
+    }
+
+    /// 既に判っている寸法だけの見開き候補判定。ヘッダ I/O も復号済み画像の照会もしない(設計書 §5)。
+    /// 寸法が未知なら nil、範囲外は組む相手がないので false
+    private func isSmallIfKnown(at index: Int) -> Bool? {
+        guard entries.indices.contains(index) else { return false }
+        if isStandalone(at: index) { return false }
+        guard let size = pageSizeCache[entries[index].id] else { return nil }
+        return isSmall(size: size, at: index)
     }
 
     /// 表示デコード上限の更新。上げた場合は低解像度の既存キャッシュを破棄する
@@ -596,16 +615,9 @@ final class Book {
 
     private func isSmall(_ image: CGImage?, at index: Int) -> Bool {
         // 寸法索引がなくても巻の代理ページを単独に保つ(設計書 §7.4、§2.4)。
-        if entries.indices.contains(index), entries[index].isStandalonePage {
-            return false
-        }
+        if isStandalone(at: index) { return false }
         guard let image else { return false }
-        return PageLayout.isSmall(
-            size: CGSize(width: image.width, height: image.height),
-            index: index, marks: marks, singleSetting: singleSetting,
-            coverSingle: coverSingleFirst,
-            comicSingleIndices: comicSingleIndices
-        )
+        return isSmall(size: CGSize(width: image.width, height: image.height), at: index)
     }
 
     /// 現在位置のスプレッドを確定する(仕様書 §4.2.4 の見開き判定を再現)。
@@ -667,16 +679,9 @@ final class Book {
         guard !isClosed, resampledDisplayContext != nil, entries.indices.contains(currentIndex) else { return nil }
         var indices = [currentIndex]
         if readMode.isSpread, currentIndex + 1 < entries.count {
-            func small(_ index: Int) -> Bool? {
-                if entries[index].isStandalonePage { return false }
-                guard let size = pageSizeCache[entries[index].id] else { return nil }
-                return PageLayout.isSmall(size: size, index: index, marks: marks,
-                    singleSetting: singleSetting, coverSingle: coverSingleFirst,
-                    comicSingleIndices: comicSingleIndices)
-            }
-            let first = small(currentIndex)
+            let first = isSmallIfKnown(at: currentIndex)
             if first != false {
-                let second = small(currentIndex + 1)
+                let second = isSmallIfKnown(at: currentIndex + 1)
                 guard first != nil, second != nil else { return nil }
                 if first == true, second == true { indices.append(currentIndex + 1) }
             }
@@ -797,17 +802,9 @@ final class Book {
 
     /// ヘッダ I/O を増やさず、既知の配置だけで原寸中間画像の保持範囲を絞る(設計書 §5)。
     private func strongIntermediateRetentionIndices() -> Range<Int> {
-        func small(_ index: Int) -> Bool? {
-            guard entries.indices.contains(index) else { return false }
-            if entries[index].isStandalonePage { return false }
-            guard let size = pageSizeCache[entries[index].id] else { return nil }
-            return PageLayout.isSmall(size: size, index: index, marks: marks,
-                singleSetting: singleSetting, coverSingle: coverSingleFirst,
-                comicSingleIndices: comicSingleIndices)
-        }
         func pair(_ first: Int, _ second: Int) -> Bool? {
             guard readMode.isSpread else { return false }
-            let a = small(first), b = small(second)
+            let a = isSmallIfKnown(at: first), b = isSmallIfKnown(at: second)
             if a == false || b == false { return false }
             return a == true && b == true ? true : nil
         }
@@ -1060,17 +1057,10 @@ final class Book {
         // 不明なページは縦長サイズを仮定して通常判定に流す
         func assumedSmall(at index: Int) async -> Bool {
             // 再配置でも代理ページを隣の画像へ吸収させない(設計書 §7.4、§2.4)。
-            if entries.indices.contains(index), entries[index].isStandalonePage {
-                return false
-            }
+            if isStandalone(at: index) { return false }
             let size = await pageSize(at: index) ?? CGSize(width: 70, height: 100)
-            // comicSingleIndices を渡す(isSmallFromIndex/isSmall と対称に):
-            // 再アンカーの歩き直しでも ComicInfo の DoublePage/FrontCover を尊重し、
-            // 設定切替で現在ページを含まないスプレッド先頭に着地するズレを防ぐ
-            return PageLayout.isSmall(size: size, index: index, marks: marks,
-                                      singleSetting: singleSetting,
-                                      coverSingle: coverSingleFirst,
-                                      comicSingleIndices: comicSingleIndices)
+            // 再アンカーの歩き直しでも ComicInfo の DoublePage/FrontCover を尊重する
+            return isSmall(size: size, at: index)
         }
         var start = 0
         while start < target {
