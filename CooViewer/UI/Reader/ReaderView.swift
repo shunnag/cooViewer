@@ -371,6 +371,7 @@ final class ReaderView: NSView {
     /// preResampled はリサンプル済みキャッシュの事前引き当て(サイズ+画像。
     /// 未命中は nil): 渡すと最初のレイアウトから完成画像を使うため、
     /// めくり効果のスナップショットにもフィルタ済みの絵が入る。
+    /// landAtEnd は読み始めの代わりにページの末尾から表示する(前ページへ戻ったとき。仕様書 §6.1)
     /// turn を渡すとページめくり効果を付ける(ページ送り系のみ。nil で即時)
     func setPages(_ images: [CGImage], ids: [Int] = [], readsFromLeft: Bool,
                   keyPrefix: String, printAppearanceTag: String,
@@ -378,6 +379,7 @@ final class ReaderView: NSView {
                   preparedDisplayImages: [CGImage?] = [],
                   decodedSources: [DecodedPageInfo]? = nil,
                   originalLoader: (@MainActor (Int) async -> CGImage?)? = nil,
+                  landAtEnd: Bool = false,
                   turn: PageTurn? = nil) {
         if let decodedSources {
             let pages = preResampled.compactMap { $0 }
@@ -439,10 +441,10 @@ final class ReaderView: NSView {
         resetZoom()  // ズームはページを跨いで持ち越さない(送りで下限へ)
         needsLayout = true
         layoutSubtreeIfNeeded()
-        // 読み始めの位置は内容の大きさが決まってから分かる。位置が動いたとき(横にあふれる右綴じのページ)は、
-        // スナップショットより前にもう一度レイアウトする。後回しにすると、カールの裏面に読み終わり側の端が
-        // 写り、めくり終わりに現れる表示と食い違う(cooViewer-b4xr.11)
-        scrollToHome()
+        // 着地する位置は内容の大きさが決まってから分かる。位置が動いたとき(横にあふれる右綴じのページや、末尾への
+        // 着地)は、スナップショットより前にもう一度レイアウトする。後回しにすると、カールの裏面に別の端が写り、
+        // めくり終わりに現れる表示と食い違う(cooViewer-b4xr.11)
+        if landAtEnd { scrollToEnd() } else { scrollToHome() }
         layoutSubtreeIfNeeded()
         // ズームフェードは新内容のレイアウト確定後に container へ掛ける。
         // カールは旧内容と新内容のスナップショットからオーバーレイを組む

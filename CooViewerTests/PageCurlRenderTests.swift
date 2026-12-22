@@ -243,6 +243,99 @@ final class PageCurlRenderTests: XCTestCase {
         }
     }
 
+    /// ページ内スクロールで先頭を越えて前ページへ戻るカールは、裏面にも着地する位置を写す。PrevPageMode=1 は
+    /// ページの末尾、0 は先頭へ着地する(仕様書 §6.1、cooViewer-b4xr.11)
+    func testBackwardCurlShowsTheLandingPositionOnItsBack() async throws {
+        try XCTSkipIf(NSWorkspace.shared.accessibilityDisplayShouldReduceMotion, "「視差効果を減らす」ではめくり効果を使わない")
+        // 横だけあふれるページと、縦横ともあふれるページ(どちらも表示幅は画面の 2 倍)
+        for (page, overflow) in [(try halvesImage(), CGPoint(x: size.width, y: 0)),
+                                 (quadrantImage(), CGPoint(x: size.width, y: size.height))] {
+            for readMode in [ReadMode.rightToLeftSingle, .leftToRightSingle] {
+                for prevPageMode in [1, 0] {
+                    let name = "\(readMode) overflow=\(overflow) PrevPageMode=\(prevPageMode)"
+                    let controller = try await makeController(
+                        LandingSource(pages: [page, solidImage(gray: 0.5)]), at: 1, readMode: readMode,
+                        prevPageMode: prevPageMode, animation: .curl)
+                    let view = controller.readerViewForInput
+                    // ウインドウなしではオーバーレイが次の画面更新で片付くので、Task を挟まずに待ってすぐ調べる
+                    await controller.showPrevious(in: try XCTUnwrap(controller.book), landAtEnd: true)
+                    XCTAssertEqual(view.pageIDs, [0], name)
+                    let back = try XCTUnwrap(curlBackContent(in: view), "カールが始まっていない: \(name)")
+                    let landsAtEnd = prevPageMode == 1
+                    XCTAssertEqual(view.debugScrollOffset,
+                                   CGPoint(x: landsAtEnd == readMode.readsFromLeft ? overflow.x : 0,
+                                           y: landsAtEnd ? overflow.y : 0), name)
+
+                    view.removeCurlOverlay()
+                    view.layoutSubtreeIfNeeded()
+                    let live = try pixelRows(try XCTUnwrap(view.snapshotContent(mirrored: true)))
+                    XCTAssertTrue(try pixelRows(back) == live, "裏面が表示と違う位置を写している: \(name)")
+                }
+            }
+        }
+    }
+
+    /// 前ページの末尾への着地は、めくり効果の種類によらない(仕様書 §6.1)
+    func testBackwardTurnLandsAtTheEndWithEveryAnimation() async throws {
+        for animation in PageTurnAnimation.allCases {
+            let source = LandingSource(pages: [quadrantImage(), solidImage(gray: 0.5)])
+            let controller = try await makeController(source, at: 1, prevPageMode: 1, animation: animation)
+            await controller.showPrevious(in: try XCTUnwrap(controller.book), landAtEnd: true)
+            XCTAssertEqual(controller.readerViewForInput.pageIDs, [0])
+            // 縦横とも表示領域の 2 倍。右綴じの末尾は左下
+            XCTAssertEqual(controller.readerViewForInput.debugScrollOffset, CGPoint(x: 0, y: size.height), "\(animation)")
+        }
+    }
+
+    /// 前ページの読み込み中に別のページへ移ったら、末尾への着地はその移動とともに取り下げる
+    func testSupersededBackwardTurnDoesNotMoveTheNewerPageToItsEnd() async throws {
+        let source = LandingSource(pages: [quadrantImage(), quadrantImage(), solidImage(gray: 0.5)], pausing: 1)
+        let controller = try await makeController(source, at: 2, prevPageMode: 1, animation: .none)
+        let view = controller.readerViewForInput
+        let book = try XCTUnwrap(controller.book)
+        let turn = Task { await controller.showPrevious(in: book, landAtEnd: true) }
+        await fulfillment(of: [source.paused], timeout: 5)
+        for _ in 0..<1000 where book.currentIndex != 1 { await Task.yield() }
+        XCTAssertEqual(book.currentIndex, 1)
+
+        book.goToFirst()
+        await controller.refreshDisplay()
+        XCTAssertEqual(view.pageIDs, [0])
+        let home = CGPoint(x: size.width, y: 0)
+        XCTAssertEqual(view.debugScrollOffset, home)
+        await source.resume()
+        await turn.value
+        XCTAssertEqual(view.pageIDs, [0])
+        XCTAssertEqual(view.debugScrollOffset, home, "追い越されたページ送りが、後から開いたページを末尾へ動かした")
+    }
+
+    /// 単ページ・見開き分割の幅フィットで、index のページを表示し終えたコントローラ
+    private func makeController(_ source: LandingSource, at index: Int, readMode: ReadMode = .rightToLeftSingle,
+                                prevPageMode: Int, animation: PageTurnAnimation) async throws -> ReaderWindowController {
+        let suite = "test.cooViewer.landing." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defaults.set(prevPageMode, forKey: "PrevPageMode")
+        let settings = SettingsStore(defaults: defaults)
+        settings.pageTurnAnimation = animation
+        let book = try await Book.open(source: source)
+        book.readMode = readMode
+        book.goTo(index: index)
+        let controller = ReaderWindowController(window: nil, settings: settings)
+        // ウインドウなしのコントローラは設定をビューへ写さないので、表示の条件は直接与える
+        let view = controller.readerViewForInput
+        view.frame = CGRect(origin: .zero, size: size)
+        view.fitMode = .fitWidthDivide
+        view.interpolation = .none  // 後から届くリサンプルで表示の画素が変わらないようにする
+        controller.replaceBook(book)
+        addTeardownBlock { @MainActor in
+            controller.replaceBook(nil)
+            defaults.removePersistentDomain(forName: suite)
+        }
+        await controller.refreshDisplay()
+        XCTAssertEqual(view.pageIDs, [index])
+        return controller
+    }
+
     /// 左半分=赤/右半分=緑の横長画像
     private func halvesImage() throws -> CGImage {
         let context = try XCTUnwrap(CGContext(
@@ -454,5 +547,44 @@ final class PageCurlRenderTests: XCTestCase {
             XCTAssertLessThan(Int(data[center]), 100,
                               "旧処理条件の完成画像を最初のフレームへ採用しない: \(processing)")
         }
+    }
+}
+
+/// 渡した画像をそのままページにする本。pausing のページは resume まで読み込みを止める
+private actor LandingSource: BookSource {
+    nonisolated let url = URL(fileURLWithPath: "/stub/landing-book")
+    nonisolated var supportsDateSort: Bool { false }
+    nonisolated let paused = XCTestExpectation(description: "前ページの読み込み待機")
+    private let pages: [CGImage]
+    private let pausing: Int?
+    private var isPaused = false
+    private var continuation: CheckedContinuation<Void, Never>?
+
+    init(pages: [CGImage], pausing: Int? = nil) {
+        self.pages = pages
+        self.pausing = pausing
+    }
+
+    func entries() async throws -> [PageEntry] {
+        pages.indices.map {
+            PageEntry(id: $0, name: "p\($0).png", pathInBook: "p\($0).png",
+                      fileURL: nil, creationDate: nil, modificationDate: nil)
+        }
+    }
+
+    func image(for entry: PageEntry, maxPixelSize: Int?) async throws -> CGImage {
+        if entry.id == pausing, !isPaused {
+            isPaused = true
+            await withCheckedContinuation {
+                continuation = $0
+                paused.fulfill()
+            }
+        }
+        return pages[entry.id]
+    }
+
+    func resume() {
+        continuation?.resume()
+        continuation = nil
     }
 }

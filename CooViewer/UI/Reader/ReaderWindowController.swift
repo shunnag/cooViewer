@@ -2587,7 +2587,9 @@ final class ReaderWindowController: NSWindowController {
         cancelLoupeHighResolution()
     }
 
-    func refreshDisplay(interactiveCurl session: InteractiveCurlSession? = nil) async {
+    /// landAtEnd はページの末尾から表示する指定。この呼び出しの表示だけに効き、追い越されて捨てられれば一緒に消える。
+    /// pendingTurnForward のように後の表示へは引き継がないので、無関係なページを末尾から開くことがない
+    func refreshDisplay(interactiveCurl session: InteractiveCurlSession? = nil, landAtEnd: Bool = false) async {
         guard let book, !Task.isCancelled else { return }
         if let session, !ownsInteractiveCurlDestination(session) { return }
         // 旧計画だけを止め、ページ処理の取消しは新しい予測との照合後に決める(設計書 §5)。
@@ -2775,6 +2777,7 @@ final class ReaderWindowController: NSWindowController {
                                 let image = await PageRequestIntent.$isDisplay.withValue(true) { await book.image(at: index) }
                                 return book.renderKey == renderKey ? image : nil
                             },
+                            landAtEnd: landAtEnd,
                             turn: turn)
         if spread.resampledPages != nil { updatePrefetchDepth(book: book, images: readerView.images) }
         // スマートズーム直後の再デコード(キャップ上昇)では setPages が
@@ -3647,21 +3650,28 @@ final class ReaderWindowController: NSWindowController {
     /// PrevPageMode=1 ならページ末尾から表示する(仕様書 §6.1)
     func showPrevious(landAtEnd: Bool = false) {
         guard let book else { return }
-        Task {
-            let result = await book.movePrevious()
-            guard book === self.book else { return }
-            switch result {
-            case .moved:
-                pendingTurnForward = false
-                await refreshDisplay()
-                if landAtEnd, book === self.book, settings.prevPageMode == 1 {
-                    readerView.scrollToEnd()
-                }
-            case .hitStart:
-                handleStartOfBook()
-            case .hitEnd, .superseded:
-                break
+        Task { await showPrevious(in: book, landAtEnd: landAtEnd) }
+    }
+
+    /// showPrevious の本体。移動先の表示を終えてから戻る(テストは、めくり効果の層が片付く前にここで調べる)
+    func showPrevious(in book: Book, landAtEnd: Bool) async {
+        let result = await book.movePrevious()
+        guard book === self.book else { return }
+        switch result {
+        case .moved:
+            pendingTurnForward = false
+            let landAtEnd = landAtEnd && settings.prevPageMode == 1
+            let destination = book.navigationCheckpoint
+            await refreshDisplay(landAtEnd: landAtEnd)
+            // 着地は setPages が済ませている。その後の処理が動かした位置を末尾へ戻すためにもう一度揃えるが、
+            // 読み込みを待つ間に別のページへ移っていたら、そのページには触れない
+            if landAtEnd, book === self.book, book.isAtNavigationCheckpoint(destination) {
+                readerView.scrollToEnd()
             }
+        case .hitStart:
+            handleStartOfBook()
+        case .hitEnd, .superseded:
+            break
         }
     }
 
