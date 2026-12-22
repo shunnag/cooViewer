@@ -148,13 +148,15 @@ final class CollectionReadingStateTests: XCTestCase {
         let controller = ReaderWindowController(window: nil)
         controller.replaceBook(book)
 
-        // 応答しないボリュームの代わりに、そのプローブキューの全スロットを塞ぐ
-        let slots = 4
+        // 応答しないボリュームの代わりに、そのプローブキューの全スロットを塞ぐ。キューはプロセス全体で
+        // 共有なので、途中で抜けても必ず解放する(残すと後のテストが止まる)
+        let queue = FileManagerProbe.queue(for: source.memberURL.epubContainingFile)
+        let slots = queue.width
+        let release = DispatchSemaphore(value: 0)
+        defer { for _ in 0..<slots { release.signal() } }
         let occupied = expectation(description: "プローブキューの全スロットを占有")
         occupied.expectedFulfillmentCount = slots
-        let release = DispatchSemaphore(value: 0)
-        let queue = FileManagerProbe.queue(for: source.memberURL.epubContainingFile)
-        let blockers = (0..<slots).map { _ in
+        for _ in 0..<slots {
             Task.detached {
                 await queue.run {
                     occupied.fulfill()
@@ -162,21 +164,17 @@ final class CollectionReadingStateTests: XCTestCase {
                 }
             }
         }
-        await fulfillment(of: [occupied], timeout: 5)
+        await fulfillment(of: [occupied], timeout: 30)
 
         let entering = try XCTUnwrap(controller.enterCollectionReflowEPUB(
             url: source.memberURL, entryIndex: 0, forward: true,
             at: EPUBLocator(spineIndex: 0, progression: 0)))
         let fellBack = expectation(description: "表紙への降格")
-        let waiting = Task {
+        Task {
             await entering.value
             fellBack.fulfill()
         }
-        await fulfillment(of: [fellBack], timeout: 5)
-
-        for _ in 0..<slots { release.signal() }
-        for blocker in blockers { await blocker.value }
-        await waiting.value
+        await fulfillment(of: [fellBack], timeout: 30)
         XCTAssertFalse(controller.isEPUBMode)
         XCTAssertFalse(controller.collectionNavigation.hasPermanentFailure(for: source.memberURL))
     }

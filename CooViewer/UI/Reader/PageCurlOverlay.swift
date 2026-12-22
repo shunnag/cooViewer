@@ -57,8 +57,10 @@ enum PageCurlOverlay {
     /// 出るヘアライン(横線/縦線)を隠す
     static let patchOverlap: CGFloat = 1.2
 
+    #if DEBUG
     /// 検証用: 裏面のために画面全体の画像を反転し直した回数
     private(set) static var mirrorPassCount = 0
+    #endif
 
     // MARK: - 構築
 
@@ -389,7 +391,9 @@ enum PageCurlOverlay {
     /// 反転して見えるため、あらかじめ反転した複製を渡して正像に戻す
     /// (向きは PageCurlRenderTests の実描画比較で担保)
     private static func mirrored(_ image: CGImage) -> CGImage? {
+        #if DEBUG
         mirrorPassCount += 1
+        #endif
         guard let context = CGContext(
             data: nil, width: image.width, height: image.height,
             bitsPerComponent: 8, bytesPerRow: 0,

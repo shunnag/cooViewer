@@ -91,10 +91,14 @@ final class ThumbnailOverlayModel: ObservableObject {
     private var unreadableVolumeIndices: Set<Int> = []
     private var cachedKnownLargePages: (key: KnownLargeKey, pages: Set<Int>)?
     private var cachedLayout: (key: LayoutCacheKey, layout: ThumbnailGridLayout)?
+    #if DEBUG
     /// 検証用: グリッド構成を組んだ回数(サムネイルが 1 枚届くたびに全ページぶん組み直していないかの確認)
     private(set) var layoutBuildCount = 0
-    /// 検証用: 一覧のセルの body を評価した回数(更新のたびに全セルを作り直していないかの確認)
+    /// 検証用: 一覧のセルの body を評価した回数(更新のたびに全セルを作り直していないかの確認)。
+    /// body の中で増やしても次の更新は起きない: このモデルは ObservableObject なので、SwiftUI が見るのは
+    /// objectWillChange だけで、@Published を付けない変数の変更はそれを送らない(Observation も使っていない)
     var cellBodyCount = 0
+    #endif
 
     private var currentKnownLargeKey: KnownLargeKey {
         KnownLargeKey(
@@ -199,7 +203,9 @@ final class ThumbnailOverlayModel: ObservableObject {
             columns: grid.columns,
             knownLargePages: largePages)
         cachedLayout = (key, built)
+        #if DEBUG
         layoutBuildCount += 1
+        #endif
         return built
     }
 

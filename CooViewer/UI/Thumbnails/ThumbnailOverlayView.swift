@@ -222,7 +222,9 @@ private struct ThumbnailCell: View {
     let model: ThumbnailOverlayModel
 
     var body: some View {
+        #if DEBUG
         let _ = (model.cellBodyCount += 1)
+        #endif
         // 番号ラベルまで含めたセル全体を 1 つの当たり判定にする(穴を作らない)。
         // Button ではなく「押した瞬間に確定」のジェスチャを使う: サムネイル
         // 読み込み中は見開きペアの判明でセル組みが流動し(§4.8 mangaMode の
