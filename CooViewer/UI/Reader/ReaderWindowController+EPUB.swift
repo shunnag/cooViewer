@@ -282,7 +282,7 @@ extension ReaderWindowController: EPUBReaderViewDelegate {
         plannedEPUBSettings(EPUBSettingsFingerprint(settings))
     }
 
-    private func plannedEPUBSettings(_ settings: EPUBSettingsFingerprint) -> EPUBReaderSettings {
+    func plannedEPUBSettings(_ settings: EPUBSettingsFingerprint) -> EPUBReaderSettings {
         var planned = currentEPUBReaderSettings(settings)
         if let epubView {
             planned.columnMode = epubView.settings.columnMode

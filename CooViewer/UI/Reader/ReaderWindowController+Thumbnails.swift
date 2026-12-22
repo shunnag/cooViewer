@@ -154,9 +154,11 @@ extension ReaderWindowController {
             NSSound.beep()
             return
         }
+        // 設定の反映でも開き直すので、変更の有無を比べる値からだけ読む(applySettings)
+        let settings = EPUBSettingsFingerprint(self.settings)
         let currentMetricsKey = EPUBScreenMetrics(
             viewportSize: window?.contentView?.bounds.size ?? .zero,
-            settings: plannedEPUBSettings())
+            settings: plannedEPUBSettings(settings))
             .applyingRenditionSpread(epubPublication.metadata.rendition.spread)
             .cacheKey
         // 旧版面の census はセル位置にも使わない。新しい実測が届くまでは
@@ -205,12 +207,12 @@ extension ReaderWindowController {
             path: epubBookURL.path,
             totalPages: counts.reduce(0, +),
             pagesPerScreen: epubView.plannedPagesPerScreen,
-            fontScale: settings.epubFontScale,
-            pageMargins: settings.epubPageMargins,
-            defaultFont: settings.epubDefaultFont,
+            fontScale: settings.fontScale,
+            pageMargins: settings.pageMargins,
+            defaultFont: settings.defaultFontFamily,
             metricsKey: currentMetricsKey,
             isDark: isDarkWindowAppearance,
-            forcesReadableColors: settings.epubForceReadableColors)
+            forcesReadableColors: settings.forcesReadableColors)
         snapshot.currentIndex = currentScreen
         snapshot.displayedIndices = [currentScreen]
         snapshot.readsFromLeft = epubInputReadsFromLeft
@@ -230,7 +232,7 @@ extension ReaderWindowController {
         let windowIsDark = window?.effectiveAppearance
             .bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         return EPUBThumbnailCacheKey.effectiveIsDark(
-            theme: settings.epubTheme, windowIsDark: windowIsDark)
+            theme: EPUBSettingsFingerprint(settings).theme, windowIsDark: windowIsDark)
     }
 
     /// 合本内の代理ページの census を集め、揃ったら展開一覧へ差し替える。
@@ -273,9 +275,10 @@ extension ReaderWindowController {
     /// 収集の Task を作る前に呼ぶ。待つ間に版面や配色が変わっても、census と
     /// セルのキャッシュキーを同じ条件に揃えるため(cooViewer-oxr.64 / cooViewer-oxr.63)
     private func captureCollectionCensusInputs(entries: [PageEntry]) -> CollectionCensusInputs {
+        let settings = EPUBSettingsFingerprint(self.settings)
         let metrics = EPUBScreenMetrics(
             viewportSize: window?.contentView?.bounds.size ?? .zero,
-            settings: plannedEPUBSettings())
+            settings: plannedEPUBSettings(settings))
         let openMetricsKey = epubPublication.map {
             metrics.applyingRenditionSpread(
                 $0.metadata.rendition.spread).cacheKey
@@ -286,7 +289,7 @@ extension ReaderWindowController {
             },
             metrics: metrics, openSeed: openBookCensusSeed(for: openMetricsKey),
             isDark: isDarkWindowAppearance,
-            forcesReadableColors: settings.epubForceReadableColors)
+            forcesReadableColors: settings.forcesReadableColors)
     }
 
     /// 開いている本の実測を流用し、残りの巻だけを測る。開けない巻は飛ばす。

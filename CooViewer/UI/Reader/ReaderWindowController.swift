@@ -2981,7 +2981,7 @@ final class ReaderWindowController: NSWindowController {
             // 先読み処理中の薄い進行表示(タスク終了時に必ず対で消す)
             self.setPrefetchIndicator(true)
             defer { self.setPrefetchIndicator(false) }
-            let useMetalFX = self.settings.interpolation == .high
+            let useMetalFX = ReaderSettingsSnapshot.Display(self.settings).interpolation == .high
             // ページ数の予算は最初のスプレッドの表示サイズが判明した時点で確定する
             var pageLimit = maxPages
             var limitComputed = false
