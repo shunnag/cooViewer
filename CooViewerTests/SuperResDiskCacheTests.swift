@@ -201,6 +201,22 @@ final class SuperResDiskCacheTests: XCTestCase {
         }
     }
 
+    /// 件数とサイズは同じ .heic の集合から数え、移行印や書きかけの一時ファイルを含めない
+    func testDiskCacheStatsCountOnlyFinishedImages() throws {
+        let root = try TestFixtures.makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        XCTAssertTrue(MLSuperResolver.prepareDiskCache(at: root))
+        for (name, size) in [("a.heic", 3), ("b.heic", 5), (".x.tmp", 100), ("note.txt", 100)] {
+            try Data(count: size).write(to: root.appendingPathComponent(name))
+        }
+        let stats = MLSuperResolver.diskCacheStats(at: root)
+        XCTAssertEqual(stats.count, 2)
+        XCTAssertEqual(stats.bytes, 8)
+        let missing = MLSuperResolver.diskCacheStats(at: root.appendingPathComponent("missing"))
+        XCTAssertEqual(missing.count, 0)
+        XCTAssertEqual(missing.bytes, 0)
+    }
+
     func testDecodeCapUsesTwiceDisplayEdgeWithoutChangingCacheKey() {
         XCTAssertEqual(MLSuperResolver.decodeCap(for: CGSize(width: 350.25, height: 200)), 701)
         XCTAssertNil(MLSuperResolver.decodeCap(for: nil))
