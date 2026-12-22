@@ -27,6 +27,9 @@ actor ArchiveSpoolWorker {
     init(archive: sending any ArchiveEngine) { self.archive = archive }
     init(adopting handoff: ArchiveEngineHandoff) { archive = handoff.take() }
 
+    /// 封印と書き込みの直前で止め、その間の本の応答をテストで決定的に確かめる(cooViewer-b4xr.9)。
+    @TaskLocal static var testingBeforeStore: (@Sendable () -> Void)?
+
     func extract(_ index: Int32, key: SymmetricKey?, to fileURL: URL,
                  byteLimit: Int64 = .max, pool: NestedArchiveSpoolPool? = nil) -> SpoolOutcome {
         guard !Task.isCancelled else { return .failed }
@@ -36,6 +39,7 @@ actor ArchiveSpoolWorker {
 
     nonisolated static func store(_ plain: Data, key: SymmetricKey?, to fileURL: URL,
                                  byteLimit: Int64, pool: NestedArchiveSpoolPool? = nil) -> SpoolOutcome {
+        testingBeforeStore?()
         guard !Task.isCancelled else { return .failed }
         let data: Data
         if let key {

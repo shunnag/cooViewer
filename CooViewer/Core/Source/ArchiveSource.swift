@@ -189,6 +189,9 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
     var spoolDirectoryForTesting: URL? { spoolDirectory }
     var nestedArchivesForTesting: [ArchiveSource] { children.compactMap { $0 as? ArchiveSource } }
     private var recentRawData: [(id: Int, data: Data)] = []
+    /// 主書庫で読み終え、actor の外で書き込んでいるページ。読み取りの間に並んだ同じページの要求は書き込みの
+    /// 完了より先に届くため、これで応えないと低速媒体や solid の先頭からもう一度読んでしまう(cooViewer-b4xr.9)。
+    private var pageBeingSpooled: (id: Int, data: Data)?
     private var primaryHasDecodedState = false
     private var isBuilding = false
 
@@ -1825,7 +1828,13 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
                         let outcome = await worker.extract(Int32(id), key: key, to: file, byteLimit: remaining, pool: pool)
                         guard await self?.didSpool(id, outcome: outcome, generation: generation, directory: file.deletingLastPathComponent()) == true else { break spoolLoop }
                     case .primary:
-                        guard await self?.spoolPrimary(id, generation: generation) == true else { break spoolLoop }
+                        // 読み取りと復号は主書庫を所有する actor の上で行い、封印と書き込みは外で行う(cooViewer-b4xr.9)。
+                        guard let read = await self?.readPrimaryForSpool(id, generation: generation) else { break spoolLoop }
+                        let outcome = if let data = read.data {
+                            ArchiveSpoolWorker.store(data, key: read.key, to: read.fileURL,
+                                                     byteLimit: read.remaining, pool: pool)
+                        } else { SpoolOutcome.skipped }
+                        guard await self?.didSpool(id, outcome: outcome, generation: generation, directory: read.fileURL.deletingLastPathComponent()) == true else { break spoolLoop }
                     }
                     await Task.yield()
                 }
@@ -1858,7 +1867,7 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         } else {
             spoolWorker = nil
             spoolWorkerCursor = nil
-            // 並列モード(perEntry / byGroup)は余計な reopen をせず spoolPrimary で進める。
+            // 並列モード(perEntry / byGroup)は余計な reopen をせず、主書庫で読んで進める。
             if case .serial = parallelMode, let engine = archive.reopened() {
                 if let primaryCursor, primaryCursor > 0 {
                     // 位置付きの実体を移し、主 actor には独立した新しい実体だけを残す。
@@ -2010,18 +2019,27 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         return nil
     }
 
-    private func spoolPrimary(_ id: Int, generation: UUID) -> Bool {
-        guard generation == spoolGeneration, !Task.isCancelled, let directory = spoolDirectory else { return false }
-        let outcome: SpoolOutcome
-        if let data = primaryContents(ofEntry: Int32(id)) {
-            outcome = ArchiveSpoolWorker.store(data, key: spoolEncrypted ? spoolKey : nil,
-                to: directory.appendingPathComponent(String(id), isDirectory: false),
-                byteLimit: spoolRemaining, pool: nestedSpoolPool)
-        } else { outcome = .skipped }
-        return didSpool(id, outcome: outcome, generation: generation, directory: directory)
+    /// 主書庫で読んだ 1 エントリと、actor の外でそれを書くのに要る値。data が nil なら展開できなかった。
+    private struct PrimarySpoolRead: Sendable {
+        let data: Data?
+        let key: SymmetricKey?
+        let fileURL: URL
+        let remaining: Int64
+    }
+
+    /// 主書庫の復号位置は actor が所有するため、読み取りと復号の間は従来どおり actor を占有する。
+    /// 続く封印と書き込みの間だけ表示の要求に応えられる(設計書 §5、cooViewer-b4xr.9)。
+    private func readPrimaryForSpool(_ id: Int, generation: UUID) -> PrimarySpoolRead? {
+        guard generation == spoolGeneration, !Task.isCancelled, let directory = spoolDirectory else { return nil }
+        let data = primaryContents(ofEntry: Int32(id))
+        pageBeingSpooled = data.map { (id, $0) }
+        return PrimarySpoolRead(data: data, key: spoolEncrypted ? spoolKey : nil,
+                                fileURL: directory.appendingPathComponent(String(id), isDirectory: false),
+                                remaining: spoolRemaining)
     }
 
     private func didSpool(_ id: Int, outcome: SpoolOutcome, generation: UUID, directory: URL) -> Bool {
+        if pageBeingSpooled?.id == id { pageBeingSpooled = nil }
         // pause と atomic write 完了が競争しても、同じディレクトリの実バイトを台帳から落とさない。
         // discard 後の古い結果だけは、新しいスプールへ書き戻さない(設計書 §5)。
         guard directory == spoolDirectory else { return false }
@@ -2101,6 +2119,7 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         collectionDemand = nil
         spooledBytes = 0
         spoolReservation.withLock { $0.bytes = 0; $0.finished = false }
+        pageBeingSpooled = nil
         recentRawData.removeAll()
         spoolState = .idle
         // 取消し直前の atomic write も終わってからディレクトリを消す(設計書 §5)。
@@ -2270,6 +2289,7 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
     }
 
     private func spooledData(for id: Int) -> Data? {
+        if let pageBeingSpooled, pageBeingSpooled.id == id { return pageBeingSpooled.data }
         guard spooledIDs.contains(id), let directory = spoolDirectory else { return nil }
         // スプールファイルは書き切り後は不変(アプリ所有)なのでマップ読みが安全。
         // 大きなページのコピーを 1 回分省く

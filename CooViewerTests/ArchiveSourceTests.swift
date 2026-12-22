@@ -1714,6 +1714,84 @@ final class ArchiveSourceTests: XCTestCase {
         }
     }
 
+    /// 主展開のスプールは、封印と書き込みの間 actor を占有しない(設計書 §5、cooViewer-b4xr.9)。
+    /// 書き込み中のページは読み終えたデータで応え、低速媒体や solid の先頭から読み直さない。
+    func testPrimarySpoolWriteLeavesActorResponsiveAndServesThePageBeingWritten() async throws {
+        let modes: [(String, [Int32])] = [("perEntry", [-1, -1]), ("byGroup", [0, 0, 1, 1]), ("serial", [0, 0])]
+        for (mode, groups) in modes {
+            let probe = SpoolEngineProbe(canReopen: false)
+            let source = try Self.spoolSource(groups: groups, probe: probe)
+            let granularity = await source.parallelGranularityForTesting
+            XCTAssertEqual(granularity, mode)
+            let pages = try await source.entries()
+            let writing = expectation(description: "最初の書き込みの直前で止める: \(mode)")
+            let answered = expectation(description: "書き込み中も actor が応える: \(mode)")
+            let served = expectation(description: "書き込み中のページを返す: \(mode)")
+            let release = DispatchSemaphore(value: 0)
+            defer { release.signal() }
+            let first = OSAllocatedUnfairLock(initialState: true)
+            await ArchiveSpoolWorker.$testingBeforeStore.withValue({
+                guard first.withLock({ defer { $0 = false }; return $0 }) else { return }
+                writing.fulfill()
+                _ = release.wait(timeout: .now() + 10)
+            }) { _ = await source.beginSpooling(sizeLimit: 1 << 30) }
+            await fulfillment(of: [writing], timeout: 3)
+            let stats = Task {
+                let stats = await source.spoolStats()
+                answered.fulfill()
+                return stats
+            }
+            let page = Task {
+                let data = await source.imageData(for: pages[0])
+                served.fulfill()
+                return data
+            }
+            await fulfillment(of: [answered, served], timeout: 3)
+            XCTAssertEqual(probe.state.withLock { $0.primaryReads }, [0], "書き込み中のページを読み直さない: \(mode)")
+            release.signal()
+            let during = await stats.value
+            XCTAssertEqual(during.spooled, 0, mode)
+            XCTAssertTrue(during.active, mode)
+            let data = await page.value
+            XCTAssertEqual(data, probe.data, mode)
+            await source.waitForSpoolCompletion()
+            let final = await source.spoolStats()
+            XCTAssertEqual(final.spooled, groups.count, mode)
+            XCTAssertEqual(probe.state.withLock { $0.primaryReads }, groups.indices.map { Int32($0) }, mode)
+        }
+    }
+
+    /// 書き込み中に破棄した結果は台帳にもメモリにも残さない。
+    func testDiscardDuringPrimarySpoolWriteDropsThePage() async throws {
+        let probe = SpoolEngineProbe()
+        let source = try Self.spoolSource(groups: [-1, -1], probe: probe)
+        let pages = try await source.entries()
+        let writing = expectation(description: "最初の書き込みの直前で止める")
+        writing.assertForOverFulfill = false
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        await ArchiveSpoolWorker.$testingBeforeStore.withValue({
+            writing.fulfill()
+            _ = release.wait(timeout: .now() + 10)
+        }) { _ = await source.beginSpooling(sizeLimit: 1 << 30) }
+        await fulfillment(of: [writing], timeout: 3)
+        let assigned = await source.spoolDirectoryForTesting
+        let directory = try XCTUnwrap(assigned)
+        let discard = Task { await source.discardSpool() }
+        let deadline = ContinuousClock.now + .seconds(3)
+        while await source.spoolDirectoryForTesting != nil, ContinuousClock.now < deadline { await Task.yield() }
+        let detached = await source.spoolDirectoryForTesting
+        XCTAssertNil(detached, "書き込みを待たずに破棄を受け付ける")
+        release.signal()
+        await discard.value
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
+        let stats = await source.spoolStats()
+        XCTAssertEqual(stats, .init(spooled: 0, total: 2, bytes: 0, active: false, paused: false))
+        let data = await source.imageData(for: pages[0])
+        XCTAssertEqual(data, probe.data)
+        XCTAssertEqual(probe.state.withLock { $0.primaryReads }, [0, 0], "破棄した本の控えを返さない")
+    }
+
     func testAbandoningAssemblyCancelsSpoolAndReleasesEngine() async throws {
         let started = expectation(description: "取消し前のスプールを開始")
         let release = DispatchSemaphore(value: 0)
