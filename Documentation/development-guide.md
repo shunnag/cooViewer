@@ -103,7 +103,7 @@ build/Debug/cooViewer.app/Contents/MacOS/cooViewer \
 | 引数 | 内容 |
 |---|---|
 | `--open <path>` | 指定の本を開く(`--at-page <1 始まり>` で開始ページ指定。リフロー EPUB では spine 項目の指定になる) |
-| `--engine <name>` | スクリプト互換のため受理する。`kaitokit` はこの起動だけに適用し、旧 `xadmaster` を含む未知値は os_log の warning を出して無視する。defaults の設定値は変更しない |
+| `--engine <name>` | スクリプト互換のため受理する。書庫エンジンは KaitoKit だけなので、指定しても何も切り替わらない。旧 `xadmaster` を含む未知の名前では os_log の warning を出す。defaults の設定値は変更しない |
 | `--audit-archives <folder>` | フォルダ以下の書庫を GUI なしで直列監査し、TSV を stdout へ出す。全件成功なら終了コード 0、失敗があれば 1 |
 | `--audit-output <tsv>` | 書庫ごとの KaitoKit 監査結果を指定ファイルへ保存 |
 | `--audit-entries <tsv>` | エントリ単位の名前・サイズ・SHA-256 を別 TSV へ保存 |
@@ -575,7 +575,7 @@ StuffIt 統合時(2026-09-13)の旧エンジンとの比較記録は
 | path を含む診断ログ | `privacy: .public` を付けず、os_log の既定 private を使う。in-process の診断記録は維持する |
 | 自動更新が来ない | appcast.xml の `length=` 不一致・資産名が `cooViewer-<ver>.zip` でない |
 | xcstrings が巨大 diff | 再シリアライズしてしまった。テキストブロック挿入だけに戻す |
-| 設定変更が反映されない | defaults キー名の相違か、applySettings の反映点が未実装 |
+| 設定変更が反映されない | defaults キー名の相違か、applySettings の反映点が未実装か、`ReaderSettingsSnapshot` に項目が無い(控えが前回と等しいと適用を省く。設計書 §7.5) |
 | 検証実行後に挙動が変 | 引数ドメインの `-キー 値` 上書きが persistent に混ざった可能性。該当キーを確認 |
 | 見開きの区切りが動かない | ペア判定は現在位置から局所的(仕様書 §4.2)。設定切替時は Book.reanchorToLeadingPartition を通す |
 | 網かけの表示を入れても変わらないページがある | 素通しの条件(色・辺 128 px 未満・画素数の上限・縦横比 0.5〜1.6 の外・EXIF の向き・透明・形式)か、処理の対象外(PDF・サムネイル・原寸表示パネル(View Original)・WebKit でラスタライズする EPUB のページ)。アクティビティ窓の「網かけの表示」の節か `--dump-print-appearance-stats` の `pages.passedThrough` で理由ごとの数を見る。検出ピークが 1 タイルで 512 個を超えた場合はそのタイルのピークをすべて捨て、ページ全体の総数がタイル数 × 128 個を超えた場合はそのページを処理せず素通しにする(cooViewer-nvib.6・cooViewer-yu91。この素通しは理由別の数ではなく、断ったページ(`refusedPages`)に数える)。粗い網点・線・文字は設計どおり残る(設計書 §5) |
