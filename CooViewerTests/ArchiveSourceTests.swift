@@ -1792,6 +1792,66 @@ final class ArchiveSourceTests: XCTestCase {
         XCTAssertEqual(probe.state.withLock { $0.primaryReads }, [0, 0], "破棄した本の控えを返さない")
     }
 
+    /// 書き終えた後の一時停止は、そのページを台帳に残してメモリの控えだけを手放す(設計書 §5、cooViewer-b4xr.9)。
+    func testPauseAfterPrimarySpoolWriteKeepsTheFileAndDropsTheMemoryCopy() async throws {
+        let probe = SpoolEngineProbe()
+        let source = try Self.spoolSource(groups: [-1, -1], probe: probe)
+        let pages = try await source.entries()
+        let writing = expectation(description: "最初の書き込みの直前で止める")
+        writing.assertForOverFulfill = false
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        await ArchiveSpoolWorker.$testingBeforeStore.withValue({
+            writing.fulfill()
+            _ = release.wait(timeout: .now() + 10)
+        }) { _ = await source.beginSpooling(sizeLimit: 1 << 30) }
+        await fulfillment(of: [writing], timeout: 3)
+        let assigned = await source.spoolDirectoryForTesting
+        let file = try XCTUnwrap(assigned).appendingPathComponent("0")
+        let written = await source.pauseOnceWritten(file, resuming: release)
+        XCTAssertTrue(written)
+        await source.waitForSpoolCompletion()
+        let stats = await source.spoolStats()
+        XCTAssertEqual(stats, .init(spooled: 1, total: 2, bytes: Int64(probe.data.count), active: false, paused: true))
+        XCTAssertEqual(source.reservedSpoolBytes, Int64(probe.data.count))
+        // ファイルだけを差し替え、控えではなく保存済みのファイルから返ることを見る。
+        let replaced = Data("保存済み".utf8)
+        try replaced.write(to: file)
+        let data = await source.imageData(for: pages[0])
+        XCTAssertEqual(data, replaced)
+        XCTAssertEqual(probe.state.withLock { $0.primaryReads }, [0])
+    }
+
+    /// 書き込みに失敗したページは、台帳・メモリの控え・共有予算のどれにも残さない。
+    func testFailedPrimarySpoolWriteLeavesNoRecordAndReturnsItsBudget() async throws {
+        let probe = SpoolEngineProbe()
+        let pool = NestedArchiveSpoolPool()
+        pool.configure(limit: 1 << 20)
+        let source = try Self.spoolSource(groups: [-1, -1], probe: probe, pool: pool)
+        let pages = try await source.entries()
+        let writing = expectation(description: "最初の書き込みの直前で止める")
+        writing.assertForOverFulfill = false
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        await ArchiveSpoolWorker.$testingBeforeStore.withValue({
+            writing.fulfill()
+            _ = release.wait(timeout: .now() + 10)
+        }) { _ = await source.beginSpooling(sizeLimit: 1 << 30) }
+        await fulfillment(of: [writing], timeout: 3)
+        let assigned = await source.spoolDirectoryForTesting
+        // 書き込み先を消し、atomic write を必ず失敗させる。
+        try FileManager.default.removeItem(at: XCTUnwrap(assigned))
+        release.signal()
+        await source.waitForSpoolCompletion()
+        let stats = await source.spoolStats()
+        XCTAssertEqual(stats, .init(spooled: 0, total: 2, bytes: 0, active: false, paused: true))
+        XCTAssertEqual(source.reservedSpoolBytes, 0)
+        XCTAssertEqual(pool.available, 1 << 20)
+        let data = await source.imageData(for: pages[0])
+        XCTAssertEqual(data, probe.data)
+        XCTAssertEqual(probe.state.withLock { $0.primaryReads }, [0, 0], "控えが残っていれば読み直さない")
+    }
+
     func testAbandoningAssemblyCancelsSpoolAndReleasesEngine() async throws {
         let started = expectation(description: "取消し前のスプールを開始")
         let release = DispatchSemaphore(value: 0)
@@ -1852,13 +1912,14 @@ final class ArchiveSourceTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
     }
 
-    private static func spoolSource(groups: [Int32], probe: SpoolEngineProbe, sensitive: Bool = false) throws -> ArchiveSource {
+    private static func spoolSource(groups: [Int32], probe: SpoolEngineProbe, sensitive: Bool = false,
+                                    pool: NestedArchiveSpoolPool? = nil) throws -> ArchiveSource {
         let factory = ArchiveEngineFactory(
             openFile: { _, _ in SpoolTestArchiveEngine(groups: groups, probe: probe) },
             openData: { _, _ in SpoolTestArchiveEngine(groups: groups, probe: probe) })
         return try ArchiveSource(data: Data([0]), name: "spool.7z", nestingDepth: 0,
                                  unlocker: NestedUnlocker(), persistenceKey: .file(path: "/spool.7z"),
-                                 sensitive: sensitive, engineFactory: factory)
+                                 sensitive: sensitive, engineFactory: factory, nestedSpoolPool: pool)
     }
 
     func testNeverPolicyFirstDisplayCreatesNoSpoolDirectories() async throws {
@@ -2696,6 +2757,18 @@ private extension ArchiveSource {
     func holdForPageReturnTest(entered: XCTestExpectation, release: DispatchSemaphore) -> Bool {
         entered.fulfill()
         return release.wait(timeout: .now() + 10) == .success
+    }
+
+    /// 書き込みの完了から結果の登録までの隙間に一時停止を入れる。登録は actor を待つため、塞いだまま進めれば順序は必ずこうなる。
+    func pauseOnceWritten(_ file: URL, resuming writer: DispatchSemaphore) -> Bool {
+        writer.signal()
+        let deadline = ContinuousClock.now + .seconds(10)
+        while !FileManager.default.fileExists(atPath: file.path) {
+            guard ContinuousClock.now < deadline else { return false }
+            sched_yield()
+        }
+        pauseSpooling()
+        return true
     }
 
     /// 開始直後の観測を同じ actor 呼出し内で行い、短い ZIP の完了競合を避ける。
