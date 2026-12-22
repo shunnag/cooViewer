@@ -1586,17 +1586,7 @@ final class ReaderWindowController: NSWindowController {
             guard generation == openGeneration else { return }
 
             // 統合ソースの組み立て(全書庫の一覧取得)の進捗を HUD へ流す
-            await source.setAssemblyProgressHandler { [weak self] done, total in
-                Task { @MainActor [weak self] in
-                    self?.noteOpeningProgress(generation: generation,
-                                              done: done, total: total)
-                }
-            }
-            await source.setAssemblyRetryHandler { [weak self] path in
-                Task { @MainActor [weak self] in
-                    self?.noteOpeningRetry(generation: generation, relativePath: path)
-                }
-            }
+            await bindAssemblyHandlers(source: source, generation: generation)
             guard generation == openGeneration else { return }
 
             let returningPartial = collectionNavigation.returnPending
@@ -1608,12 +1598,7 @@ final class ReaderWindowController: NSWindowController {
             dismissEPUBMode()  // EPUB モード中なら位置を保存して画像表示へ戻す
 
             // 初表示が準備を開始できるので、組み立て前に実プロファイルと設定を確定する(設計書 §5)。
-            let preOpenSpoolLimit = settings.archiveSpoolSizeLimit
-            let preOpenAdaptive = settings.adaptiveMediaTuning
-            let initialMedia = await mediaResolution(for: bookURL, allowBenchmark: false)
-            let realProfile = initialMedia.profile
-            await source.configureSpooling(sizeLimit: preOpenSpoolLimit)
-            await source.applyMediaProfile(realProfile)
+            let mediaSetup = await configureMedia(of: source, at: bookURL)
             guard generation == openGeneration, !Task.isCancelled else { return }
             if let collection = source as? NestedFolderSource,
                !isThumbnailOverlayVisible, failedOpen == nil, window?.attachedSheet == nil,
@@ -1693,7 +1678,7 @@ final class ReaderWindowController: NSWindowController {
                 useLayoutHints: settings.useComicInfoLayoutHints)
             book.singleSetting = settings.singleSetting
             book.coverSingleFirst = settings.spreadCoverSingle
-            book.mediaProfile = realProfile
+            book.mediaProfile = mediaSetup.profile
             applyAdvancedSettings(to: book)
             // comicInfo/loadComicInfoState/applyMediaProfile の await を跨いだ間に
             // 新しいオープンが始まっていたら、ここで自己状態を commit しない
@@ -1750,31 +1735,15 @@ final class ReaderWindowController: NSWindowController {
             preparedNextEPUB = nil
             replaceBook(book, persistence: persistence)
             if !returningToCollection { applyBookWindowSize() }
-            // オープン前に実際に適用したスプール設定を刻印し、オープン中に設定が変わっていれば即座に追従する(cooViewer-lskj)。
-            appliedSpoolSettings = (ObjectIdentifier(book), preOpenSpoolLimit, realProfile.spoolOverride, preOpenAdaptive)
-            applySpoolSettings(to: book)
-            if book.isPartial, var retained = returningPartial {
-                retained.placeholder = book
-                retained.partialState = PartialBookState(entries: book.entries, sortMode: book.sortMode,
-                                                        readMode: book.readMode)
-                failedOpen = retained
-                observeOpenFailure(generation: generation)
+            commitAdoptedBook(book, mediaSetup: mediaSetup, encrypted: hasProtectedContent, title: bookTitle)
+            if book.isPartial, let returningPartial {
+                retainPartialRecovery(returningPartial, for: book, generation: generation)
             }
-            loadedAnimationFrameCaps.removeAll()
-            currentBookIsEncrypted = hasProtectedContent
-            readerView.superResDiskCacheEncrypted = hasProtectedContent
             if atLastPage { collectionNavigation.arrivalForward = false }
-            if !book.isSyntheticPreview { history.noteOpened(path: book.source.url.path) }
-            window?.title = bookTitle + book.incompleteSuffix
-            lockedBookReason = nil
-            statusLabel.isHidden = true
-            failureButtons.isHidden = true
-            updateIndicatorVisibility()
             await refreshDisplay()
             guard generation == openGeneration else { return }  // refreshDisplay 後の UI 変異を守る
 
-            if initialMedia.needsBenchmark { applySpoolSettings(to: book, refineProfile: true) }
-            startBackgroundPreparation(for: book, generation: generation)
+            startBackgroundPreparation(for: book, mediaSetup: mediaSetup, generation: generation)
             // サムネイル表示中に本が切り替わったら一覧も新しい本で組み直す。
             // 非表示中はスナップショットを空にして旧本のソース保持を解く
             // (書庫のスプール/ネスト展開の一時ファイル回収のため)
@@ -1895,10 +1864,7 @@ final class ReaderWindowController: NSWindowController {
         preparedNextEPUB = nil
         hideThumbnailOverlay()
         thumbnailOverlayModel.clear()
-        lockedBookReason = nil
-        statusLabel.isHidden = true
-        failureButtons.isHidden = true
-        updateIndicatorVisibility()
+        clearBookStatusMessage()
     }
 
     /// 開けなかった本(パスワードのキャンセル/試行超過)を「現在の本」として
@@ -2179,10 +2145,7 @@ final class ReaderWindowController: NSWindowController {
         partial.goTo(index: 1)
         replaceBook(partial)
         window?.title = partial.displayName + partial.incompleteSuffix
-        lockedBookReason = nil
-        statusLabel.isHidden = true
-        failureButtons.isHidden = true
-        updateIndicatorVisibility()
+        clearBookStatusMessage()
         await refreshDisplay()
     }
 
@@ -3526,6 +3489,14 @@ final class ReaderWindowController: NSWindowController {
         }
     }
 
+    /// 開けなかった本の理由と操作を畳み、ページ番号とページバーの表示へ戻す。
+    private func clearBookStatusMessage() {
+        lockedBookReason = nil
+        statusLabel.isHidden = true
+        failureButtons.isHidden = true
+        updateIndicatorVisibility()
+    }
+
     /// ページのない本(空/開けなかった)の理由と操作案内を中央に表示する
     func showBookStatusMessage(_ reason: String) {
         let text = reason + "\n" + String(localized: "Turn the page or use Next Book to continue.")
@@ -4134,6 +4105,7 @@ extension ReaderWindowController {
             do {
                 await bindAssemblyHandlers(source: failed.source, generation: generation)
                 guard generation == openGeneration, !Task.isCancelled else { return }
+                // 切断中のボリュームでは媒体の判定に時間がかかり得るため、変わった上限は判定を待たずに渡す(設計書 §5、§7.3)。
                 await failed.source.configureSpooling(sizeLimit: settings.archiveSpoolSizeLimit)
                 await failed.source.applyMediaProfile(await mediaResolution(for: failed.source.url, allowBenchmark: false).profile)
                 guard generation == openGeneration, !Task.isCancelled else { return }
@@ -4155,7 +4127,9 @@ extension ReaderWindowController {
         }
     }
 
-    private func startBackgroundPreparation(for book: Book, generation: Int) {
+    /// 採用した本の初表示が済んでから呼ぶ。refreshDisplay を待つ間の失効は呼び出し側が照合する。
+    private func startBackgroundPreparation(for book: Book, mediaSetup: AdoptedMediaSetup, generation: Int) {
+        if mediaSetup.resolution.needsBenchmark { applySpoolSettings(to: book, refineProfile: true) }
         // 初表示の待機中に方針や容量が変わっても、その変更を適用するタスクが準備まで担当する。
         applySpoolSettings(to: book)
         guard backgroundPreparationTask == nil else { return }
@@ -4183,13 +4157,8 @@ extension ReaderWindowController {
     private func adoptRecoveredBook(_ next: Book, replacing failed: FailedOpen, generation: Int) async {
         next.isSyntheticPreview = failed.isSynthetic
         next.readMode = settings.readMode
-        let preAdoptSpoolLimit = settings.archiveSpoolSizeLimit
-        let preAdoptAdaptive = settings.adaptiveMediaTuning
-        let initialMedia = await mediaResolution(for: next.source.url, allowBenchmark: false)
-        let realProfile = initialMedia.profile
-        await next.source.configureSpooling(sizeLimit: preAdoptSpoolLimit)
-        await next.source.applyMediaProfile(realProfile)
-        next.mediaProfile = realProfile
+        let mediaSetup = await configureMedia(of: next.source, at: next.source.url)
+        next.mediaProfile = mediaSetup.profile
         // 読み方向は巻の欠落でずれないため、番号ヒントと分けて従来の優先順位を保つ(設計書 §7.4、§2.4)。
         if settings.respectComicInfoReadingDirection,
            let rtl = await next.comicInfo()?.manga.readsRightToLeft {
@@ -4242,36 +4211,64 @@ extension ReaderWindowController {
         preparedNextEPUB = nil
         replaceBook(next, persistence: persistence)
         if !failed.isPartial { applyBookWindowSize() }
-        appliedSpoolSettings = (ObjectIdentifier(next), preAdoptSpoolLimit, realProfile.spoolOverride, preAdoptAdaptive)
-        applySpoolSettings(to: next)
-        loadedAnimationFrameCaps.removeAll()
-        currentBookIsEncrypted = encrypted
-        readerView.superResDiskCacheEncrypted = encrypted
-        if !next.isSyntheticPreview { history.noteOpened(path: next.source.url.path) }
-        window?.title = title + next.incompleteSuffix
-        lockedBookReason = nil
-        statusLabel.isHidden = true
-        failureButtons.isHidden = true
+        commitAdoptedBook(next, mediaSetup: mediaSetup, encrypted: encrypted, title: title)
         if next.isPartial {
-            var retained = failed
-            retained.placeholder = next
-            retained.partialState = PartialBookState(entries: next.entries, sortMode: next.sortMode,
-                                                     readMode: next.readMode)
-            failedOpen = retained
-            observeOpenFailure(generation: generation)
+            retainPartialRecovery(failed, for: next, generation: generation)
             let count = next.missingVolumeCount
             let name = next.displayName
             NSAccessibility.post(element: readerView, notification: .announcementRequested,
                 userInfo: [.announcement: String(localized: "Opened “\(name)” without \(count) unreadable volumes."),
                            .priority: NSAccessibilityPriorityLevel.high.rawValue])
         }
-        updateIndicatorVisibility()
         window?.makeFirstResponder(readerView)
         await refreshDisplay()
         guard generation == openGeneration, book === next else { return }
-        if initialMedia.needsBenchmark { applySpoolSettings(to: next, refineProfile: true) }
-        startBackgroundPreparation(for: next, generation: generation)
+        startBackgroundPreparation(for: next, mediaSetup: mediaSetup, generation: generation)
         if isThumbnailOverlayVisible { presentThumbnailOverlay(for: next) }
         else { thumbnailOverlayModel.clear() }
+    }
+
+    /// 本へ適用した準備設定の控え。待つ前の設定値を持ち、採用時の刻印に使う。
+    private struct AdoptedMediaSetup {
+        let spoolLimit: Int64
+        let adaptive: Bool
+        let resolution: MediaSpeedProbe.Resolution
+        var profile: MediaProfile { resolution.profile }
+    }
+
+    /// 初表示が準備を開始できるので、表示より前に実プロファイルとスプール上限をソースへ渡す(設計書 §5)。
+    /// 設定は最初の await より前に読む。待つ間の変更は採用時の刻印との差で追従する(cooViewer-lskj)。
+    private func configureMedia(of source: any BookSource, at url: URL) async -> AdoptedMediaSetup {
+        let spoolLimit = settings.archiveSpoolSizeLimit
+        let adaptive = settings.adaptiveMediaTuning
+        let resolution = await mediaResolution(for: url, allowBenchmark: false)
+        await source.configureSpooling(sizeLimit: spoolLimit)
+        await source.applyMediaProfile(resolution.profile)
+        return AdoptedMediaSetup(spoolLimit: spoolLimit, adaptive: adaptive, resolution: resolution)
+    }
+
+    /// replaceBook の直後に、採用した本の設定・保護状態・履歴・タイトルを同期で揃える。
+    /// 世代の照合は呼び出し側が replaceBook より前に済ませ、ここまでに await を挟まない。
+    private func commitAdoptedBook(_ book: Book, mediaSetup: AdoptedMediaSetup, encrypted: Bool, title: String) {
+        // オープン前に実際に適用したスプール設定を刻印し、オープン中に設定が変わっていれば即座に追従する(cooViewer-lskj)。
+        appliedSpoolSettings = (ObjectIdentifier(book), mediaSetup.spoolLimit,
+                                mediaSetup.profile.spoolOverride, mediaSetup.adaptive)
+        applySpoolSettings(to: book)
+        loadedAnimationFrameCaps.removeAll()
+        currentBookIsEncrypted = encrypted
+        readerView.superResDiskCacheEncrypted = encrypted
+        if !book.isSyntheticPreview { history.noteOpened(path: book.source.url.path) }
+        window?.title = title + book.incompleteSuffix
+        clearBookStatusMessage()
+    }
+
+    /// 採用した部分本へ失敗の記録を付け替え、欠けた巻の復帰を引き続き待つ(設計書 §7.4)。
+    private func retainPartialRecovery(_ recovery: FailedOpen, for book: Book, generation: Int) {
+        var retained = recovery
+        retained.placeholder = book
+        retained.partialState = PartialBookState(entries: book.entries, sortMode: book.sortMode,
+                                                 readMode: book.readMode)
+        failedOpen = retained
+        observeOpenFailure(generation: generation)
     }
 }
