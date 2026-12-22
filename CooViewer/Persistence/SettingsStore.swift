@@ -513,6 +513,9 @@ final class SettingsStore {
         }
     }
 
+    /// サムネイル一覧のセル幅(pt)。書くのは一覧のピンチと設定スライダ
+    var thumbnailCellSize: CGFloat { ThumbnailZoomSetting.read(from: defaults) }
+
     /// ページ名の表示: false=ファイル名のみ / true=本の中の相対パス(新設キー)
     var showRelativePaths: Bool {
         get { defaults.bool(forKey: "ShowRelativePaths") }

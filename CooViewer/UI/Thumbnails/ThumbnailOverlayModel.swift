@@ -245,14 +245,13 @@ final class ThumbnailOverlayModel: ObservableObject {
         setCellSize(base * magnification, commit: true)
     }
 
-    /// defaults → モデルの同期(設定スライダの変更を開いている一覧へ反映する。
+    /// 保存値 → モデルの同期(設定スライダの変更を開いている一覧へ反映する。
     /// ReaderWindowController.applySettings から呼ばれる)。自身の commit も
     /// defaults 変更通知を起こすため、同値なら何もしない。ピンチ中は未確定の
     /// 一時値と保存値が常に異なるため、無関係な defaults 書込(ウインドウ枠の
     /// autosave 等)で表示が保存値へスナップしないよう同期しない
-    func syncCellSizeFromDefaults() {
+    func syncCellSize(_ stored: CGFloat) {
         guard pinchBaseCellSize == nil else { return }
-        let stored = ThumbnailZoomSetting.read(from: defaults)
         guard stored != cellSize else { return }
         setCellSize(stored, commit: false)
         // 設定スライダの連続ドラッグ中は先読みを毎フレーム打ち直さず 150ms 束ねる

@@ -315,10 +315,31 @@ struct BindingConfiguration: Sendable {
         }
     }
 
+    /// 保存形のままの 6 配列と「UI で編集済み」の印。割当の読み出しの入力はこれだけなので、
+    /// 前回と等しければ読み直さなくてよい(ReaderSettingsSnapshot)
+    struct StoredArrays: Equatable {
+        /// 旧キー名 → 配列。未設定のキーは持たない(未設定と空配列は意味が違う)
+        fileprivate let arrays: [String: NSArray]
+        fileprivate let keyArrayUserEdited: Bool
+        fileprivate let mouseArrayUserEdited: Bool
+
+        init(from defaults: UserDefaults) {
+            let names = ["KeyArray", "KeyArrayMode2", "KeyArrayMode3",
+                         "MouseArray", "MouseArrayMode2", "MouseArrayMode3"]
+            arrays = names.reduce(into: [:]) { $0[$1] = defaults.array(forKey: $1) as NSArray? }
+            keyArrayUserEdited = defaults.bool(forKey: "KeyArrayUserEdited")
+            mouseArrayUserEdited = defaults.bool(forKey: "MouseArrayUserEdited")
+        }
+    }
+
     /// UserDefaults(旧キー名のまま)から読む。無ければ既定を返す。
     static func load(from defaults: UserDefaults = .standard) -> BindingConfiguration {
+        load(from: StoredArrays(from: defaults))
+    }
+
+    static func load(from stored: StoredArrays) -> BindingConfiguration {
         func keys(_ name: String, fallback: [KeyBinding]) -> [KeyBinding] {
-            guard let array = defaults.array(forKey: name) as? [[String: Any]] else {
+            guard let array = stored.arrays[name] as? [[String: Any]] else {
                 return fallback
             }
             var bindings = keyBindings(fromLegacyArray: array)
@@ -333,7 +354,7 @@ struct BindingConfiguration: Sendable {
             // 2.0 の UI で編集済み(KeyArrayUserEdited)なら注入しない —
             // UI で削除した行が復活しないように
             if name == "KeyArray",
-               !defaults.bool(forKey: "KeyArrayUserEdited"),
+               !stored.keyArrayUserEdited,
                !bindings.contains(where: { $0.key == "f" && $0.modifiers == 0 }),
                !bindings.contains(where: { $0.legacyActionNumber == 53 }) {
                 bindings.append(KeyBinding(legacyActionNumber: 53, key: "f",
@@ -343,7 +364,7 @@ struct BindingConfiguration: Sendable {
             // 2.0 の UI で未編集のときだけ。メモリ内だけで、1.x と共有する defaults へは書き戻さない
             // (設計書 §2.4)
             if name == "KeyArray",
-               !defaults.bool(forKey: "KeyArrayUserEdited"),
+               !stored.keyArrayUserEdited,
                !bindings.contains(where: { $0.key == "h" && $0.modifiers == 0 }),
                !bindings.contains(where: { $0.legacyActionNumber == 55 }) {
                 bindings.append(KeyBinding(legacyActionNumber: 55, key: "h",
@@ -353,7 +374,7 @@ struct BindingConfiguration: Sendable {
             // 本/サブフォルダ移動の新既定を未編集の KeyArray にキー+修飾の組ごとに補う
             // (仕様書 §5.7.1 → 設計書 §2.4)。
             // 旧 Control 行は残し、1.x と共有する defaults には書き戻さない。
-            if name == "KeyArray", !defaults.bool(forKey: "KeyArrayUserEdited") {
+            if name == "KeyArray", !stored.keyArrayUserEdited {
                 for binding in fallback
                 where [8, 9, 35, 36].contains(binding.legacyActionNumber) {
                     if !bindings.contains(where: {
@@ -366,7 +387,7 @@ struct BindingConfiguration: Sendable {
             return bindings
         }
         func mice(_ name: String, fallback: [MouseBinding]) -> [MouseBinding] {
-            guard let array = defaults.array(forKey: name) as? [[String: Any]] else {
+            guard let array = stored.arrays[name] as? [[String: Any]] else {
                 return fallback
             }
             var bindings = mouseBindings(fromLegacyArray: array)
@@ -380,7 +401,7 @@ struct BindingConfiguration: Sendable {
             // 戻る/進む=前/次の本に。ユーザーが button 3/4 を既に使っている場合と、
             // 2.0 の設定 UI で MouseArray を編集済み(MouseArrayUserEdited)の
             // 場合は尊重して注入しない — UI で削除したら復活しない(設計書 §2.4)
-            if name == "MouseArray", !defaults.bool(forKey: "MouseArrayUserEdited") {
+            if name == "MouseArray", !stored.mouseArrayUserEdited {
                 if !bindings.contains(where: { $0.button == 3 }) {
                     bindings.append(MouseBinding(legacyActionNumber: 15, button: 3,
                                                  modifiers: 0, value: nil,

@@ -266,7 +266,7 @@ final class ThumbnailOverlayModelTests: XCTestCase {
 
         // 設定スライダ → applySettings 経由の同期
         ThumbnailZoomSetting.write(120, to: defaults)
-        model.syncCellSizeFromDefaults()
+        model.syncCellSize(SettingsStore(defaults: defaults).thumbnailCellSize)
         XCTAssertEqual(model.cellSize, 120)
     }
 

@@ -268,7 +268,7 @@ final class EPUBHostPoliciesTests: XCTestCase {
             defaultFontFamily: defaultFontFamily,
             theme: .dark,
             forcesReadableColors: true,
-            wheelSensitivity: wheelSensitivity,
+            wheelTurnsPages: SettingsStore.wheelPageTurnsEnabled(sensitivity: wheelSensitivity),
             horizontalWheelTurnsPages: true,
             reversesHorizontalWheelTurn: false,
             hidesFootnoteAsides: true,

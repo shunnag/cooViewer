@@ -268,7 +268,7 @@ final class ReaderWindowController: NSWindowController {
     }
     /// アプリと同寿命のため解除しない(Swift 6 の nonisolated deinit 制約)
     private var settingsObserver: (any NSObjectProtocol)?
-    private var appliedSpoolSettings: (book: ObjectIdentifier, limit: Int64, spoolOverride: Bool?, adaptive: Bool)?
+    private var appliedSpoolSettings: (book: ObjectIdentifier, settings: ReaderSettingsSnapshot.Spool)?
     private var powerStateObserver: (any NSObjectProtocol)?
     private var memoryPressureObserver: (any NSObjectProtocol)?
     /// ウインドウの隠蔽・アプリの前面性(先読みの実行モードを変える)
@@ -452,7 +452,7 @@ final class ReaderWindowController: NSWindowController {
     private var lastPreresampleMode: PreresamplePolicy.Mode?
     /// 表示中スプレッドのエントリ ID 集合(上記判定に使う)
     private var displayedEntryIDs: Set<Int> = []
-    private var indicatorLayoutSignature = ""
+    private var appliedIndicatorLayout: ReaderSettingsSnapshot.IndicatorLayout?
     /// 自動隠し(仕様書 §3.4: マウス移動で復活+2 秒で非表示)
     private lazy var indicatorHideTimer = AutoHideTimer(interval: 2) { [weak self] in
         guard let self else { return }
@@ -462,9 +462,16 @@ final class ReaderWindowController: NSWindowController {
     private var indicatorsTemporarilyVisible = true
     /// applySettings の一括化フラグ(defaults 連続書込対策)
     private var applySettingsScheduled = false
-    /// 最後に確認した EPUB 描画設定。UserDefaults 通知は変更キーを持たないため、
-    /// ウインドウ移動による枠保存だけなら検索着地を維持する(cooViewer-oxr.83)。
-    private var appliedEPUBSettingsFingerprint: EPUBSettingsFingerprint?
+    /// 最後に適用した設定と、そのときの表示対象。設定が同じでも、本・ページの有無・EPUB モードが
+    /// 変わっていれば、表示対象に依存する種類だけを適用し直す(オープン中の設定変更は新しい本へ届いていない)
+    private struct AppliedSettings {
+        let settings: ReaderSettingsSnapshot
+        /// 解放後に同じ番地へ作られた別の本と取り違えないよう、識別子ではなく弱参照で照合する
+        weak var book: Book?
+        let hasPages: Bool
+        let isEPUBMode: Bool
+    }
+    private var appliedSettings: AppliedSettings?
 
     init(window: NSWindow?, history: BookHistoryStore = .shared, settings: SettingsStore = .shared,
          thumbnailOverlayModel: ThumbnailOverlayModel = ThumbnailOverlayModel()) {
@@ -520,7 +527,7 @@ final class ReaderWindowController: NSWindowController {
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 // 1 runloop 内の連続書込(スライダー操作・ウインドウ枠保存等)を
-                // 1 回の適用にまとめる(バインディング再読込を含む全再適用のため)
+                // 1 回の適用にまとめる(続けて書く複数のキーの途中の組合せを適用しない)
                 guard let self, !self.applySettingsScheduled else { return }
                 self.applySettingsScheduled = true
                 DispatchQueue.main.async {
@@ -612,82 +619,95 @@ final class ReaderWindowController: NSWindowController {
         }
     }
 
-    /// 設定を即時反映する(設計書 §2.4: 旧 Cancel ロールバック方式からの仕様変更)
+    /// 設定を即時反映する(設計書 §2.4: 旧 Cancel ロールバック方式からの仕様変更)。
+    /// defaults の変更通知のたびに呼ばれるので、設定の控えが前回と同じなら何もせず、違えば変わった種類だけを
+    /// 適用する(cooViewer-b4xr)。設定は控えからだけ使う(ReaderSettingsSnapshot)
     func applySettings() {
-        bindings = BindingConfiguration.load()  // 編集タブの変更を即時反映
-        let epubSettingsFingerprint = currentEPUBSettingsFingerprint()
+        // 同名のプロパティを隠し、控えに無い設定をここで使えないようにする
+        let settings = ReaderSettingsSnapshot(self.settings)
+        // サムネイルのセルサイズ(設定スライダ → 開いている一覧へ即時反映。
+        // 一覧側のピンチ確定が書いた同値は equality ガードで無視される)。
+        // 未確定のピンチで動く一覧側の値と照合するため、控えが同じでも通す
+        thumbnailOverlayModel.syncCellSize(settings.thumbnailCellSize)
+        let hasPages = (book?.pageCount ?? 0) > 0
+        let previous = appliedSettings?.settings
+        let contextChanged = appliedSettings.map {
+            $0.book !== book || $0.hasPages != hasPages || $0.isEPUBMode != isEPUBMode
+        } ?? true
+        guard contextChanged || previous != settings else { return }
+        appliedSettings = AppliedSettings(settings: settings, book: book, hasPages: hasPages, isEPUBMode: isEPUBMode)
+
+        if previous?.bindings != settings.bindings {
+            bindings = BindingConfiguration.load(from: settings.bindings)  // 編集タブの変更を即時反映
+        }
+        // EPUB は設定どうしだけを比べ、表示対象の変化では適用し直さない。入場直後の無関係な書込
+        // (ウインドウ枠の保存)で検索着地を消さないため(cooViewer-oxr.83)
         let epubSettingsChanged = Self.epubSettingsActuallyChanged(
-            previous: appliedEPUBSettingsFingerprint,
-            current: epubSettingsFingerprint)
+            previous: previous?.epub, current: settings.epub)
         let epubThumbnailSettingsChanged = Self.epubThumbnailSettingsActuallyChanged(
-            previous: appliedEPUBSettingsFingerprint,
-            current: epubSettingsFingerprint)
-        appliedEPUBSettingsFingerprint = epubSettingsFingerprint
+            previous: previous?.epub, current: settings.epub)
         // EPUB 表示モード中のみ設定を反映する(退出後の隠れたビューへ流すと、
         // 見えない本の再ページ割り+全文 census が走る。再入場時は
         // presentReflowableEPUB が syncEPUBViewSettings で追い付かせる)
         if epubSettingsChanged {
             if isEPUBMode {
                 clearEPUBSearchHighlight()
-                if !settings.epubFootnotePopover {
+                if !settings.epub.footnotePopover {
                     // 表示中に設定を OFF にした場合も旧ポップオーバーと抽出 Task を
                     // 直ちに畳む(cooViewer-oxr.32、設計書 §2.4)。
                     dismissEPUBFootnote()
                 }
-                syncEPUBViewSettings()
+                syncEPUBViewSettings(settings.epub)
             }
         }
         if epubThumbnailSettingsChanged {
             refreshVisibleEPUBThumbnailOverlay()
         }
-        if isEPUBMode {
+        // ルーペの内容は版面・配色か倍率が変わったときだけ取り直す
+        if epubThumbnailSettingsChanged || previous?.loupeRate != settings.loupeRate {
             refreshEPUBLoupeSnapshot()
         }
-        let filterChanged = readerView.interpolation != settings.interpolation
-            || readerView.noiseReductionLevel != settings.noiseReductionLevel
-        readerView.interpolation = settings.interpolation
-        readerView.noiseReductionLevel = settings.noiseReductionLevel
+        let display = settings.display
+        let filterChanged = readerView.interpolation != display.interpolation
+            || readerView.noiseReductionLevel != display.noiseReductionLevel
+        readerView.interpolation = display.interpolation
+        readerView.noiseReductionLevel = display.noiseReductionLevel
         // 描画品質が変われば新条件で再計画し、同じキーでも処理条件を照合する(設計書 §5)。
         if filterChanged {
             preresampleAdjacentSpread()
         }
         // 網点処理を入れたらエンジンの準備を積み、切ったら手放す。本の有無によらず、切 ↔ 入の変わり目だけ
         // (設計書 §5)。準備は直列キューで、続いて積まれる新しい見開きの処理より先に走る
-        printAppearanceLifecycle.observe(enabled: settings.printAppearanceRequest != nil)
-        // 網点処理の設定は変わったときだけ反映する(この関数は defaults の変更のたびに呼ばれる)
-        if let book, book.printAppearanceLevel != settings.printAppearanceRequest {
-            applyPrintAppearance(to: book)
+        printAppearanceLifecycle.observe(enabled: display.printAppearanceRequest != nil)
+        // 本はすでに同じ段階で読み込まれていることがあるので、本の側の値と比べる
+        if let book, book.printAppearanceLevel != display.printAppearanceRequest {
+            applyPrintAppearance(display, to: book)
         }
-        readerView.backgroundColor = settings.viewBackgroundColor
-        // サムネイルのセルサイズ(設定スライダ → 開いている一覧へ即時反映。
-        // 一覧側のピンチ確定が書いた同値は equality ガードで無視される)
-        thumbnailOverlayModel.syncCellSizeFromDefaults()
-        // ページ番号/ページバーの見た目(仕様書 §3.4, §6.1)
-        pageLabel.font = settings.pageNumFont
-        pageLabel.textColor = settings.pageNumTextColor
-        pageLabel.backgroundColor = settings.pageNumBackgroundColor
-        pageLabel.layer?.borderColor = settings.pageNumBorderColor.cgColor
-        pageLabel.layer?.borderWidth = 1
-        pageBar.backgroundColor = settings.pageBarBackgroundColor
-        pageBar.borderColor = settings.pageBarBorderColor
-        pageBar.readColor = settings.pageBarReadColor
-        layoutPageIndicators()
-        updateIndicatorVisibility()
+        if previous?.viewBackgroundColor != settings.viewBackgroundColor {
+            readerView.backgroundColor = settings.viewBackgroundColor
+        }
+        if previous?.indicatorStyle != settings.indicatorStyle {
+            applyIndicatorStyle(settings.indicatorStyle)
+        }
+        layoutPageIndicators(settings.indicatorLayout)
+        if contextChanged || previous?.indicatorVisibility != settings.indicatorVisibility {
+            updateIndicatorVisibility(settings.indicatorVisibility)
+        }
         // 表示モードは設定ウインドウ/メニューのどちらからでも変わる
         // (共に defaults "FitMode" 経由。ここが唯一の反映点)
-        if readerView.fitMode != settings.fitMode {
-            readerView.fitMode = settings.fitMode
+        if readerView.fitMode != display.fitMode {
+            readerView.fitMode = display.fitMode
             refreshDisplayIfCapRaised()
         }
         if let book, book.pageCount > 0 {
             // 見開きしきい値・表紙単ページの変更は現表示を再判定する(仕様書 §6.3)
             var pairingChanged = false
-            if book.singleSetting != settings.singleSetting {
-                book.singleSetting = settings.singleSetting
+            if book.singleSetting != display.singleSetting {
+                book.singleSetting = display.singleSetting
                 pairingChanged = true
             }
-            if book.coverSingleFirst != settings.spreadCoverSingle {
-                book.coverSingleFirst = settings.spreadCoverSingle
+            if book.coverSingleFirst != display.spreadCoverSingle {
+                book.coverSingleFirst = display.spreadCoverSingle
                 pairingChanged = true
             }
             if pairingChanged {
@@ -698,34 +718,52 @@ final class ReaderWindowController: NSWindowController {
                     await refreshDisplay()
                 }
             }
-            applyAdvancedSettings(to: book)
-            applySpoolSettings(to: book)
+            if contextChanged || previous?.display != display {
+                applyAdvancedSettings(display, to: book)
+            }
+            // オープン側も同じ控え(appliedSpoolSettings)へ刻印するので、比較は受け手に任せる
+            applySpoolSettings(settings.spool, to: book)
         }
-        readerView.singleSetting = settings.singleSetting
+        readerView.singleSetting = display.singleSetting
+    }
+
+    /// ページ番号/ページバーの見た目(仕様書 §3.4, §6.1)
+    private func applyIndicatorStyle(_ settings: ReaderSettingsSnapshot.IndicatorStyle) {
+        pageLabel.font = settings.pageNumFont
+        pageLabel.textColor = settings.pageNumTextColor
+        pageLabel.backgroundColor = settings.pageNumBackgroundColor
+        pageLabel.layer?.borderColor = settings.pageNumBorderColor.cgColor
+        pageLabel.layer?.borderWidth = 1
+        pageBar.backgroundColor = settings.pageBarBackgroundColor
+        pageBar.borderColor = settings.pageBarBorderColor
+        pageBar.readColor = settings.pageBarReadColor
     }
 
     /// 網点処理の設定の反映(設計書 §5)。表示先の色の変更と同じ手順: 本のキャッシュを新しい印へ替え、
     /// 進行中の表示・事前リサンプル・ルーペの要求を失効させてから表示し直す。表示中の見開きは
     /// 新しい見開きが揃うまで残り、一度に差し替わる(未処理の画素や古い印の画素を挟まない)。
     /// 先読みの深さも先に組み直し、切っていたときの深さで最初の先読みを計画しない
-    private func applyPrintAppearance(to book: Book) {
+    private func applyPrintAppearance(_ settings: ReaderSettingsSnapshot.Display, to book: Book) {
         guard book.updatePrintAppearance(settings.printAppearanceRequest) else { return }
         invalidatePendingDisplay()
         cancelPreresampling()
-        updatePrefetchDepth(book: book, images: readerViewForInput.images)
+        updatePrefetchDepth(settings, book: book, images: readerViewForInput.images)
         // EPUB 表示モード中は隠れた画像の表示を作り直さない(戻るときの refreshDisplay が新しい印で読む)
         guard !isEPUBMode else { return }
         Task { [weak self] in await self?.refreshDisplay() }
     }
 
     private func applySpoolSettings(to book: Book, refineProfile: Bool = false) {
+        applySpoolSettings(.init(settings), to: book, refineProfile: refineProfile)
+    }
+
+    private func applySpoolSettings(_ settings: ReaderSettingsSnapshot.Spool, to book: Book,
+                                    refineProfile: Bool = false) {
         let limit = settings.archiveSpoolSizeLimit
-        let spoolOverride = settings.archiveSpoolPolicy.override
         let id = ObjectIdentifier(book)
         if !refineProfile, let appliedSpoolSettings, appliedSpoolSettings.book == id,
-           appliedSpoolSettings.limit == limit, appliedSpoolSettings.spoolOverride == spoolOverride,
-           appliedSpoolSettings.adaptive == settings.adaptiveMediaTuning { return }
-        appliedSpoolSettings = (id, limit, spoolOverride, settings.adaptiveMediaTuning)
+           appliedSpoolSettings.settings == settings { return }
+        appliedSpoolSettings = (id, settings)
         // 設定変更前に先読み準備済みの次巻書庫は古いスプール設定を抱えるため破棄する(cooViewer-lskj)。
         preparedNextBook = nil
         backgroundPreparationTask?.cancel()
@@ -780,43 +818,15 @@ final class ReaderWindowController: NSWindowController {
             || previous.showsPrintPage != current.showsPrintPage
     }
 
-    private func currentEPUBSettingsFingerprint() -> EPUBSettingsFingerprint {
-        EPUBSettingsFingerprint(
-            pageTurnAnimation: settings.pageTurnAnimation.rawValue,
-            fontScale: settings.epubFontScale,
-            pinchAdjustsFontScale: settings.epubPinchFontScale,
-            showsPageFurniture: Self.epubShowsFolio(
-                showNumber: settings.showNumber,
-                pageNumPosition: settings.pageNumPosition),
-            pageMargins: settings.epubPageMargins,
-            defaultFontFamily: settings.epubDefaultFont,
-            theme: settings.epubTheme,
-            forcesReadableColors: settings.epubForceReadableColors,
-            footnotePopover: settings.epubFootnotePopover,
-            hidesFootnoteAsides: settings.epubHidesFootnoteAsides,
-            lineHeightScale: settings.epubLineHeightScale,
-            letterSpacing: settings.epubLetterSpacing,
-            paragraphSpacing: settings.epubParagraphSpacing,
-            forceFont: settings.epubForceFont,
-            hidesRuby: settings.epubHidesRuby,
-            showsPrintPage: settings.epubShowsPrintPage,
-            wheelTurnsPages: settings.wheelPageTurnsEnabled,
-            horizontalWheelTurnsPages: settings.swipeToTurnPage,
-            flipSwipeDirection: settings.flipSwipeDirection)
-    }
-
     /// 位置(4 隅)と寸法の制約を設定から組み直す(仕様書 §6.1
     /// PageNumPosition/PageBarPosition: 0=左上/1=右上/2=左下/3=右下)。
     /// 同じ隅を指すときはページ番号とバーを縦に積む(旧既定の並び)
-    private func layoutPageIndicators() {
-        guard let contentView = window?.contentView else { return }
+    private func layoutPageIndicators(_ settings: ReaderSettingsSnapshot.IndicatorLayout) {
+        guard let contentView = window?.contentView, settings != appliedIndicatorLayout else { return }
+        appliedIndicatorLayout = settings
         let numPosition = settings.pageNumPosition
         let barPosition = settings.pageBarPosition
         let barSize = settings.pageBarSize
-        // showPageBar は「バーとの間隔制約を張るか」を変えるため署名に含める
-        let signature = "\(numPosition)-\(barPosition)-\(barSize)-\(settings.showPageBar)"
-        guard signature != indicatorLayoutSignature else { return }
-        indicatorLayoutSignature = signature
 
         NSLayoutConstraint.deactivate(indicatorConstraints)
         var constraints = [
@@ -895,6 +905,10 @@ final class ReaderWindowController: NSWindowController {
     /// Washi が担うが、下配置(2/3)では帯が重なるため currentEPUBReaderSettings が
     /// ノンブル側を抑止する(epubShowsFolio。設計書 §2.4)
     func updateIndicatorVisibility() {
+        updateIndicatorVisibility(.init(settings))
+    }
+
+    private func updateIndicatorVisibility(_ settings: ReaderSettingsSnapshot.IndicatorVisibility) {
         let hasPages = (book?.pageCount ?? 0) > 0
         // EPUB は census(全文ページ数の実測)完了後に N/M を表示できる
         let epubHasNumber = isEPUBMode && epubSession?.pageLabelText != nil
@@ -1005,9 +1019,10 @@ final class ReaderWindowController: NSWindowController {
     }
 
     private func mediaResolution(for url: URL, allowBenchmark: Bool) async -> MediaSpeedProbe.Resolution {
-        var resolution = settings.adaptiveMediaTuning
+        // 方針は判定を待った後の値を使うので、前後で別々に読む
+        var resolution = ReaderSettingsSnapshot.Spool(settings).adaptiveMediaTuning
             ? await mediaProbe(url, allowBenchmark) : MediaSpeedProbe.Resolution(profile: .unknown)
-        resolution.profile.spoolOverride = settings.archiveSpoolPolicy.override
+        resolution.profile.spoolOverride = ReaderSettingsSnapshot.Spool(settings).spoolOverride
         return resolution
     }
 
@@ -1017,10 +1032,14 @@ final class ReaderWindowController: NSWindowController {
     /// refreshDisplay で updatePrefetchDepth がメモリ予算連動へ引き上げる。
     /// ON なら明示値を尊重する
     private func applyAdvancedSettings(to book: Book) {
+        applyAdvancedSettings(.init(settings), to: book)
+    }
+
+    private func applyAdvancedSettings(_ settings: ReaderSettingsSnapshot.Display, to book: Book) {
         if !settings.advancedSettingsEnabled, book === self.book, !readerView.images.isEmpty {
-            // 無関係な UserDefaults 変更で updatePrefetchDepth が引き上げた先読み深さを
-            // 媒体別下限へ戻してしまわないよう、現在表示中の画像から実効値を保ち直す
-            updatePrefetchDepth(book: book, images: readerView.images)
+            // 表示中の本では、updatePrefetchDepth が引き上げた先読み深さを媒体別下限へ
+            // 戻さないよう、現在表示中の画像から実効値を組み直す(次の表示更新まで浅いままにしない)
+            updatePrefetchDepth(settings, book: book, images: readerView.images)
         } else {
             let depth = book.mediaProfile.prefetchDepth(
                 explicitAhead: settings.advancedSettingsEnabled ? settings.prefetchAheadCount : nil,
@@ -1039,6 +1058,10 @@ final class ReaderWindowController: NSWindowController {
     /// (固定 12-20 ページのままでは大容量機でリサンプル先読みに追い越され、
     /// I/O と ML 計算が直列化していた)。高度設定 ON は明示値を尊重
     private func updatePrefetchDepth(book: Book, images: [CGImage]) {
+        updatePrefetchDepth(.init(settings), book: book, images: images)
+    }
+
+    private func updatePrefetchDepth(_ settings: ReaderSettingsSnapshot.Display, book: Book, images: [CGImage]) {
         if settings.advancedSettingsEnabled {
             book.prefetchAhead = settings.prefetchAheadCount
             book.prefetchBehind = settings.prefetchBehindCount
@@ -1085,6 +1108,7 @@ final class ReaderWindowController: NSWindowController {
 
     /// いまのウインドウ実寸・原寸表示設定から適切なデコード上限を求める
     private func currentDisplayPixelCap() -> Int {
+        let settings = ReaderSettingsSnapshot.Display(self.settings)
         let scale = window?.backingScaleFactor ?? 2
         let size = window?.contentView?.bounds.size ?? .zero
         // 連続ズーム確定時は拡大ぶんだけ長辺を段階的(1x/2x/4x)に引き上げて
@@ -2167,6 +2191,9 @@ final class ReaderWindowController: NSWindowController {
             if book.updateDisplayPixelCap(self.currentDisplayPixelCap()) {
                 await self.refreshDisplay()  // 再表示がアニメも再デコードする
             } else {
+                // 先読みの深さは表示寸法からも決まる。リサイズや画面の移動の後に組み直すのを、
+                // ウインドウ枠の自動保存が起こす設定の再適用に頼らない(cooViewer-b4xr、設計書 §5)
+                self.updatePrefetchDepth(book: book, images: self.readerView.images)
                 // バケット内のリサイズでもアニメの表示枠は伸び得る
                 self.restartAnimationsIfFrameGrew()
             }
@@ -2199,6 +2226,9 @@ final class ReaderWindowController: NSWindowController {
     func windowDidChangeBackingProperties(_ notification: Notification) {
         refreshDisplayColorTarget(notification)
         refreshDisplayIfCapRaised()
+        // EPUB ルーペの内容は backing scale の原寸なので、移った先の画面で取り直す。ウインドウ枠の
+        // 自動保存が起こす設定の再適用には頼らない(cooViewer-b4xr)
+        refreshEPUBLoupeSnapshot()
     }
 
     func windowDidChangeScreen(_ notification: Notification) {
@@ -2884,6 +2914,7 @@ final class ReaderWindowController: NSWindowController {
     /// (scheduleHighQualityResample)と GPU を奪い合わないよう少し遅らせて
     /// 始め、表示が先へ進んでいたら計画を差し替える
     private func preresampleAdjacentSpread() {
+        let settings = ReaderSettingsSnapshot.Display(self.settings)
         guard let book, book.pageCount > 0 else { return }
         let forward = book.lastMoveForward
         let generation = displayGeneration
@@ -3080,6 +3111,7 @@ final class ReaderWindowController: NSWindowController {
     /// 再デコードする。表示キャップのバケット(1024 刻み・最低 2048)が
     /// 変わらないリサイズでは refreshDisplay が走らないため、ここで補う
     func restartAnimationsIfFrameGrew() {
+        let settings = ReaderSettingsSnapshot.Display(self.settings)
         guard settings.playAnimatedImages, let book else { return }
         for (position, index) in lastSpreadIndices.enumerated() {
             guard book.entries.indices.contains(index) else { continue }
@@ -4254,8 +4286,9 @@ extension ReaderWindowController {
     /// 世代の照合は呼び出し側が replaceBook より前に済ませ、ここまでに await を挟まない。
     private func commitAdoptedBook(_ book: Book, mediaSetup: AdoptedMediaSetup, encrypted: Bool, title: String) {
         // オープン前に実際に適用したスプール設定を刻印し、オープン中に設定が変わっていれば即座に追従する(cooViewer-lskj)。
-        appliedSpoolSettings = (ObjectIdentifier(book), mediaSetup.spoolLimit,
-                                mediaSetup.profile.spoolOverride, mediaSetup.adaptive)
+        appliedSpoolSettings = (ObjectIdentifier(book), .init(
+            archiveSpoolSizeLimit: mediaSetup.spoolLimit, spoolOverride: mediaSetup.profile.spoolOverride,
+            adaptiveMediaTuning: mediaSetup.adaptive))
         applySpoolSettings(to: book)
         loadedAnimationFrameCaps.removeAll()
         currentBookIsEncrypted = encrypted

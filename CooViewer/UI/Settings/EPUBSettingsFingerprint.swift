@@ -26,3 +26,32 @@ struct EPUBSettingsFingerprint: Equatable {
     let horizontalWheelTurnsPages: Bool
     let flipSwipeDirection: Bool
 }
+
+@MainActor
+extension EPUBSettingsFingerprint {
+    /// Washi の表示設定もこの値だけから組む(ReaderWindowController.currentEPUBReaderSettings)
+    init(_ settings: SettingsStore) {
+        self.init(
+            pageTurnAnimation: settings.pageTurnAnimation.rawValue,
+            fontScale: settings.epubFontScale,
+            pinchAdjustsFontScale: settings.epubPinchFontScale,
+            showsPageFurniture: ReaderWindowController.epubShowsFolio(
+                showNumber: settings.showNumber,
+                pageNumPosition: settings.pageNumPosition),
+            pageMargins: settings.epubPageMargins,
+            defaultFontFamily: settings.epubDefaultFont,
+            theme: settings.epubTheme,
+            forcesReadableColors: settings.epubForceReadableColors,
+            footnotePopover: settings.epubFootnotePopover,
+            hidesFootnoteAsides: settings.epubHidesFootnoteAsides,
+            lineHeightScale: settings.epubLineHeightScale,
+            letterSpacing: settings.epubLetterSpacing,
+            paragraphSpacing: settings.epubParagraphSpacing,
+            forceFont: settings.epubForceFont,
+            hidesRuby: settings.epubHidesRuby,
+            showsPrintPage: settings.epubShowsPrintPage,
+            wheelTurnsPages: settings.wheelPageTurnsEnabled,
+            horizontalWheelTurnsPages: settings.swipeToTurnPage,
+            flipSwipeDirection: settings.flipSwipeDirection)
+    }
+}

@@ -232,31 +232,34 @@ extension ReaderWindowController: EPUBReaderViewDelegate {
     /// SettingsStore から Washi 設定を組む(リーダー・一覧展開の画面計画で
     /// 共通の唯一の構築点。ページ番号表示 ShowNumber は下部中央のノンブルに
     /// 読み替え、下配置ではラベルとの重なりを避けて抑止する=epubShowsFolio)
-    func currentEPUBReaderSettings() -> EPUBReaderSettings {
+    ///
+    /// 値は applySettings が変更の有無を比べる EPUBSettingsFingerprint からだけ取る。
+    /// 比較に無い設定を本文へ渡して、変えても反映されない状態を作らない
+    private func currentEPUBReaderSettings(_ settings: EPUBSettingsFingerprint) -> EPUBReaderSettings {
         // cooViewer-oxr.32/33/35/38: 設計書 §2.4 の host 値を pure mapper
         // へまとめ、本文表示と画面計画が同一の単位変換を使う。
         EPUBSettingsMapper.readerSettings(from: EPUBSettingsValues(
-            pageTurnStyle: epubPageTurnStyle,
-            fontScale: settings.epubFontScale,
-            pinchAdjustsFontScale: settings.epubPinchFontScale,
+            pageTurnStyle: Self.epubPageTurnStyle(
+                for: PageTurnAnimation(rawValue: settings.pageTurnAnimation) ?? PageTurnAnimation.none),
+            fontScale: settings.fontScale,
+            pinchAdjustsFontScale: settings.pinchAdjustsFontScale,
             // 下配置では host の N/M ラベルと Washi のノンブルが重なるため抑止。
-            showsPageFurniture: Self.epubShowsFolio(
-                showNumber: settings.showNumber,
-                pageNumPosition: settings.pageNumPosition),
-            insets: Self.epubInsets(forMargins: settings.epubPageMargins),
-            defaultFontFamily: settings.epubDefaultFont,
-            theme: EPUBReaderTheme(rawValue: settings.epubTheme) ?? .system,
-            forcesReadableColors: settings.epubForceReadableColors,
-            wheelSensitivity: settings.wheelSensitivity,
-            horizontalWheelTurnsPages: settings.swipeToTurnPage,
-            reversesHorizontalWheelTurn: epubHorizontalWheelReversed,
-            hidesFootnoteAsides: settings.epubHidesFootnoteAsides,
-            lineHeightScale: settings.epubLineHeightScale,
-            letterSpacing: settings.epubLetterSpacing,
-            paragraphSpacing: settings.epubParagraphSpacing,
-            forceFont: settings.epubForceFont,
-            hidesRuby: settings.epubHidesRuby,
-            showsPrintPageInFurniture: settings.epubShowsPrintPage))
+            showsPageFurniture: settings.showsPageFurniture,
+            insets: Self.epubInsets(forMargins: settings.pageMargins),
+            defaultFontFamily: settings.defaultFontFamily,
+            theme: EPUBReaderTheme(rawValue: settings.theme) ?? .system,
+            forcesReadableColors: settings.forcesReadableColors,
+            wheelTurnsPages: settings.wheelTurnsPages,
+            horizontalWheelTurnsPages: settings.horizontalWheelTurnsPages,
+            reversesHorizontalWheelTurn: epubReversesHorizontalWheel(
+                flipSwipeDirection: settings.flipSwipeDirection),
+            hidesFootnoteAsides: settings.hidesFootnoteAsides,
+            lineHeightScale: settings.lineHeightScale,
+            letterSpacing: settings.letterSpacing,
+            paragraphSpacing: settings.paragraphSpacing,
+            forceFont: settings.forceFont,
+            hidesRuby: settings.hidesRuby,
+            showsPrintPageInFurniture: settings.showsPrintPage))
     }
 
     /// Washi の水平ホイールめくりを画像本のスワイプめくりと同じ論理方向へ
@@ -264,29 +267,38 @@ extension ReaderWindowController: EPUBReaderViewDelegate {
     /// Washi 側 g=「次」⟺ 本が RTL。両者が食い違うとき反転する(監査 #2。
     /// 混在方向コレクションでは Washi は本の宣言方向でめくるため、コレクション
     /// の readMode との差もここで吸収される)
-    private var epubHorizontalWheelReversed: Bool {
+    private func epubReversesHorizontalWheel(flipSwipeDirection: Bool) -> Bool {
         let bookRTL = epubPublication?.effectiveReadingDirection == .rtl
         // 実効綴じ方向(コレクション文脈はコレクション設定、単体は本の宣言)
         let effReadsFromLeft = epubCollectionContext?.readsFromLeft ?? !bookRTL
         let gIsNext = bookRTL
-        let fIsNext = effReadsFromLeft != settings.flipSwipeDirection
+        let fIsNext = effReadsFromLeft != flipSwipeDirection
         return gIsNext != fIsNext
     }
 
     /// 実際に(次に)開いたときのリーダー設定。columnMode(s キーの単/見開き
     /// 切替)はビューのセッション状態なので、既存ビューがあれば引き継ぐ
     func plannedEPUBSettings() -> EPUBReaderSettings {
-        var planned = currentEPUBReaderSettings()
+        plannedEPUBSettings(EPUBSettingsFingerprint(settings))
+    }
+
+    private func plannedEPUBSettings(_ settings: EPUBSettingsFingerprint) -> EPUBReaderSettings {
+        var planned = currentEPUBReaderSettings(settings)
         if let epubView {
             planned.columnMode = epubView.settings.columnMode
         }
         return planned
     }
 
-    /// SettingsStore → Washi 設定の同期(applySettings と再入場時に使う)
+    /// SettingsStore → Washi 設定の同期(再入場時に使う)
     func syncEPUBViewSettings() {
+        syncEPUBViewSettings(EPUBSettingsFingerprint(settings))
+    }
+
+    /// 適用中の設定の控え → Washi 設定の同期(applySettings が使う)
+    func syncEPUBViewSettings(_ settings: EPUBSettingsFingerprint) {
         guard let epubView else { return }
-        epubView.settings = plannedEPUBSettings()
+        epubView.settings = plannedEPUBSettings(settings)
     }
 
     /// EPUB ルーペを現在のマウス位置で切り替える。検証時だけ初期位置を固定できる
@@ -352,12 +364,11 @@ extension ReaderWindowController: EPUBReaderViewDelegate {
         }
     }
 
-    /// EPUB ルーペ倍率を設定へ保存し、現在内容を取り直す
+    /// EPUB ルーペ倍率を設定へ保存する。現在内容は、保存を受けた applySettings が一度だけ取り直す
     func adjustEPUBLoupeRate(by delta: Double) {
         let rate = max(1.0, settings.loupeRate + delta)
         settings.loupeRate = rate
         epubLoupe?.rate = rate
-        refreshEPUBLoupeSnapshot()
     }
 
     /// Washi の raw スナップショットを既存 LoupeController の座標系へ詰める
@@ -421,8 +432,8 @@ extension ReaderWindowController: EPUBReaderViewDelegate {
     /// アプリの「ページめくり効果」→ Washi の内蔵スタイル。
     /// カールは delegate(animatePageTurn)が本物の PageCurlOverlay を駆動する
     /// ため、内蔵側は失敗時フォールバックのスライドにしておく
-    var epubPageTurnStyle: EPUBPageTurnStyle {
-        switch settings.pageTurnAnimation {
+    private static func epubPageTurnStyle(for animation: PageTurnAnimation) -> EPUBPageTurnStyle {
+        switch animation {
         case .none: .none
         case .fade, .zoomFade: .fade
         case .slide, .curl: .slide
@@ -435,7 +446,7 @@ extension ReaderWindowController: EPUBReaderViewDelegate {
             view = epubView
         } else {
             view = EPUBOffscreenSettings.makeReaderView()
-            view.settings = currentEPUBReaderSettings()
+            view.settings = currentEPUBReaderSettings(EPUBSettingsFingerprint(settings))
             view.delegate = self
             view.translatesAutoresizingMaskIntoConstraints = false
             // 自動隠しインジケータのためのマウス移動監視(owner に直接イベントが
