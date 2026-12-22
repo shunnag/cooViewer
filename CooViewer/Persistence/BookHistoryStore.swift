@@ -21,15 +21,18 @@ final class BookHistoryStore {
     /// 再配置スキャンしないため。**「在るのに読めなかった」本はここに入れない**
     /// (一過性の失敗で恒久 nil 化しないため。回復すれば読み直せる)
     private var missCache: Set<String> = []
-    /// 再配置候補のファイル名索引(bookmark 付き状態のファイル名集合)。nil=未構築。
+    /// 再配置候補の索引(本のファイル名 → bookmark 付き状態の JSON のファイル名)。nil=未構築。
     /// 状態の無い本の初回オープン毎に relocateState が全状態ファイルをデコード走査
-    /// していた(N=2000 で 1 オープン 52ms を実測。cooViewer-3ri)。この集合に無い
-    /// ファイル名(=新規の本)は走査せず即 nil を返す(O(1))。writeState が増分維持
-    /// し、削除では消さない(別状態が同名を持ち得るため。false positive は走査で
-    /// 無害化され、false negative=移動本の取りこぼしだけ避ければよい)
-    private var relocatableNames: Set<String>?
-    /// 検証用: relocateState が高コストな全走査に入った回数(cooViewer-3ri)
+    /// していた(N=2000 で 1 オープン 52ms を実測。cooViewer-3ri)。索引に無い
+    /// ファイル名(=新規の本)は走査せず即 nil を返し(O(1))、在る名前(01.zip のような
+    /// ありふれた名前を含む)は候補の JSON だけを読む。writeState が増分維持し、削除では
+    /// 消さない(消えた・書き換わった JSON は候補を読み直す時点で外れるので、false positive は
+    /// 無害。false negative=移動本の取りこぼしだけ避ければよい)
+    private var relocationCandidates: [String: [String]]?
+    /// 検証用: relocateState が同名の候補の確認に入った回数(cooViewer-3ri)
     private(set) var relocateFullScanCount = 0
+    /// 検証用: 再配置のために状態ファイルを読んだ数(索引の構築と候補の確認の合計)
+    private(set) var relocationReadCount = 0
     /// 実際に JSON を書き込んだ回数。一冊の保存が複数更新へ分裂していないかを検証する。
     private(set) var stateFileWriteCount = 0
     /// 当セッションで一度でも「在るのに読めなかった」本。以後その本への書き込みを
@@ -210,16 +213,17 @@ final class BookHistoryStore {
         }
         stateCache[path] = state
         missCache.remove(path)
-        // 再配置索引を増分維持: bookmark 付き(移動追跡可能)状態のファイル名を
+        let file = stateURL(forNormalizedPath: path)
+        // 再配置索引を増分維持: bookmark 付き(移動追跡可能)状態を
         // 加える。索引未構築なら次回 ensureRelocationIndex が全体を拾う(3ri)
-        if relocatableNames != nil, state.urlBookmark != nil {
-            relocatableNames?.insert((state.path as NSString).lastPathComponent)
+        if state.urlBookmark != nil {
+            relocationCandidates?.addCandidate(file.lastPathComponent, forBookAt: state.path)
         }
         try? FileManager.default.createDirectory(
             at: directory, withIntermediateDirectories: true)
         guard let data = try? JSONEncoder().encode(state) else { return false }
         do {
-            try data.write(to: stateURL(forNormalizedPath: path), options: .atomic)
+            try data.write(to: file, options: .atomic)
             stateFileWriteCount += 1
             return true
         } catch {
@@ -240,22 +244,16 @@ final class BookHistoryStore {
 
     private func relocateState(toNormalizedPath path: String) -> BookStateRecord? {
         let requestedName = (path as NSString).lastPathComponent
-        // 再配置候補のファイル名索引を一度だけ構築し、索引に無いファイル名
-        // (=どの保存状態とも同名でない新規の本)は全走査せず即 nil を返す
+        // 再配置候補の索引を一度だけ構築し、索引に無いファイル名
+        // (=どの保存状態とも同名でない新規の本)は何も読まず即 nil を返す
         // (cooViewer-3ri。以後は writeState が増分維持)
         ensureRelocationIndex()
-        guard relocatableNames?.contains(requestedName) == true else { return nil }
-        relocateFullScanCount += 1  // 検証用: 高コストな全走査に入った回数(3ri)
-        guard let files = try? FileManager.default.contentsOfDirectory(
-            at: directory, includingPropertiesForKeys: nil) else { return nil }
-        for file in files where file.pathExtension == "json"
-            && file.lastPathComponent != "recents.json" {
-            guard let data = try? Data(contentsOf: file),
-                  var state = try? JSONDecoder().decode(BookStateRecord.self, from: data),
-                  // 未知の新版(version>2)は loadStateResult 同様に触らない。
-                  // v2 構造で再エンコードすると v3 専用フィールドを落として書き戻し、
-                  // 旧ビルドが将来版の状態を破壊してしまう(cooViewer-358)
-                  state.version <= 2,
+        guard let candidates = relocationCandidates?[requestedName] else { return nil }
+        relocateFullScanCount += 1  // 検証用: 同名の候補の確認に入った回数(3ri)
+        for name in candidates {
+            let file = directory.appendingPathComponent(name)
+            // 索引を作った後に変わった・消えた JSON もあるので、候補は必ず読み直して条件を確かめる
+            guard var state = relocatableState(at: file),
                   (state.path as NSString).lastPathComponent == requestedName,
                   state.path != path,
                   let bookmarkData = state.urlBookmark else { continue }
@@ -295,24 +293,33 @@ final class BookHistoryStore {
         return nil
     }
 
-    /// 再配置候補のファイル名索引を一度だけ構築する(cooViewer-3ri)。既存の全状態
-    /// ファイルを 1 回だけ走査し、bookmark 付き(=移動追跡できる)状態のファイル名を
-    /// 集める。以後は writeState が増分維持するので、走査はセッション毎 1 回で済む。
-    /// version>2 は relocateState の走査でも触らないので索引にも入れない
+    /// 移動を追える状態(bookmark 付き・既知の版)だけを読む。索引の構築と候補の確認で同じ条件を使う
+    private func relocatableState(at file: URL) -> BookStateRecord? {
+        relocationReadCount += 1
+        guard let data = try? Data(contentsOf: file),
+              let state = try? JSONDecoder().decode(BookStateRecord.self, from: data),
+              // 未知の新版(version>2)は loadStateResult 同様に触らない。
+              // v2 構造で再エンコードすると v3 専用フィールドを落として書き戻し、
+              // 旧ビルドが将来版の状態を破壊してしまう(cooViewer-358)
+              state.version <= 2, state.urlBookmark != nil else { return nil }
+        return state
+    }
+
+    /// 再配置候補の索引を一度だけ構築する(cooViewer-3ri)。既存の全状態
+    /// ファイルを 1 回だけ走査し、移動を追える状態を本のファイル名ごとに
+    /// 集める。以後は writeState が増分維持するので、走査はセッション毎 1 回で済む
     private func ensureRelocationIndex() {
-        guard relocatableNames == nil else { return }
-        var names: Set<String> = []
+        guard relocationCandidates == nil else { return }
+        var candidates: [String: [String]] = [:]
         if let files = try? FileManager.default.contentsOfDirectory(
             at: directory, includingPropertiesForKeys: nil) {
             for file in files where file.pathExtension == "json"
                 && file.lastPathComponent != "recents.json" {
-                guard let data = try? Data(contentsOf: file),
-                      let state = try? JSONDecoder().decode(BookStateRecord.self, from: data),
-                      state.version <= 2, state.urlBookmark != nil else { continue }
-                names.insert((state.path as NSString).lastPathComponent)
+                guard let state = relocatableState(at: file) else { continue }
+                candidates.addCandidate(file.lastPathComponent, forBookAt: state.path)
             }
         }
-        relocatableNames = names
+        relocationCandidates = candidates
     }
 
     // MARK: - 最近使った本
@@ -887,5 +894,13 @@ final class BookHistoryStore {
             return normalize(path)
         }
         return nil
+    }
+}
+
+private extension [String: [String]] {
+    /// 本のパスのファイル名へ、その状態の JSON を加える。保存のたびに呼ばれるので同じ JSON は重ねず、見つけた順を保つ
+    mutating func addCandidate(_ stateFileName: String, forBookAt path: String) {
+        let name = (path as NSString).lastPathComponent
+        if self[name]?.contains(stateFileName) != true { self[name, default: []].append(stateFileName) }
     }
 }

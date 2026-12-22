@@ -484,6 +484,55 @@ final class BookHistoryStoreTests: XCTestCase {
                        "同名の本は移動候補として走査する(false negative を出さない)")
     }
 
+    /// 同名の状態があっても、読み直すのはその名前の状態だけにする(索引を作る最初の 1 巡は全件)
+    func testSameNameMissReadsOnlyTheStatesOfThatName() throws {
+        func save(_ name: String, in folder: String) throws {
+            try FileManager.default.createDirectory(at: tempDir.appendingPathComponent(folder),
+                                                    withIntermediateDirectories: true)
+            let path = try makeBookFile("\(folder)/\(name)")
+            store.save(displayName: name, path: path,
+                       settings: .init(readMode: nil, sortMode: nil, marks: PageMarks(),
+                                       bookmarks: [.init(name: folder, pageIndex: 1)]))
+        }
+        for index in 0..<6 { try save("volume\(index).zip", in: "series") }
+        try save("01.zip", in: "a")
+        try save("01.zip", in: "b")
+
+        let session = BookHistoryStore(defaults: defaults, directory: stateDir)
+        XCTAssertNil(session.settings(displayName: "new.zip", path: "\(tempDir.path)/new.zip"))
+        XCTAssertEqual(session.relocationReadCount, 8, "索引は最初の参照ミスで一度だけ全件から作る")
+        XCTAssertNil(session.settings(displayName: "01.zip", path: "\(tempDir.path)/c/01.zip"))
+        XCTAssertEqual(session.relocationReadCount, 8 + 2, "同名の 2 件だけを確かめる")
+        XCTAssertNil(session.settings(displayName: "other.zip", path: "\(tempDir.path)/other.zip"))
+        XCTAssertEqual(session.relocationReadCount, 8 + 2)
+    }
+
+    /// 索引を作った後に保存した本も、パスのハッシュと違う名前の状態ファイルも、移動先から見つかる
+    func testRelocationFindsStatesSavedAfterTheIndexAndFilesWithOtherNames() throws {
+        func bookmarks(_ name: String) -> SavedBookSettings {
+            .init(readMode: nil, sortMode: nil, marks: PageMarks(), bookmarks: [.init(name: name, pageIndex: 1)])
+        }
+        let renamed = try makeBookFile("renamed-state.zip")
+        store.save(displayName: "renamed-state.zip", path: renamed, settings: bookmarks("renamed"))
+        let stateFile = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: stateDir, includingPropertiesForKeys: nil)
+            .first { $0.pathExtension == "json" && $0.lastPathComponent != "recents.json" })
+        try FileManager.default.moveItem(at: stateFile, to: stateDir.appendingPathComponent("copied.json"))
+
+        let session = BookHistoryStore(defaults: defaults, directory: stateDir)
+        XCTAssertNil(session.settings(displayName: "new.zip", path: "\(tempDir.path)/new.zip"))  // 索引を作る
+        let late = try makeBookFile("late.zip")
+        session.save(displayName: "late.zip", path: late, settings: bookmarks("late"))
+
+        let moved = tempDir.appendingPathComponent("moved")
+        try FileManager.default.createDirectory(at: moved, withIntermediateDirectories: true)
+        for (path, name) in [(renamed, "renamed"), (late, "late")] {
+            let target = moved.appendingPathComponent((path as NSString).lastPathComponent)
+            try FileManager.default.moveItem(atPath: path, toPath: target.path)
+            XCTAssertEqual(session.settings(displayName: name, path: target.path)?.bookmarks.first?.name, name)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stateDir.appendingPathComponent("copied.json").path))
+    }
+
     func testReconciledIndexFollowsPagePath() {
         func entry(_ path: String) -> PageEntry {
             PageEntry(id: 0, name: (path as NSString).lastPathComponent,
