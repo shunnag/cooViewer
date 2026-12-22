@@ -98,15 +98,18 @@ actor EPUBStagingArea {
             min(totalCap, availableCapacity / max(totalShare, 1))
         }
 
-        /// 空き容量判定(純粋関数)。不明な空きと負の入力は安全側でコピーしない。
-        /// `liveBytes` は生存中コピーと進行中の予約の合計。差で比べて加算のオーバーフローを避ける
+        /// あと 1 つのファイルに使ってよい大きさ(純粋関数)。サイズの分からない内容を書くときの上限にも使う。
+        /// 不明な空きと負の入力は安全側で nil。`liveBytes` は生存中コピーと進行中の予約の合計
+        func room(liveBytes: Int64, availableCapacity: Int64?) -> Int64? {
+            guard liveBytes >= 0, let availableCapacity, availableCapacity >= 0 else { return nil }
+            let room = min(availableCapacity - headroom, totalBudget(availableCapacity: availableCapacity) - liveBytes)
+            return room >= 0 ? room : nil
+        }
+
+        /// 空き容量判定(純粋関数)
         func hasRoom(forFileOfSize size: Int, liveBytes: Int64, availableCapacity: Int64?) -> Bool {
-            guard size >= 0, liveBytes >= 0, let availableCapacity,
-                  availableCapacity >= Int64(size) else { return false }
-            let size = Int64(size)
-            guard availableCapacity - size >= headroom else { return false }
-            let budget = totalBudget(availableCapacity: availableCapacity)
-            return size <= budget && liveBytes <= budget - size
+            guard size >= 0, let room = room(liveBytes: liveBytes, availableCapacity: availableCapacity) else { return false }
+            return Int64(size) <= room
         }
     }
 

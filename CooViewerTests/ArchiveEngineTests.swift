@@ -240,6 +240,85 @@ final class ArchiveEngineTests: XCTestCase {
         XCTAssertNil(engine.contents(ofEntry: 0))
     }
 
+    /// ファイルへの展開は、全形式でメモリへの展開と同じバイト列を書き、途中の名前を残さない(cooViewer-b4xr.9)。
+    func testExtractWritesTheBytesOfReadContentsForEveryFixture() throws {
+        let output = tempDir.appendingPathComponent("out", isDirectory: true)
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        let unknown = tempDir.appendingPathComponent("unknown.rar")
+        try unknownSizeRAR5(payload: Data((0..<700_000).map { UInt8(truncatingIfNeeded: $0 &* 31) })).write(to: unknown)
+        for fixture in try fixtures() + [Fixture(name: "unknown-size", url: unknown)] {
+            let reading = try XCTUnwrap(KaitoKitEngine(file: fixture.url.path, role: .primary))
+            let writing = try XCTUnwrap(KaitoKitEngine(file: fixture.url.path, role: .primary))
+            for index in 0..<reading.numberOfEntries() where !reading.entryIsDirectory(index) {
+                let context = "\(fixture.name):\(index)"
+                let expected = try reading.readContents(ofEntry: index)
+                let url = output.appendingPathComponent("entry")
+                try Data("前の試行".utf8).write(to: url)
+                XCTAssertEqual(try writing.extract(entry: index, to: url, byteLimit: Int64(expected.count)),
+                               Int64(expected.count), context)
+                XCTAssertEqual(try Data(contentsOf: url), expected, context)
+                let mode = try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int
+                XCTAssertEqual(mode, 0o600, context)
+                XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: output.path), ["entry"], context)
+                try FileManager.default.removeItem(at: url)
+                // 上限を 1 バイトでも超える内容は、失敗ではなく nil で断る。
+                XCTAssertNil(try writing.extract(entry: index, to: url, byteLimit: Int64(expected.count) - 1), context)
+                XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: output.path), [], context)
+            }
+        }
+    }
+
+    /// 失敗の理由は readContents と同じで、読めた分までのファイルも残さない。
+    func testExtractFailsLikeReadContentsAndLeavesNothingBehind() throws {
+        let output = tempDir.appendingPathComponent("out", isDirectory: true)
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        // 検査値の不一致は最後の読み取りで分かるため、それまでの分は既に書いている。
+        var damaged = TestFixtures.storedZip(entries: [(Array("page.bin".utf8), Data(count: 600_000))])
+        damaged[300_000] = 1
+        let encrypted = try makeEncryptedZIP(payload: Data("暗号化エントリ".utf8))
+        let payload = Data(repeating: 65, count: 300_000)
+        var small = KaitoKitEngine.options(role: .primary)
+        small.limits.maxInMemorySize = 299_999
+        let cases: [(String, KaitoKitEngine, Int32, KaitoError?)] = [
+            ("番号外", try KaitoKitEngine(data: damaged, options: KaitoKitEngine.options(role: .primary)), 1, .notFound("entry 1")),
+            ("検査値", try KaitoKitEngine(data: damaged, options: KaitoKitEngine.options(role: .primary)), 0, .checksumMismatch(entry: 0)),
+            ("宣言より短い", try KaitoKitEngine(data: unknownSizeRAR5(payload: payload, declaredSize: 300_001),
+                                       options: KaitoKitEngine.options(role: .primary)), 0, nil),
+            ("パスワードなし", try KaitoKitEngine(file: encrypted.path, options: KaitoKitEngine.options(role: .primary)), 0, .passwordRequired),
+            ("宣言サイズの上限", try KaitoKitEngine(data: TestFixtures.storedZip(entries: [(Array("page.bin".utf8), payload)]),
+                                          options: small), 0, .limitExceeded("in-memory entry size")),
+            ("不明サイズの上限", try KaitoKitEngine(data: unknownSizeRAR5(payload: payload), options: small), 0,
+             .limitExceeded("in-memory entry size")),
+        ]
+        for (name, engine, index, expected) in cases {
+            var reading: KaitoError?
+            XCTAssertThrowsError(try engine.readContents(ofEntry: index), name) { reading = $0 as? KaitoError }
+            let error = try XCTUnwrap(reading, name)
+            if let expected { XCTAssertEqual(error, expected, name) }
+            XCTAssertThrowsError(try engine.extract(entry: index, to: output.appendingPathComponent("entry"),
+                                                    byteLimit: .max), name) {
+                XCTAssertEqual($0 as? KaitoError, error, name)
+            }
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: output.path), [], name)
+        }
+    }
+
+    func testCancelledExtractThrowsAndLeavesNothingBehind() async throws {
+        let output = tempDir.appendingPathComponent("out", isDirectory: true)
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        let data = TestFixtures.storedZip(entries: [(Array("page.bin".utf8), Data(count: 600_000))])
+        let task = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            let engine = try KaitoKitEngine(data: data, options: KaitoKitEngine.options(role: .primary))
+            return try engine.extract(entry: 0, to: output.appendingPathComponent("entry"), byteLimit: .max)
+        }
+        do {
+            _ = try await task.value
+            XCTFail("取消し後は書き終えない")
+        } catch { XCTAssertTrue(error is CancellationError, "\(error)") }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: output.path), [])
+    }
+
     /// サイズ不明フラグを持つ格納 RAR5 を手組みし、外部ツールなしで検証する。
     private func unknownSizeRAR5(payload: Data, declaredSize: UInt64? = nil) -> Data {
         func vint(_ value: UInt64) -> Data {

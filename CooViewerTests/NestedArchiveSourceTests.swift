@@ -1,4 +1,5 @@
 import AppKit
+import os
 import PDFKit
 import XCTest
 
@@ -36,6 +37,79 @@ final class NestedArchiveSourceTests: XCTestCase {
         XCTAssertFalse(ArchiveSource.nestedTempHasRoom(size: 1, usedBytes: 4 << 30, availableCapacity: 100 << 30))
         XCTAssertFalse(ArchiveSource.nestedTempHasRoom(size: 100, usedBytes: 0, availableCapacity: 999))
         XCTAssertTrue(ArchiveSource.nestedTempHasRoom(size: 1 << 20, usedBytes: 0, availableCapacity: 10 << 30))
+    }
+
+    /// 非機微な書庫/PDF の子は、全体をヒープへ溜めずに一時ファイルへ書く。中身の解析が先に要る EPUB と、
+    /// 暗号化された祖先の子は従来どおりメモリへ読む(設計書 §2.4、cooViewer-b4xr.9)。
+    func testOnlyPlainArchiveAndPDFChildrenAreWrittenWithoutReadingThemIntoMemory() async throws {
+        let document = PDFDocument()
+        document.insert(try XCTUnwrap(PDFPage(image: try XCTUnwrap(NSImage(data: png(width: 40))))), at: 0)
+        let pdf = try XCTUnwrap(document.dataRepresentation())
+        let inner = zipData([("page.avifs", png(width: 2))])
+        let url = try writeZip(named: "routing.zip", [
+            ("cover.avifs", png(width: 3)), ("inner.zip", inner), ("inner.pdf", pdf), ("broken.epub", Data([1, 2, 3])),
+        ])
+        for sensitive in [false, true] {
+            let reads = OSAllocatedUnfairLock(initialState: NestedReadRecordingEngine.Reads())
+            let factory = ArchiveEngineFactory(
+                openFile: ArchiveEngineFactory.live.openFile,
+                openData: { data, role in
+                    guard let engine = try ArchiveEngineFactory.live.openData(data, role) else { return nil }
+                    return data == inner ? engine : NestedReadRecordingEngine(engine: engine, reads: reads)
+                })
+            let source = try ArchiveSource(url: url, persistenceKey: .file(path: url.path), sensitive: sensitive,
+                                           engineFactory: factory, retryPolicy: .immediate)
+            let entries = try await source.entries()
+            XCTAssertEqual(entries.map(\.pathInBook), ["cover.avifs", "inner.zip/page.avifs", "inner.pdf/000000"])
+            let observed = reads.withLock { $0 }
+            XCTAssertEqual(observed.memory, sensitive ? [1, 2, 3] : [3], "機微: \(sensitive)")
+            XCTAssertEqual(observed.files, sensitive ? [] : [1, 2], "機微: \(sensitive)")
+            for (entry, width) in zip(entries, [3, 2]) {
+                let image = try await source.image(for: entry, maxPixelSize: nil)
+                XCTAssertEqual(image.width, width)
+            }
+        }
+    }
+
+    /// 展開し終えて初めて壊れていると分かる子も、除外として数え、書きかけのファイルを残さない。
+    func testDamagedNestedDataIsExcludedAndLeavesNoTemporaryFile() async throws {
+        let marker = "damaged-\(UUID().uuidString).zip"
+        let child = zipData([("page.avifs", png(width: 2)), ("padding.bin", Data(count: 600_000))])
+        var outer = zipData([("cover.avifs", png(width: 3)), (marker, child)])
+        let start = try XCTUnwrap(outer.range(of: child)).lowerBound
+        outer[start + 400_000] = 1
+        let url = tempDir.appendingPathComponent("damaged.zip")
+        try outer.write(to: url)
+        let source = try ArchiveSource(url: url)
+        let entries = try await source.entries()
+        XCTAssertEqual(entries.map(\.pathInBook), ["cover.avifs"])
+        let excluded = await source.excludedChildCount()
+        XCTAssertEqual(excluded, 1)
+        let roots = await source.nestedRootsForTesting
+        XCTAssertEqual(roots.count, 1)
+        for root in roots {
+            XCTAssertEqual((try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? [], [])
+        }
+    }
+
+    /// サイズの分からない子も、残り容量を超えた時点で書くのをやめて省く。
+    func testUnknownSizeChildStopsAtTheRemainingSpace() async throws {
+        let child = zipData([("page.avifs", png(width: 2))])
+        let factory = ArchiveEngineFactory(openFile: ArchiveEngineFactory.live.openFile, openData: { data, role in
+            guard data == Data([0]) else { return try ArchiveEngineFactory.live.openData(data, role) }
+            return SpoolTestArchiveEngine(groups: [-1], probe: SpoolEngineProbe(
+                fileExtension: "zip", data: child, declaredSizes: [nil]))
+        })
+        for (room, expected) in [(child.count - 1, 0), (child.count, 1)] {
+            let capacity = 256 << 20 + Int64(room)
+            let pages = try await ArchiveSource.$testingNestedAvailableCapacity.withValue({ _ in capacity }) {
+                let source = try ArchiveSource(data: Data([0]), name: "outer.7z", nestingDepth: 0,
+                                               unlocker: NestedUnlocker(), persistenceKey: .file(path: "/unknown-size.7z"),
+                                               sensitive: false, engineFactory: factory)
+                return try await source.entries()
+            }
+            XCTAssertEqual(pages.count, expected, "残り \(room) バイト")
+        }
     }
 
     func testInsufficientSpaceSkipsNestedTempWrite() async throws {
@@ -583,4 +657,38 @@ final class NestedArchiveSourceTests: XCTestCase {
         XCTAssertTrue(fm.fileExists(
             atPath: cacheRoot.appendingPathComponent("K/1000000@256.heic").path))
     }
+}
+
+/// 実物の書庫を読みながら、どのエントリをメモリへ・どのエントリをファイルへ展開したかを記録する。
+private final class NestedReadRecordingEngine: ArchiveEngine {
+    struct Reads {
+        var memory: [Int32] = []
+        var files: [Int32] = []
+    }
+    private let engine: any ArchiveEngine
+    private let reads: OSAllocatedUnfairLock<Reads>
+
+    init(engine: any ArchiveEngine, reads: OSAllocatedUnfairLock<Reads>) {
+        self.engine = engine
+        self.reads = reads
+    }
+
+    func contents(ofEntry index: Int32) -> Data? { engine.contents(ofEntry: index) }
+    func readContents(ofEntry index: Int32) throws -> Data {
+        reads.withLock { $0.memory.append(index) }
+        return try engine.readContents(ofEntry: index)
+    }
+    func extract(entry index: Int32, to fileURL: URL, byteLimit: Int64) throws -> Int64? {
+        reads.withLock { $0.files.append(index) }
+        return try engine.extract(entry: index, to: fileURL, byteLimit: byteLimit)
+    }
+    func numberOfEntries() -> Int32 { engine.numberOfEntries() }
+    func name(ofEntry index: Int32) -> String? { engine.name(ofEntry: index) }
+    func uncompressedSize(ofEntry index: Int32) -> Int64 { engine.uncompressedSize(ofEntry: index) }
+    func entryHasSize(_ index: Int32) -> Bool { engine.entryHasSize(index) }
+    func entryIsDirectory(_ index: Int32) -> Bool { engine.entryIsDirectory(index) }
+    func entryIsEncrypted(_ index: Int32) -> Bool { engine.entryIsEncrypted(index) }
+    func isEncrypted() -> Bool { engine.isEncrypted() }
+    func setPassword(_ password: String) { engine.setPassword(password) }
+    func solidGroup(ofEntry index: Int32) -> Int32 { engine.solidGroup(ofEntry: index) }
 }

@@ -12,6 +12,10 @@ protocol ArchiveEngine: AnyObject {
     /// (`KaitoError.io` 等)と誤パスワードを区別するために使う(cooViewer-3tfd)。
     /// 既定は `contents(ofEntry:)` の nil を「見つからない」として投げる
     func readContents(ofEntry index: Int32) throws -> Data
+    /// 展開結果をメモリに溜めず、所有者だけが読めるファイルへ書いて書いたバイト数を返す。byteLimit を
+    /// 超えると分かれば nil を返す。失敗の理由は `readContents(ofEntry:)` と同じ。fileURL に現れるのは
+    /// 最後まで検証できた内容だけで、それ以外では何も残さない(設計書 §2.4、cooViewer-b4xr.9)
+    func extract(entry index: Int32, to fileURL: URL, byteLimit: Int64) throws -> Int64?
     /// 展開後サイズ。サイズ不明または無効な番号では `Int64.max` を返す。
     func uncompressedSize(ofEntry index: Int32) -> Int64
     func entryHasSize(_ index: Int32) -> Bool
@@ -38,6 +42,14 @@ extension ArchiveEngine {
             throw KaitoError.notFound("entry \(index)")
         }
         return data
+    }
+    /// 逐次に読めないエンジン(テストの偽エンジン)向けの既定。
+    func extract(entry index: Int32, to fileURL: URL, byteLimit: Int64) throws -> Int64? {
+        let data = try readContents(ofEntry: index)
+        guard Int64(data.count) <= byteLimit else { return nil }
+        try data.write(to: fileURL, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+        return Int64(data.count)
     }
 }
 
@@ -261,7 +273,15 @@ final class KaitoKitEngine: ArchiveEngine {
 
     /// 従来の nil 条件(無効な番号・未設定パスワード)も KaitoError で表す
     func readContents(ofEntry index: Int32) throws -> Data {
-        do { return try readCurrentContents(ofEntry: index) }
+        try retryingWithoutQuickOpen { try readAll(readableEntry(at: index)) }
+    }
+
+    func extract(entry index: Int32, to fileURL: URL, byteLimit: Int64) throws -> Int64? {
+        try retryingWithoutQuickOpen { try writeAll(readableEntry(at: index), to: fileURL, byteLimit: byteLimit) }
+    }
+
+    private func retryingWithoutQuickOpen<Value>(_ read: () throws -> Value) throws -> Value {
+        do { return try read() }
         catch {
             guard options.rar5QuickOpenPolicy != .never, !quickOpenRecoveryAttempted,
                   ArchiveQuickOpenPolicy.isVerificationMismatch(error) else { throw error }
@@ -271,14 +291,14 @@ final class KaitoKitEngine: ArchiveEngine {
             reader = replacement
             options = safeOptions
             // 再試行は一度だけ。同じ一覧と確認できた通常索引の reader に限る。
-            return try readCurrentContents(ofEntry: index)
+            return try read()
         }
     }
 
-    private func readCurrentContents(ofEntry index: Int32) throws -> Data {
+    private func readableEntry(at index: Int32) throws -> ArchiveEntry {
         guard let entry = entry(at: index) else { throw KaitoError.notFound("entry \(index)") }
         guard !entry.isEncrypted || reader.password != nil else { throw KaitoError.passwordRequired }
-        return try readAll(entry)
+        return entry
     }
 
     /// reopen は未検証の一覧と不一致の状態も共有するため、元の入力から解析し直す。
@@ -332,6 +352,49 @@ final class KaitoKitEngine: ArchiveEngine {
             result.append(contentsOf: buffer[..<count])
         }
         return result
+    }
+
+    /// readAll と同じ読み取り単位・宣言サイズ不足時の失敗で、読んだ分から順にファイルへ書く。メモリには
+    /// 載せないが、開ける子の範囲を変えないよう maxInMemorySize の上限も同じに保つ。CRC や認証の判定は
+    /// 最後の読み取りで出るため別名で書き、読み切ったときだけ正式な名前にする。別名は長いエントリ名から
+    /// 作らない(設計書 §2.4、cooViewer-b4xr.9)。
+    private func writeAll(_ entry: ArchiveEntry, to fileURL: URL, byteLimit: Int64) throws -> Int64? {
+        let stream = try reader.streamForRandomAccess(entry)
+        let declaredSize = entry.uncompressedSize
+        let limit = UInt64(max(0, byteLimit))
+        if let declaredSize {
+            guard declaredSize <= limits.maxInMemorySize else { throw KaitoError.limitExceeded("in-memory entry size") }
+            guard declaredSize <= limit else { return nil }
+        }
+        let partialPath = fileURL.deletingLastPathComponent()
+            .appendingPathComponent("\(UUID().uuidString).partial", isDirectory: false).path
+        let descriptor = Darwin.open(partialPath, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+        guard descriptor >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        let output = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        var isComplete = false
+        defer { if !isComplete { unlink(partialPath) } }
+        let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: 256 * 1_024, alignment: 16)
+        defer { buffer.deallocate() }
+        var written: UInt64 = 0
+        while written < declaredSize ?? .max {
+            try Task.checkCancellation()
+            let wanted = Int(min(UInt64(buffer.count), (declaredSize ?? .max) - written))
+            let count = try stream.read(into: UnsafeMutableRawBufferPointer(rebasing: buffer[..<wanted]))
+            guard count > 0 else {
+                if declaredSize != nil { throw KaitoError.truncated }
+                break
+            }
+            // 1 回は 256 KiB 以下で、上限の判定を毎回通るため加算は溢れない。
+            written += UInt64(count)
+            guard written <= limits.maxInMemorySize else { throw KaitoError.limitExceeded("in-memory entry size") }
+            guard written <= limit else { return nil }
+            try output.write(contentsOf: Data(bytesNoCopy: buffer.baseAddress!, count: count, deallocator: .none))
+        }
+        try output.close()
+        // 再試行では、前の試行の子がまだ同じ名前のファイルを読んでいることがある。中身を書き換えず名前だけ差し替える。
+        guard rename(partialPath, fileURL.path) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        isComplete = true
+        return Int64(written)
     }
 
     func uncompressedSize(ofEntry index: Int32) -> Int64 {

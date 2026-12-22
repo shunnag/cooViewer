@@ -188,6 +188,7 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
     var spoolWaiterCount: Int { spoolWaiters.count }
     var spoolDirectoryForTesting: URL? { spoolDirectory }
     var nestedArchivesForTesting: [ArchiveSource] { children.compactMap { $0 as? ArchiveSource } }
+    var nestedRootsForTesting: [URL] { nestedRoots }
     private var recentRawData: [(id: Int, data: Data)] = []
     /// 主書庫で読み終え、actor の外で書き込んでいるページ。読み取りの間に並んだ同じページの要求は書き込みの
     /// 完了より先に届くため、これで応えないと低速媒体や solid の先頭からもう一度読んでしまう(cooViewer-b4xr.9)。
@@ -829,6 +830,8 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
             factory: engineFactory, policy: retryPolicy, powerState: powerState, spoolPool: nestedSpoolPool,
             poolSizing: extractorPoolSizing, writeTemp: { candidate, data in
                 try await self.writeNestedTemp(candidate, data: data, root: root, availableCapacity: availableCapacity)
+            }, extractTemp: { candidate in
+                try await self.extractNestedTemp(candidate, root: root, availableCapacity: availableCapacity)
             })
         await nestedRootCleanup?.value
         let prepared = try await AssemblyPreparation.run(
@@ -920,6 +923,15 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         let spoolPool: NestedArchiveSpoolPool?
         let poolSizing: @Sendable (Bool) -> Int
         let writeTemp: @Sendable ((index: Int32, path: String), Data) async throws -> URL?
+        let extractTemp: @Sendable ((index: Int32, path: String)) async throws -> URL?
+    }
+
+    /// 準備係へ渡すネスト子の中身。
+    private enum NestedChildContents: Sendable {
+        /// 解析が先に要る EPUB と、平文を disk に置きたくない機微な子。
+        case memory(Data)
+        /// 非機微な書庫/PDF。展開しながら書いた一時ファイル。
+        case file(URL)
     }
 
     /// ネスト子はすでにローカル一時領域またはメモリ上へ展開済みのため、
@@ -941,8 +953,15 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         }
         // 展開の同期 read が親 actor を占有すると、停止したマウントから戻るまで
         // build の期限切れ応答も遅れる。子の非同期準備だけが期限で待機を打ち切れる(設計書 §2.4、§7.4)。
-        guard let data = try nestedChildData(candidate) else { return .skipped }
-        let prepared = try await Self.prepareReadableNestedChild(candidate, data: data, context: context)
+        let contents: NestedChildContents
+        if isEPUB || context.sensitive {
+            guard let data = try nestedChildData(candidate) else { return .skipped }
+            contents = .memory(data)
+        } else {
+            guard let fileURL = try await context.extractTemp(candidate) else { return .skipped }
+            contents = .file(fileURL)
+        }
+        let prepared = try await Self.prepareReadableNestedChild(candidate, contents: contents, context: context)
         if case .ready(let child) = prepared {
             if spoolSettingsConfigured { await child.source.configureSpooling(sizeLimit: spoolSizeLimit) }
             if mediaProfileApplied {
@@ -953,7 +972,8 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
     }
 
     private static func prepareReadableNestedChild(_ candidate: (index: Int32, path: String),
-                                                  data: Data, context: NestedPreparationContext)
+                                                  contents: NestedChildContents,
+                                                  context: NestedPreparationContext)
         async throws -> AssemblyChildPreparation {
         let isEPUB = SupportedTypes.isEPUBName(candidate.path)
         let sensitive = context.sensitive
@@ -972,10 +992,18 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         // RAM 常駐(プールで共有/複製)が重い大きな書庫/PDF は現行の平文 temp へ
         // フォールバックする(EPUB は 6ax/c6s.23 によりスキップ)。非機微な子は
         // 従来どおり temp 経由で挙動・性能を変えず、機微性は子孫へ伝播する
-        let useMemory = sensitive && Int64(data.count) <= Self.nestedInMemoryLimit
+        let data: Data? = if case .memory(let data) = contents { data } else { nil }
+        let inMemory = data.flatMap { sensitive && Int64($0.count) <= Self.nestedInMemoryLimit ? $0 : nil }
+        // 書庫/PDF をファイルから開くときの置き場所。上限を超えた機微な子だけ、ここで平文を書き出す。
+        func tempFile() async throws -> URL? {
+            switch contents {
+            case .file(let fileURL): return fileURL
+            case .memory(let data): return try await context.writeTemp(candidate, data)
+            }
+        }
         let isPDF = SupportedTypes.isPDFName(candidate.path)
         let child: any BookSource
-        if isEPUB {
+        if isEPUB, let data {
             // cooViewer-cj2/oxr.44: 通常のリフロー/DRM/破損 EPUB はメモリ上の
             // OCF 解析で先に棄却し、採用しない全データを平文 temp へ書き出さない。
             let probe = try EPUBPublication(data: data, displayURL: URL(fileURLWithPath: candidate.path))
@@ -985,7 +1013,7 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
             let imageOnlyPageInfos = probe.isFixedLayout
                 ? nil : EPUBImageOnlyHeuristic.imageOnlyPageInfos(probe)
             if !probe.isFixedLayout, imageOnlyPageInfos == nil {
-                guard !sensitive || useMemory else { return .skipped }
+                guard !sensitive || inMemory != nil else { return .skipped }
                 let url = try ArchiveEPUBReference.url(key: childKey, occurrences: occurrences, data: data)
                 let read = context.readEPUB
                 child = ArchiveReflowEPUBSource(url: url, sensitive: sensitive, hasDuplicateName: occurrences.contains { $0 > 0 }) {
@@ -995,7 +1023,7 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
                 // c6s.23: probe が OCF の Data を保持するため、そのまま子へ渡せば
                 // 6ax の平文 temp 禁止を守れる。実サイズが上限超なら temp へ
                 // フォールバックせずスキップする(PDF/書庫との非対称は意図的)
-                guard useMemory else { return .skipped }
+                guard inMemory != nil else { return .skipped }
                 child = try EPUBSource(publication: probe, url: URL(fileURLWithPath: candidate.path),
                                        precomputedImageOnlyPageInfos: imageOnlyPageInfos)
             } else {
@@ -1013,25 +1041,25 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
                 }
             }
         } else if isPDF {
-            if useMemory {
-                child = try PDFSource(data: data)
+            if let inMemory {
+                child = try PDFSource(data: inMemory)
             } else {
-                guard let fileURL = try await context.writeTemp(candidate, data) else { return .skipped }
+                guard let fileURL = try await tempFile() else { return .skipped }
                 do { child = try PDFSource(url: fileURL) }
                 catch {
                     try? FileManager.default.removeItem(at: fileURL)
                     throw error
                 }
             }
-        } else if useMemory {
+        } else if let inMemory {
             let nested = try ArchiveSource(
-                data: data, name: candidate.path, nestingDepth: nestingDepth + 1,
+                data: inMemory, name: candidate.path, nestingDepth: nestingDepth + 1,
                 unlocker: unlocker, persistenceKey: childKey, sensitive: true, memberOccurrences: occurrences,
                 engineFactory: engineFactory, retryPolicy: retryPolicy, powerState: powerState,
                 nestedSpoolPool: context.spoolPool, extractorPoolSizing: extractorPoolSizing)
             child = nested
         } else {
-            guard let fileURL = try await context.writeTemp(candidate, data) else { return .skipped }
+            guard let fileURL = try await tempFile() else { return .skipped }
             do {
                 child = try ArchiveSource(
                     url: fileURL, nestingDepth: nestingDepth + 1,
@@ -1059,13 +1087,6 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         return try await AssemblyPreparation.finishOwnedChild(child)
     }
 
-    /// ネスト候補の展開後バイト(zip 爆弾ガード付き、temp には書かない)。
-    /// zip 爆弾対策: この経路は開いた瞬間に自動展開されるため、展開後サイズが
-    /// 判るエントリは contents(ofEntry:) で全展開する前に上限で弾く。判定は
-    /// 64bit の uncompressedSizeOfEntry: を使う(sizeOfEntry: は 32bit で桁溢れ
-    /// するため爆弾検出に使えない)。サイズ不明(entryHasSize: が false)の形式は
-    /// ストリーミング展開 API が無く事前判定できないので通す — 既知の残存リスク。
-    /// サイズ未申告で 0 等が返っても上限以下として通し、正規エントリは弾かない
     private func primaryContents(ofEntry index: Int32) -> Data? {
         guard let archive else { return nil }
         primaryHasDecodedState = true
@@ -1108,7 +1129,19 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         return try nestedChildData(candidate)
     }
 
+    /// ネスト候補の展開後バイト(temp には書かない)。
     private func nestedChildData(_ candidate: (index: Int32, path: String)) throws -> Data? {
+        try archiveForNestedChild(candidate)?.readContents(ofEntry: candidate.index)
+    }
+
+    /// ネスト候補を展開してよければ主書庫を返す。
+    /// zip 爆弾対策: この経路は開いた瞬間に自動展開されるため、展開後サイズが
+    /// 判るエントリは全展開する前に上限で弾く。判定は
+    /// 64bit の uncompressedSizeOfEntry: を使う(sizeOfEntry: は 32bit で桁溢れ
+    /// するため爆弾検出に使えない)。サイズ不明(entryHasSize: が false)の形式は
+    /// 事前に判定できないので通し、展開しながらエンジンの上限と、temp へ書く子では残り容量で止める。
+    /// サイズ未申告で 0 等が返っても上限以下として通し、正規エントリは弾かない
+    private func archiveForNestedChild(_ candidate: (index: Int32, path: String)) -> (any ArchiveEngine)? {
         guard let archive else { return nil }
         if archive.entryHasSize(candidate.index) {
             let uncompressedSize = archive.uncompressedSize(ofEntry: candidate.index)
@@ -1116,7 +1149,7 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         }
         primaryHasDecodedState = true
         primaryCursor = Int(candidate.index) + 1
-        return try archive.readContents(ofEntry: candidate.index)
+        return archive
     }
 
     /// ネスト子を一時領域へ書き出す(<pid>-<uuid>-nested/)。非機微な子、または
@@ -1137,30 +1170,52 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         return root
     }
 
+    /// 既定スプールと同じ 4 GiB を本ごとの上限にし、空きの 1/10 と 256 MiB の余裕も守る。
+    private static let nestedTempPolicy = EPUBStagingArea.SpacePolicy(totalCap: defaultSpoolSizeLimit)
+
     /// 空き容量と累計の判定は注入可能な純関数にまとめる。
     static func nestedTempHasRoom(size: Int, usedBytes: Int64, availableCapacity: Int64?) -> Bool {
-        // 既定スプールと同じ 4 GiB を本ごとの上限にし、空きの 1/10 と 256 MiB の余裕も守る。
-        EPUBStagingArea.SpacePolicy(totalCap: defaultSpoolSizeLimit).hasRoom(
-            forFileOfSize: size, liveBytes: usedBytes, availableCapacity: availableCapacity)
+        nestedTempPolicy.hasRoom(forFileOfSize: size, liveBytes: usedBytes, availableCapacity: availableCapacity)
     }
 
     private func writeNestedTemp(_ candidate: (index: Int32, path: String),
                                  data: Data, root: URL, availableCapacity: @Sendable (URL) -> Int64?) throws -> URL? {
-        try Task.checkCancellation()
-        guard nestedRoots.last == root else { throw CancellationError() }
-        let directory = FileManager.default.temporaryDirectory
-        let available = availableCapacity(directory)
+        let available = try nestedTempCapacity(in: root, availableCapacity)
         guard Self.nestedTempHasRoom(size: data.count, usedBytes: nestedTempBytes,
                                      availableCapacity: available) else { return nil }
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true,
-                                                attributes: [.posixPermissions: 0o700])
-        let fileURL = root.appendingPathComponent(
-            "\(candidate.index)-" + String((candidate.path as NSString).lastPathComponent.suffix(200)))
+        let fileURL = try nestedTempFile(for: candidate, in: root)
         try data.write(to: fileURL, options: .atomic)
         nestedTempBytes += Int64(data.count)
         try? FileManager.default.setAttributes([.posixPermissions: 0o600],
                                                ofItemAtPath: fileURL.path)
         return fileURL
+    }
+
+    /// 非機微な書庫/PDF の子を、展開しながら一時領域へ書く。ファイルから開き直すだけの子の全バイトを
+    /// ヒープに置くと、合本の zip を開くたびに 1 冊分(数百 MB)のピークが出る(cooViewer-b4xr.9)。
+    private func extractNestedTemp(_ candidate: (index: Int32, path: String), root: URL,
+                                   availableCapacity: @Sendable (URL) -> Int64?) throws -> URL? {
+        let available = try nestedTempCapacity(in: root, availableCapacity)
+        guard let room = Self.nestedTempPolicy.room(liveBytes: nestedTempBytes, availableCapacity: available),
+              let archive = archiveForNestedChild(candidate) else { return nil }
+        let fileURL = try nestedTempFile(for: candidate, in: root)
+        guard let written = try archive.extract(entry: candidate.index, to: fileURL, byteLimit: room) else { return nil }
+        nestedTempBytes += written
+        return fileURL
+    }
+
+    /// 打ち切った構築から遅れて届いた子には、一時領域を使わせない(設計書 §7.4)。
+    private func nestedTempCapacity(in root: URL, _ availableCapacity: @Sendable (URL) -> Int64?) throws -> Int64? {
+        try Task.checkCancellation()
+        guard nestedRoots.last == root else { throw CancellationError() }
+        return availableCapacity(FileManager.default.temporaryDirectory)
+    }
+
+    private func nestedTempFile(for candidate: (index: Int32, path: String), in root: URL) throws -> URL {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        return root.appendingPathComponent(
+            "\(candidate.index)-" + String((candidate.path as NSString).lastPathComponent.suffix(200)))
     }
 
     func imageData(for entry: PageEntry) async -> Data? {
