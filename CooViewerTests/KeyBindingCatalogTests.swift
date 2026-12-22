@@ -46,6 +46,37 @@ final class KeyBindingCatalogTests: XCTestCase {
         XCTAssertNil(bindings[2].value)
     }
 
+    /// 数値欄の表示: 未設定は空欄、整数値は小数点なし、Int に収まらない値もそのまま見せる
+    func testValueTextFormatsStoredNumbers() {
+        let cases: [(Double?, String)] = [
+            (nil, ""), (10, "10"), (0, "0"), (-3, "-3"), (2.5, "2.5"), (1e300, "1e+300"),
+        ]
+        for (value, text) in cases {
+            XCTAssertEqual(row(13, "n", value: value).valueText, text)
+        }
+    }
+
+    /// 機能単位の数値欄は先頭の割当行で代表させる。先頭が未設定なら後ろに値があっても空欄
+    func testValueTextOfActionUsesFirstAssignment() {
+        let bindings = [row(0, "z", value: 1), row(13, "\t", value: 10), row(13, "n", value: 5),
+                        row(14, "m"), row(14, "k", value: 3)]
+        XCTAssertEqual(KeyBindingCatalog.valueText(forAction: 13, in: bindings), "10")
+        XCTAssertEqual(KeyBindingCatalog.valueText(forAction: 14, in: bindings), "")
+        XCTAssertEqual(KeyBindingCatalog.valueText(forAction: 30, in: bindings), "")
+    }
+
+    /// 動作の付け替えで switchAction が残るのは、入替の対象どうしのときだけ(仕様書 §5.4)
+    func testReassignKeepsSwitchActionOnlyForSwappableActions() {
+        for number in ActionNames.allKeyActionNumbers {
+            var binding = row(0, "z")
+            binding.switchAction = true
+            binding.reassign(to: number)
+            XCTAssertEqual(binding.legacyActionNumber, number)
+            XCTAssertEqual(binding.switchAction, ActionNames.keySwitchActionEligible.contains(number),
+                           "action \(number)")
+        }
+    }
+
     func testKeySwitchEligibilityMatchesSwapPairs() {
         // 入替ペア(switchedLegacyKeyNumber)の両側だけが対象
         for number in 0...55 {

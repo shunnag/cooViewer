@@ -206,16 +206,7 @@ struct KeyBindingsPane: View {
 
     private func valueBinding(forAction action: Int) -> Binding<String> {
         Binding(
-            get: {
-                let indices = KeyBindingCatalog.assignmentIndices(for: action, in: normal)
-                guard let first = indices.first, let value = normal[first].value else {
-                    return ""
-                }
-                if value == value.rounded(), let intValue = value.safeInt {
-                    return String(intValue)
-                }
-                return String(value)
-            },
+            get: { KeyBindingCatalog.valueText(forAction: action, in: normal) },
             set: { newValue in
                 var array = normal
                 KeyBindingCatalog.setValue(Double(newValue), forAction: action, in: &array)
@@ -317,10 +308,7 @@ struct KeyBindingsPane: View {
             set: { newValue in
                 var array = array(for: slot)
                 guard array.indices.contains(index) else { return }
-                array[index].legacyActionNumber = newValue
-                if !ActionNames.keySwitchActionEligible.contains(newValue) {
-                    array[index].switchAction = false
-                }
+                array[index].reassign(to: newValue)
                 setArray(array, for: slot)
             })
     }
@@ -329,13 +317,7 @@ struct KeyBindingsPane: View {
         Binding(
             get: {
                 let array = array(for: slot)
-                guard array.indices.contains(index), let value = array[index].value else {
-                    return ""
-                }
-                if value == value.rounded(), let intValue = value.safeInt {
-                    return String(intValue)
-                }
-                return String(value)
+                return array.indices.contains(index) ? array[index].valueText : ""
             },
             set: { newValue in
                 var array = array(for: slot)

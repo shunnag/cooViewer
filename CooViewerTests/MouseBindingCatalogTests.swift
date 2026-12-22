@@ -33,6 +33,17 @@ final class MouseBindingCatalogTests: XCTestCase {
         XCTAssertFalse(bindings[0].switchAction)
     }
 
+    /// 同じ番号でもキーとは入替の対象が違う(マウスの 6 は次のページ、0 は左右で分岐する系)
+    func testReassignFollowsTheMouseSwapPairs() {
+        for number in ActionNames.allMouseActionNumbers {
+            var binding = row(6, 0, sw: true)
+            binding.reassign(to: number)
+            XCTAssertEqual(binding.legacyActionNumber, number)
+            XCTAssertEqual(binding.switchAction, ActionNames.mouseSwitchActionEligible.contains(number),
+                           "action \(number)")
+        }
+    }
+
     func testInheritedButtonsAreCatalogMinusOverrides() {
         // Mode2/3 既定(クリック+ドラッグスクロール)では左クリックだけが上書き済み
         let overrides = [row(41, 0, LegacyModifier.drag), row(42, 0)]
