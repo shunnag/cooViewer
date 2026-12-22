@@ -245,9 +245,6 @@ final class Descreener {
         let detector = DetectorA(params: p, geometry: geo, scan: scan)
         detector.ortho = (a2.orthoRadiusTol, a2.orthoAngleTol)
         var pg = PageInfo(W: Int32(W), H: Int32(H), nx: Int32(nx), ny: Int32(ny))
-        if opts.post == .gpu {
-            memcpy(srcS.raw, src, count)
-        }
         let lin = linS.f()
         // ---- 段 0: 線形化は CPU で行う(パス 1 のスペクトルと A2 の位相揃いが CPU で lin を読む。GPU と同じ表で同じ値)
         eotf.withUnsafeBufferPointer { e in
@@ -269,6 +266,9 @@ final class Descreener {
             }
         }
         if hasNotchCandidate {
+            // srcS を読むのは前段の q3Window と出力の段の gateEncodeQ3 だけで、どちらも候補のあるページでしか積まない
+            // (残ったピークは候補の一部)。候補の無いページではページ大の写しを作らない
+            if opts.post == .gpu { memcpy(srcS.raw, src, count) }
             // ---- GPU の前段(lin と src だけに依存する)。パス 1 の後に積み、近傍の一致・A2・パス 2 の準備で GPU が
             // 空いている間に走らせる。止める位置の後に積むので、ここで止めるときは前段の完了を待たない
             try commitFrontWork(count: count, pg: &pg)
