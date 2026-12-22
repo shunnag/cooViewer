@@ -199,6 +199,63 @@ final class PageCurlRenderTests: XCTestCase {
         XCTAssertEqual(PageCurlOverlay.mirrorPassCount - passes, 0)
     }
 
+    /// 横にあふれる本を右綴じでめくると、新しいページは右端(読み始め)から始まる。裏面にも、めくり終わりに
+    /// 現れる表示と同じ右端が写っていること(自動再生とスワイプ追従の両方。cooViewer-b4xr.11)
+    func testCurlBackShowsTheHomePositionOfAnOverflowingPage() throws {
+        // 左半分=赤/右半分=緑の横長ページ。横幅いっぱい(見開き分割)では表示幅が画面の 2 倍になる
+        let page = try halvesImage()
+        for interactive in [false, true] {
+            let view = ReaderView(frame: CGRect(origin: .zero, size: size))
+            view.fitMode = .fitWidthDivide
+            view.interpolation = .none  // 後から届くリサンプルで表示の画素が変わらないようにする
+            view.setPages([solidImage(gray: 0.5)], readsFromLeft: false, keyPrefix: "", printAppearanceTag: "")
+            view.layoutSubtreeIfNeeded()
+            if interactive {
+                view.pendingInteractiveCurl = (try XCTUnwrap(view.snapshotContent()), true)
+            }
+            view.setPages([page], readsFromLeft: false, keyPrefix: "", printAppearanceTag: "",
+                          turn: .init(animation: .curl, forward: true))
+            let back = try XCTUnwrap(curlBackContent(in: view), "カールが始まっていない")
+            XCTAssertEqual(view.debugScrollOffset, CGPoint(x: size.width, y: 0))
+
+            view.removeCurlOverlay()
+            view.layoutSubtreeIfNeeded()
+            let live = try pixelRows(try XCTUnwrap(view.snapshotContent(mirrored: true)))
+            // 前提: 表示は右半分の緑(RGBA の並びを UInt32 で読んだ値)。色の境目の 2 画素は補間で混ざるので除く
+            XCTAssertEqual(Set(live[live.count / 2].dropLast(2)), [0xFF00_FF00])
+            XCTAssertTrue(try pixelRows(back) == live, "interactive=\(interactive): 裏面が表示と違う位置を写している")
+        }
+    }
+
+    /// ページの差し替え 1 回のレイアウトは 1 回。横にあふれて読み始めの位置が右端になるときだけ、
+    /// 位置を決めるための 1 回が加わる
+    func testSetPagesLaysOutOncePerTurn() throws {
+        for (fitMode, expected) in [(ReaderFitMode.fitToScreen, 1), (.fitWidthDivide, 2)] {
+            let view = ReaderView(frame: CGRect(origin: .zero, size: size))
+            view.fitMode = fitMode
+            view.interpolation = .none  // リサンプルが無ければ、レイアウトのたびに 1 回ずつ「進行なし」が通知される
+            view.layoutSubtreeIfNeeded()
+            var layouts = 0
+            view.onResampleActivityChanged = { _ in layouts += 1 }
+            view.setPages([try halvesImage()], readsFromLeft: false, keyPrefix: "", printAppearanceTag: "")
+            view.layoutSubtreeIfNeeded()
+            XCTAssertEqual(layouts, expected, "\(fitMode)")
+        }
+    }
+
+    /// 左半分=赤/右半分=緑の横長画像
+    private func halvesImage() throws -> CGImage {
+        let context = try XCTUnwrap(CGContext(
+            data: nil, width: 400, height: 100, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.setFillColor(CGColor(srgbRed: 1, green: 0, blue: 0, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: 200, height: 100))
+        context.setFillColor(CGColor(srgbRed: 0, green: 1, blue: 0, alpha: 1))
+        context.fill(CGRect(x: 200, y: 0, width: 200, height: 100))
+        return try XCTUnwrap(context.makeImage())
+    }
+
     /// 再生中のカールの裏面に使う画像(パッチの表→裏の差し替えの 2 つ目)
     private func curlBackContent(in view: ReaderView) -> CGImage? {
         for overlay in view.layer?.sublayers ?? [] {

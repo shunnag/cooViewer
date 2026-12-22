@@ -439,7 +439,11 @@ final class ReaderView: NSView {
         resetZoom()  // ズームはページを跨いで持ち越さない(送りで下限へ)
         needsLayout = true
         layoutSubtreeIfNeeded()
+        // 読み始めの位置は内容の大きさが決まってから分かる。位置が動いたとき(横にあふれる右綴じのページ)は、
+        // スナップショットより前にもう一度レイアウトする。後回しにすると、カールの裏面に読み終わり側の端が
+        // 写り、めくり終わりに現れる表示と食い違う(cooViewer-b4xr.11)
         scrollToHome()
+        layoutSubtreeIfNeeded()
         // ズームフェードは新内容のレイアウト確定後に container へ掛ける。
         // カールは旧内容と新内容のスナップショットからオーバーレイを組む
         if let interactive {
@@ -1022,13 +1026,18 @@ final class ReaderView: NSView {
 
     /// ページ先頭へ(上端。水平は綴じ方向の読み始め側。仕様書 §5.5 action 28)
     func scrollToHome() {
-        scrollOffset = CGPoint(x: readsFromLeft ? 0 : maxScrollOffset.x, y: 0)
-        needsLayout = true
+        setScrollOffset(CGPoint(x: readsFromLeft ? 0 : maxScrollOffset.x, y: 0))
     }
 
     /// ページ末尾へ(下端。水平は読み終わり側)
     func scrollToEnd() {
-        scrollOffset = CGPoint(x: readsFromLeft ? maxScrollOffset.x : 0, y: maxScrollOffset.y)
+        setScrollOffset(CGPoint(x: readsFromLeft ? maxScrollOffset.x : 0, y: maxScrollOffset.y))
+    }
+
+    /// 位置が変わるときだけレイアウトし直す(あふれないページの差し替えで 2 度レイアウトしない)
+    private func setScrollOffset(_ offset: CGPoint) {
+        guard scrollOffset != offset else { return }
+        scrollOffset = offset
         needsLayout = true
     }
 
