@@ -17,6 +17,10 @@ struct UnreadableVolumeMarker: Sendable, Hashable {
 
 /// 本の中の 1 ページ(1 画像)を表す。
 struct PageEntry: Sendable, Hashable, Identifiable {
+    /// 子の本(書庫/PDF/EPUB)のページに割り当てる id の基数。子ごとにこの幅の id 域を使い、
+    /// 最上位のエントリ番号・フォルダ列挙順と衝突させない(ArchiveSource と NestedFolderSource で共通)
+    static let nestedIDStride = 1_000_000
+
     /// ソース内での安定 ID(書庫エントリ番号 / PDF ページ番号 / フォルダ列挙順)
     let id: Int
     /// 表示名(拡張子付きファイル名)

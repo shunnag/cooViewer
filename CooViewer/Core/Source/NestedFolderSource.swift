@@ -131,7 +131,7 @@ actor NestedFolderSource: ArchiveThumbnailOrdering {
     private var mediaProfile: MediaProfile = .unknown
 
     /// ネストページの id 基数(ArchiveSource と同じ 1M 刻み)
-    static let nestedIDStride = 1_000_000
+    static let nestedIDStride = PageEntry.nestedIDStride
     @TaskLocal static var testingAssemblyLanes: Int?
 
     static func acceptsPageOffset(_ offset: Int) -> Bool { offset >= 0 && offset < nestedIDStride - 1 }
@@ -474,12 +474,7 @@ actor NestedFolderSource: ArchiveThumbnailOrdering {
         }
         if let spoolLimit { await child.configureSpooling(sizeLimit: spoolLimit) }
         if profileApplied { await child.applyMediaProfile(profile) }
-        let childEntries = try await AssemblyPreparation.entriesForOwnedChild(child)
-        guard !childEntries.isEmpty else {
-            return await child.excludedChildCount() > 0 ? .excluded : .skipped
-        }
-        return .ready(AssemblyPreparedChild(source: child, entries: childEntries,
-                                            excludedCount: await child.excludedChildCount()))
+        return try await AssemblyPreparation.finishOwnedChild(child)
     }
 
     private func appendFolderImage(_ image: PageEntry, into result: inout [PageEntry]) {

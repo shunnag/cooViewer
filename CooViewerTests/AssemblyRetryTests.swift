@@ -229,9 +229,36 @@ final class AssemblyRetryTests: XCTestCase {
         await pause.resume()
     }
 
+    /// 合本と書庫内の子が共有する分類(仕様書 §4.17、設計書 §7.4)。
+    func testFinishOwnedChildSeparatesPagesExclusionsAndSkips() async throws {
+        let page = PageEntry(id: 0, name: "p.png", pathInBook: "p.png",
+                             fileURL: nil, creationDate: nil, modificationDate: nil)
+        func outcome(_ pages: [PageEntry], exclusions: Int) async throws -> AssemblyChildPreparation {
+            try await AssemblyPreparation.finishOwnedChild(
+                OwnedChildSource(url: url, pages: pages, exclusions: exclusions))
+        }
+        guard case .ready(let child) = try await outcome([page], exclusions: 2) else { return XCTFail("ページのある子") }
+        XCTAssertEqual(child.entries, [page])
+        XCTAssertEqual(child.excludedCount, 2)
+        guard case .excluded = try await outcome([], exclusions: 1) else { return XCTFail("中身がすべて除外された子") }
+        guard case .skipped = try await outcome([], exclusions: 0) else { return XCTFail("もともとページのない子") }
+    }
+
     private var url: URL { URL(fileURLWithPath: "/synthetic/book.zip") }
     private func wrap(_ error: any Error) -> NSError {
         NSError(domain: "test.wrapper", code: 1, userInfo: [NSUnderlyingErrorKey: error])
+    }
+}
+
+private struct OwnedChildSource: BookSource {
+    let url: URL
+    let pages: [PageEntry]
+    let exclusions: Int
+    let supportsDateSort = false
+    func entries() async throws -> [PageEntry] { pages }
+    func excludedChildCount() async -> Int { exclusions }
+    func image(for entry: PageEntry, maxPixelSize: Int?) async throws -> CGImage {
+        throw BookSourceError.pageLoadFailed(entry.name)
     }
 }
 

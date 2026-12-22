@@ -242,6 +242,15 @@ enum AssemblyPreparation {
         }
     }
 
+    /// 解錠まで済んだ子の一覧を取り、組み立て結果に分類する。ページのない子は、その中で除外が
+    /// あれば除外、なければ意図的な省略として数える(仕様書 §4.17、設計書 §7.4)。
+    static func finishOwnedChild(_ child: any BookSource) async throws -> AssemblyChildPreparation {
+        let entries = try await entriesForOwnedChild(child)
+        let exclusions = await child.excludedChildCount()
+        guard !entries.isEmpty else { return exclusions > 0 ? .excluded : .skipped }
+        return .ready(AssemblyPreparedChild(source: child, entries: entries, excludedCount: exclusions))
+    }
+
     /// 全員が回復した構築は経過時間に関係なく成功させる。合本失敗は未解決の失敗か
     /// 打ち切りによる未確認の子が残る場合だけとし、両方が空の失敗を投げない(設計書 §7.4)。
     static func run(

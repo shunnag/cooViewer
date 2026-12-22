@@ -220,7 +220,7 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
     private static let comicInfoSizeLimit: Int64 = 16 << 20
 
     /// ネストページの id 基数(最上位のエントリ番号と衝突しない大きさ)
-    private static let nestedIDStride = 1_000_000
+    private static let nestedIDStride = PageEntry.nestedIDStride
 
     nonisolated func prefetchVolumeKey(for entry: PageEntry) -> Int { entry.id / Self.nestedIDStride }
 
@@ -1080,10 +1080,7 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
             guard try await unlocker.unlockForAssembly(child, name: name,
                                         persistenceKey: childKey) else { return .excluded }
         }
-        let childEntries = try await AssemblyPreparation.entriesForOwnedChild(child)
-        let exclusions = await child.excludedChildCount()
-        guard !childEntries.isEmpty else { return exclusions > 0 ? .excluded : .skipped }
-        return .ready(AssemblyPreparedChild(source: child, entries: childEntries, excludedCount: exclusions))
+        return try await AssemblyPreparation.finishOwnedChild(child)
     }
 
     /// ネスト候補の展開後バイト(zip 爆弾ガード付き、temp には書かない)。
@@ -1197,30 +1194,20 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
     }
 
     private func loadedImageData(for entry: PageEntry) async -> Data? {
-        switch locations[entry.id] {
-        case .child(let sourceIndex, let childEntry):
+        if case .child(let sourceIndex, let childEntry) = locations[entry.id] {
             return await children[sourceIndex].imageData(for: childEntry)
-        case .outer(let index):
-            if let data = rememberedRawData(id: entry.id) { return data }
-            do { if let data = try await spooledOrWaitingData(for: entry.id) { return data } }
-            catch { return nil }
-            guard !Task.isCancelled else { return nil }
-            // zip 爆弾対策: 宣言展開サイズが上限超のエントリは展開しない
-            guard !exceedsPerPageDecodeLimit(index) else { return nil }
-            return await readUnspooledData(at: index)
-        case nil:
-            // 一覧構築(build)前に呼ばれた場合の逃げ道。最上位書庫の
-            // エントリ番号としてそのまま解釈する(ネスト id 域は 1M 以上
-            // なので Int32 変換の失敗で自然に弾かれる)
-            guard let index = Int32(exactly: entry.id) else { return nil }
-            if let data = rememberedRawData(id: entry.id) { return data }
-            do { if let data = try await spooledOrWaitingData(for: entry.id) { return data } }
-            catch { return nil }
-            guard !Task.isCancelled else { return nil }
-            // zip 爆弾対策: 宣言展開サイズが上限超のエントリは展開しない
-            guard !exceedsPerPageDecodeLimit(index) else { return nil }
-            return await readUnspooledData(at: index)
         }
+        // 子以外のページの id は最上位書庫のエントリ番号そのもの。ネスト候補のない書庫と
+        // 一覧構築(build)前は対応表が空なので、表を引けなくても同じ番号として読む
+        // (構築前に渡されたネスト id は書庫にない番号になり、展開が nil を返す)
+        guard let index = Int32(exactly: entry.id) else { return nil }
+        if let data = rememberedRawData(id: entry.id) { return data }
+        do { if let data = try await spooledOrWaitingData(for: entry.id) { return data } }
+        catch { return nil }
+        guard !Task.isCancelled else { return nil }
+        // zip 爆弾対策: 宣言展開サイズが上限超のエントリは展開しない
+        guard !exceedsPerPageDecodeLimit(index) else { return nil }
+        return await readUnspooledData(at: index)
     }
 
     private func readUnspooledData(at index: Int32) async -> Data? {
