@@ -361,13 +361,21 @@ final class Book {
     func updateDisplayColorTarget(_ target: DisplayColorTarget) -> Bool {
         guard target != decodeColorTarget else { return false }
         decodeColorTarget = target
+        invalidateDecodedPages(stoppingPlan: false)
+        return true
+    }
+
+    /// 復号条件の変更で、旧い条件の画像・寸法・省略情報を捨てる(設計書 §5)。進行中の読み込みには
+    /// 合流させない: 新規要求は新しい条件で作り直し、旧タスクの結果は登録世代の照合で捨てられる。
+    /// どれか一つでも欠けると旧い画像が残るため、条件を増やすときもここを通す。
+    /// stoppingPlan は走っている先読みの計画も止める(updatePrintAppearance の説明を参照)
+    private func invalidateDecodedPages(stoppingPlan: Bool) {
         stateRevision &+= 1
         cache.removeAll()
         decodedPageInfo.removeAll()
         evictedResampleKeys.removeAll()
-        declineQueuedPrefetchLoads()
+        if stoppingPlan { cancelPrefetch() } else { declineQueuedPrefetchLoads() }
         inFlightLoads.removeAll()
-        return true
     }
 
     /// 網点処理の設定を変える(設計書 §5)。updateDisplayColorTarget と同じく、ページキャッシュと
@@ -385,12 +393,7 @@ final class Book {
         printAppearanceTag = PrintAppearanceTag.tag(for: level)
         usedRenderKeys.insert(renderKey)
         renderEpoch &+= 1
-        stateRevision &+= 1
-        cache.removeAll()
-        decodedPageInfo.removeAll()
-        evictedResampleKeys.removeAll()
-        cancelPrefetch()
-        inFlightLoads.removeAll()
+        invalidateDecodedPages(stoppingPlan: true)
         if !isClosed { releaseStrongIntermediates(bookKey: previousRenderKey) }
         return true
     }
@@ -587,16 +590,7 @@ final class Book {
         guard cap != displayPixelCap else { return false }
         let raised = (cap ?? Int.max) > (displayPixelCap ?? Int.max)
         displayPixelCap = cap
-        if raised {
-            stateRevision &+= 1
-            cache.removeAll()
-            decodedPageInfo.removeAll()
-            evictedResampleKeys.removeAll()
-            // 旧キャップで進行中のデコードには合流させない(新規要求は
-            // 新キャップで作り直す。旧タスクの結果は登録世代の照合で捨てられる)
-            declineQueuedPrefetchLoads()
-            inFlightLoads.removeAll()
-        }
+        if raised { invalidateDecodedPages(stoppingPlan: false) }
         return raised
     }
 
