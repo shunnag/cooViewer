@@ -354,8 +354,7 @@ final class BookHistoryStore {
 
     /// 先頭挿入+重複除去。保持は 50 件まで(表示は OpenRecentLimit で切る)
     private func touchRecents(path: String) {
-        let limit = defaults.object(forKey: "OpenRecentLimit") as? Int ?? 10
-        guard limit > 0 else {
+        guard openRecentLimit > 0 else {
             writeRecents([])  // 0 で機能無効(§7.2)
             return
         }
@@ -366,10 +365,24 @@ final class BookHistoryStore {
         recentExistence[path] = true  // 今開いた本は在る(再確認を待たず表示へ戻す)
     }
 
-    /// 表示上限(OpenRecentLimit。保持自体は 50 件)
-    var openRecentLimit: Int {
-        defaults.object(forKey: "OpenRecentLimit") as? Int ?? 10
+    /// 設定画面が書き、ここでは読むだけのキー(仕様書 §6.1)
+    private enum SettingKey {
+        static let openRecentLimit = "OpenRecentLimit"
+        static let rememberBookSettings = "RememberBookSettings"
+        static let alwaysRememberLastPage = "AlwaysRememberLastPage"
     }
+
+    /// 表示上限(OpenRecentLimit。保持自体は 50 件)。既定値を登録していない defaults でも、
+    /// 未設定を 0(機能無効)と取り違えない
+    var openRecentLimit: Int {
+        defaults.object(forKey: SettingKey.openRecentLimit) as? Int ?? SettingsStore.defaultOpenRecentLimit
+    }
+
+    /// 本ごとの表示設定を残すか(§7.1)
+    private var remembersBookSettings: Bool { defaults.bool(forKey: SettingKey.rememberBookSettings) }
+
+    /// 最近の一覧から外れた本の最終ページも残すか(§7.3)
+    private var alwaysRemembersLastPage: Bool { defaults.bool(forKey: SettingKey.alwaysRememberLastPage) }
 
     /// 保持中の最近の一覧(正規化パス、新しい順)。実在確認はしない
     func recentPaths() -> [String] { loadRecents().map(\.path) }
@@ -499,7 +512,7 @@ final class BookHistoryStore {
         updateState(forNormalizedPath: path) { state in
             state.applyImagePosition(
                 pageIndex: pageIndex, pagePath: pagePath,
-                rememberBeyondRecents: defaults.bool(forKey: "AlwaysRememberLastPage"),
+                rememberBeyondRecents: alwaysRemembersLastPage,
                 closedAt: Date().timeIntervalSince1970)
         }
         touchRecents(path: path)
@@ -524,8 +537,7 @@ final class BookHistoryStore {
         updateState(forNormalizedPath: path) { state in
             state.applyReflowPosition(
                 .init(spineIndex: spineIndex, progression: progression, idref: idref),
-                rememberBeyondRecents: defaults.bool(forKey: "AlwaysRememberLastPage")
-                    || forceRememberBeyondRecents)
+                rememberBeyondRecents: alwaysRemembersLastPage || forceRememberBeyondRecents)
             state.discardOrphanedCensus()
             updateURLBookmark(&state, path: path)
         }
@@ -611,7 +623,7 @@ final class BookHistoryStore {
     func noteReflowColumnMode(path rawPath: String, columnMode: Int) {
         let path = normalize(rawPath)
         updateState(forNormalizedPath: path) { state in
-            state.applyColumnMode(columnMode, remember: defaults.bool(forKey: "RememberBookSettings"))
+            state.applyColumnMode(columnMode, remember: remembersBookSettings)
             state.discardOrphanedCensus()
             if state.columnMode != nil { updateURLBookmark(&state, path: path) }
         }
@@ -670,7 +682,7 @@ final class BookHistoryStore {
         let path = normalize(rawPath)
         updateState(forNormalizedPath: path) { state in
             state.displayName = displayName
-            state.applySettings(settings, remember: defaults.bool(forKey: "RememberBookSettings"))
+            state.applySettings(settings, remember: remembersBookSettings)
             updateURLBookmark(&state, path: path)
         }
     }
@@ -687,13 +699,12 @@ final class BookHistoryStore {
             if !snapshot.isUnreadableVolume {
                 state.applyImagePosition(
                     pageIndex: snapshot.pageIndex, pagePath: snapshot.pagePath,
-                    rememberBeyondRecents: defaults.bool(forKey: "AlwaysRememberLastPage"),
+                    rememberBeyondRecents: alwaysRemembersLastPage,
                     closedAt: Date().timeIntervalSince1970)
             }
             let storedMarks = state.marks
             let storedBookmarks = state.bookmarks
-            state.applySettings(snapshot.settings,
-                                remember: defaults.bool(forKey: "RememberBookSettings"))
+            state.applySettings(snapshot.settings, remember: remembersBookSettings)
             // 再解釈・正規化せず読込時の配列を保ち、番号のずれを永続化しない(設計書 §7.4、§2.4)。
             if snapshot.isPartial {
                 state.marks = storedMarks
@@ -713,10 +724,8 @@ final class BookHistoryStore {
         return updateState(forNormalizedPath: path) { state in
             state.applyReflowPosition(
                 snapshot.position,
-                rememberBeyondRecents: defaults.bool(forKey: "AlwaysRememberLastPage")
-                    || snapshot.forceRememberBeyondRecents)
-            state.applyColumnMode(snapshot.columnMode,
-                                  remember: defaults.bool(forKey: "RememberBookSettings"))
+                rememberBeyondRecents: alwaysRemembersLastPage || snapshot.forceRememberBeyondRecents)
+            state.applyColumnMode(snapshot.columnMode, remember: remembersBookSettings)
             state.applyReflowBookmarks(snapshot.bookmarks)
             if !state.isEmptyIgnoringCensus, let census = snapshot.census {
                 state.applyCensus(census)

@@ -23,7 +23,7 @@ final class SettingsStore {
             "WheelSensitivity": 1.0,
             "CanScrollMode": 0,
             "PrevPageMode": 0,
-            "OpenRecentLimit": 10,
+            "OpenRecentLimit": Self.defaultOpenRecentLimit,
             "OpenLastFolder": true,
             "SingleSetting": 740,
             "SwipeToTurnPage": true,
@@ -88,6 +88,8 @@ final class SettingsStore {
     var rememberBookSettings: Bool { defaults.bool(forKey: "RememberBookSettings") }
     var openLastFolder: Bool { defaults.bool(forKey: "OpenLastFolder") }
     var openRecentLimit: Int { defaults.integer(forKey: "OpenRecentLimit") }
+    /// OpenRecentLimit の既定。未設定を自分で補う BookHistoryStore と設定画面も同じ値を使う
+    static let defaultOpenRecentLimit = 10
 
     static let bookWindowSizeKey = "BookWindowSize"
 
@@ -193,20 +195,28 @@ final class SettingsStore {
     /// 標準として扱う(選択肢からは廃止)
     var renderQuality: RenderQuality {
         get {
-            switch noiseReductionLevel {
-            case .maximum: return .mlSuperRes
-            case .strong: return .mlDenoise
-            case .none, .light, .medium: break  // 弱・中(旧設定)は基礎補間で表示
-            }
-            switch interpolation {
-            case .none: return .none
-            case .high: return .high
-            case .systemDefault, .low: return .standard
-            }
+            Self.renderQuality(interpolation: defaults.integer(forKey: "Interpolation"),
+                               noiseReduction: defaults.integer(forKey: "NoiseReductionLevel"))
         }
         set {
             defaults.set(newValue.interpolationRawValue, forKey: "Interpolation")
             defaults.set(newValue.noiseReductionRawValue, forKey: "NoiseReductionLevel")
+        }
+    }
+
+    /// 2 キーの保存値から描画品質を導く。未知の値は、その軸の既定として読む
+    static func renderQuality(interpolation: Int, noiseReduction: Int) -> RenderQuality {
+        let level: NoiseReductionLevel = NoiseReductionLevel(rawValue: noiseReduction) ?? .none
+        switch level {
+        case .maximum: return .mlSuperRes
+        case .strong: return .mlDenoise
+        case .none, .light, .medium: break  // 弱・中(旧設定)は基礎補間で表示
+        }
+        let base: ImageInterpolation = ImageInterpolation(rawValue: interpolation) ?? .systemDefault
+        switch base {
+        case .none: return .none
+        case .high: return .high
+        case .systemDefault, .low: return .standard
         }
     }
 

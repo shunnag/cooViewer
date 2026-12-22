@@ -36,6 +36,20 @@ final class BookHistoryStoreTests: XCTestCase {
         return url.resolvingSymlinksInPath().path
     }
 
+    /// 上限が未設定でも 0(機能無効)とみなさず、登録済みの既定と同じ件数で動く(仕様書 §7.2)
+    func testRecentLimitFallsBackToTheSharedDefaultWhenUnset() throws {
+        defaults.removeObject(forKey: "OpenRecentLimit")
+        XCTAssertEqual(store.openRecentLimit, 10)
+        let path = try makeBookFile("unset-limit.cbz")
+        store.noteClosed(path: path, pageIndex: 1)
+        XCTAssertEqual(store.recentPaths(), [path])
+
+        defaults.set(0, forKey: "OpenRecentLimit")
+        XCTAssertEqual(store.openRecentLimit, 0)
+        store.noteClosed(path: path, pageIndex: 1)
+        XCTAssertEqual(store.recentPaths(), [])
+    }
+
     // MARK: - 一冊分の一括保存
 
     func testImageSnapshotWritesPositionAndSettingsTogether() throws {

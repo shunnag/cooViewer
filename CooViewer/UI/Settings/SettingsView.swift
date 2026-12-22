@@ -114,7 +114,7 @@ struct SettingsView: View {
     @AppStorage(SettingsStore.bookWindowSizeKey) private var savedBookWindowSize: String?
     @State private var showsWindowSizeHint = false
     @AppStorage("AlwaysRememberLastPage") private var alwaysRememberLastPage = false
-    @AppStorage("OpenRecentLimit") private var openRecentLimit = 10
+    @AppStorage("OpenRecentLimit") private var openRecentLimit = SettingsStore.defaultOpenRecentLimit
 
     @AppStorage("SingleSetting") private var singleSetting = 740
     @AppStorage("FitMode") private var fitMode = 0
@@ -248,14 +248,15 @@ struct SettingsView: View {
     // MARK: - サイドバー
 
     private var sidebar: some View {
-        List(selection: selectedPaneBinding) {
-            ForEach(sidebarMatches, id: \.id) { match in
+        let matches = sidebarMatches
+        return List(selection: selectedPaneBinding) {
+            ForEach(matches, id: \.id) { match in
                 if let pane = SettingsPane(rawValue: match.id) {
                     paneRow(pane, matchedTerms: match.matchedTerms)
                         .tag(pane)
                 }
             }
-            if sidebarMatches.isEmpty {
+            if matches.isEmpty {
                 Text(String(localized: "No Results"))
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .center)
@@ -273,14 +274,15 @@ struct SettingsView: View {
             set: { if let pane = $0 { selectedTab = pane.rawValue } })
     }
 
+    /// 検索索引。表示言語は起動中に変わらないので一度だけ作る(この View は @AppStorage を全て
+    /// 持ち、スライダーを動かす間も body が評価され続けるため、毎回 130 件ほどの訳を引き直さない)
+    static let searchIndex: [SettingsSearch.Entry] = SettingsPane.sidebarOrder.map {
+        SettingsSearch.Entry(id: $0.rawValue, title: $0.title, terms: searchTerms(for: $0))
+    }
+
     /// 検索語でサイドバーを絞り込んだ結果(空なら全ペイン)
     private var sidebarMatches: [SettingsSearch.Match] {
-        SettingsSearch.filter(
-            query: searchText,
-            entries: SettingsPane.sidebarOrder.map {
-                SettingsSearch.Entry(id: $0.rawValue, title: $0.title,
-                                     terms: Self.searchTerms(for: $0))
-            })
+        SettingsSearch.filter(query: searchText, entries: Self.searchIndex)
     }
 
     /// システム設定風の行(角丸カラーアイコン+タイトル。検索中は一致した
@@ -648,13 +650,13 @@ struct SettingsView: View {
                     Text(interpolationDescription)
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    if renderQualityValue == RenderQuality.mlSuperRes.rawValue {
+                    if renderQuality == .mlSuperRes {
                         Text(String(localized:
                             "Very large pages (over 2048 px) and the loupe / View Original fall back to Very High."))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
-                    if renderQualityValue >= RenderQuality.mlDenoise.rawValue {
+                    if renderQuality.rawValue >= RenderQuality.mlDenoise.rawValue {
                         Text(mlStatusDescription)
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -1203,15 +1205,9 @@ struct SettingsView: View {
         noiseReductionLevel == 0
     }
 
-    /// 現在の描画品質(2 キーの組合せから導出。SettingsStore.renderQuality と同じ規則)
-    private var renderQualityValue: Int {
-        if noiseReductionLevel == 4 { return RenderQuality.mlSuperRes.rawValue }
-        if noiseReductionLevel == 3 { return RenderQuality.mlDenoise.rawValue }
-        switch interpolation {
-        case 1: return RenderQuality.none.rawValue
-        case 3: return RenderQuality.high.rawValue
-        default: return RenderQuality.standard.rawValue  // 既定・旧「低」
-        }
+    /// 現在の描画品質。ストアを読まず @AppStorage の 2 値から導くので、どちらが変わっても描き直される
+    private var renderQuality: RenderQuality {
+        SettingsStore.renderQuality(interpolation: interpolation, noiseReduction: noiseReductionLevel)
     }
 
     /// 描画品質を 2 キーへ分解して保存し、必要なら ML モデルの導入を始める
@@ -1229,7 +1225,7 @@ struct SettingsView: View {
     /// 確認を出す(OK のときだけ applyRenderQuality)
     private var renderQualityBinding: Binding<Int> {
         Binding(
-            get: { renderQualityValue },
+            get: { renderQuality.rawValue },
             set: { newValue in
                 guard let quality = RenderQuality(rawValue: newValue) else { return }
                 if quality == .mlDenoise, !mlModelAccepted {
@@ -1246,7 +1242,7 @@ struct SettingsView: View {
 
     /// 補間(描画品質)モードごとの処理内容(設計書 §5 描画品質)
     private var interpolationDescription: String {
-        switch RenderQuality(rawValue: renderQualityValue) ?? .standard {
+        switch renderQuality {
         case .none: String(localized: "None: pixels are scaled as-is (for pixel art).")
         case .standard: String(localized:
             "Standard: high-quality downscaling that reduces moiré on screentones.")
