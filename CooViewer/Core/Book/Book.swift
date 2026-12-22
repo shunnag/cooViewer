@@ -89,7 +89,10 @@ final class Book {
     /// 描いた画素の同一性キー(cacheKey + 印)。ページキャッシュの外で画素を名指すキーはすべてここから作る
     var renderKey: String { cacheKey + printAppearanceTag }
     /// 表示・先読み・保持で共通のページキー "<renderKey>#<entry.id>"(印は '#' を含まない)
-    func pageKey(forEntryID id: Int) -> String { "\(renderKey)#\(id)" }
+    func pageKey(forEntryID id: Int) -> String { Self.pageKey(renderKey: renderKey, entryID: id) }
+    /// 待機をまたぐ処理が、画像を取ったときに控えた renderKey でキーを作る入口。先読み中の入力の保護は
+    /// 文字列の一致に頼るため、Book と ReaderWindowController で同じ書式を使う(設計書 §5)
+    static func pageKey(renderKey: String, entryID: Int) -> String { "\(renderKey)#\(entryID)" }
     /// 網点処理の設定を変えるたびに進める。image(at:) は待つ前後で比べ、旧い印の画素を返さない(設計書 §5)
     private(set) var renderEpoch = 0
     /// この本が使った renderKey。閉じるとき、すべての原寸中間画像の保持条件を外す
@@ -776,7 +779,7 @@ final class Book {
     /// 忙しい描画 actor をページ表示で待たず、close では全更新の排出後に条件を外す(設計書 §5、§7.3)。
     private func scheduleStrongIntermediateRetention() {
         let bookKey = renderKey
-        let pageKeys = Set(strongIntermediateRetentionIndices().map { "\(bookKey)#\(entries[$0].id)" })
+        let pageKeys = Set(strongIntermediateRetentionIndices().map { Self.pageKey(renderKey: bookKey, entryID: entries[$0].id) })
         retainStrongIntermediates(bookKey: bookKey, pageKeys: pageKeys)
     }
 

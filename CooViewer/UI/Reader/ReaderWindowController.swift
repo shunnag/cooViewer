@@ -2636,12 +2636,15 @@ final class ReaderWindowController: NSWindowController {
         displayGeneration += 1
         let generation = displayGeneration
         let position = book.navigationCheckpoint
+        func stillCurrent() -> Bool {
+            generation == displayGeneration && book === self.book && !Task.isCancelled
+                && book.isAtNavigationCheckpoint(position)
+        }
         var cachedSpread: Book.Spread?
         if pendingZoom == nil, readerView.allowsResampledDisplay,
            let candidate = book.resampledDisplayCandidate() {
             let pages = await cachedDisplayPages(book: book, indices: candidate.indices, sources: candidate.sources)
-            guard generation == displayGeneration, book === self.book, !Task.isCancelled,
-                  book.isAtNavigationCheckpoint(position) else { return }
+            guard stillCurrent() else { return }
             if let pages { cachedSpread = book.acceptResampledDisplay(candidate, pages: pages) }
             else { book.clearResampledDisplayMiss(candidate) }
         }
@@ -2649,8 +2652,7 @@ final class ReaderWindowController: NSWindowController {
         if let cachedSpread { spread = cachedSpread }
         else { spread = await book.currentSpread() }
         // 連打等でより新しい表示更新が始まっていたら、この結果は捨てる
-        guard generation == displayGeneration, book === self.book, !Task.isCancelled,
-              book.isAtNavigationCheckpoint(position) else { return }
+        guard stillCurrent() else { return }
         if let session, !ownsInteractiveCurlDestination(session) { return }
         // 画像とキーは同じ Book の状態から組にする: 以降のキーはすべて見開きを読み込んだときの renderKey と
         // その印で作り、網点処理の設定が変わっていたら表示しない(設計書 §5)
@@ -2672,7 +2674,7 @@ final class ReaderWindowController: NSWindowController {
                 preparedDisplayImages.append(image)
             } else {
                 let prepared = await ImageResampler.shared.displayImage(
-                    image, cacheKey: "\(renderKey)#\(ids[position])", target: colorTarget)
+                    image, cacheKey: Book.pageKey(renderKey: renderKey, entryID: ids[position]), target: colorTarget)
                 preparedDisplayImages.append(prepared)
             }
         }
@@ -2682,7 +2684,7 @@ final class ReaderWindowController: NSWindowController {
             for (position, image) in images.enumerated() {
                 let hit = await ImageResampler.shared.cached(
                     image, to: targets[position],
-                    cacheKey: "\(renderKey)#\(ids[position])",
+                    cacheKey: Book.pageKey(renderKey: renderKey, entryID: ids[position]),
                     upscaleWithMetalFX: processing.interpolation == .high,
                     noiseReduction: processing.noiseReduction, displayTarget: colorTarget)
                 preResampled.append(hit.map {
@@ -2962,12 +2964,15 @@ final class ReaderWindowController: NSWindowController {
             guard let self, let book, !Task.isCancelled,
                   generation == self.displayGeneration, run == self.preresampleRun,
                   book === self.book, book.renderKey == renderKey else { return }
+            @MainActor func stillCurrent() -> Bool {
+                !Task.isCancelled && generation == self.displayGeneration
+                    && run == self.preresampleRun && book === self.book
+            }
             let maxPages = PreresamplePolicy.pageLimit(usesML: usesML, conserveEnergy: conserveEnergy)
             let predicted = await book.predictedAdjacentSpreads(forward: forward, maxPages: maxPages)
             let spreads = PreresamplePolicy.spreadsToProcess(
                 predicted, usesML: usesML, conserveEnergy: conserveEnergy)
-            guard !Task.isCancelled, generation == self.displayGeneration,
-                  run == self.preresampleRun, book === self.book else { return }
+            guard stillCurrent() else { return }
             @MainActor func retainPlannedJobs(pageLimit: Int) {
                 var remaining = pageLimit
                 let planned = spreads.prefix { spread in
@@ -2977,7 +2982,7 @@ final class ReaderWindowController: NSWindowController {
                 }
                 let entries = Set(planned.flatMap { $0 }.map { book.entries[$0].id })
                     .union(self.displayedEntryIDs)
-                self.preresampleJobs.replacePlan(Set(entries.map { "\(renderKey)#\($0)" }))
+                self.preresampleJobs.replacePlan(Set(entries.map { Book.pageKey(renderKey: renderKey, entryID: $0) }))
             }
             // 待機前に計画外を停止し、残るページは同じ処理へ合流できるよう保持する(設計書 §5)。
             retainPlannedJobs(pageLimit: maxPages)
@@ -2985,7 +2990,9 @@ final class ReaderWindowController: NSWindowController {
             guard !spreads.isEmpty else { return }
             defer {
                 if run == self.preresampleRun {
-                    self.preresampleJobs.replacePlan(Set(self.displayedEntryIDs.map { "\(renderKey)#\($0)" }))
+                    self.preresampleJobs.replacePlan(Set(self.displayedEntryIDs.map {
+                        Book.pageKey(renderKey: renderKey, entryID: $0)
+                    }))
                     self.scheduleDecodedOriginalRetention()
                 }
             }
@@ -2994,8 +3001,7 @@ final class ReaderWindowController: NSWindowController {
             while self.readerViewForInput.isResamplingDisplayedPages, !Task.isCancelled {
                 await self.readerViewForInput.waitForDisplayedResampleIdle()
             }
-            guard !Task.isCancelled, generation == self.displayGeneration,
-                  run == self.preresampleRun, book === self.book else { return }
+            guard stillCurrent() else { return }
             // 先読み処理中の薄い進行表示(タスク終了時に必ず対で消す)
             self.setPrefetchIndicator(true)
             defer { self.setPrefetchIndicator(false) }
@@ -3012,8 +3018,7 @@ final class ReaderWindowController: NSWindowController {
                 // 設計書 §5: 戻り読みの先行リサンプルも完成画像を照会し、解放済み入力を埋め直さない。
                 if book.hasMissingOriginal(at: indices), let sources = book.decodedSources(at: indices),
                    await self.cachedDisplayPages(book: book, indices: indices, sources: sources) != nil {
-                    guard !Task.isCancelled, generation == self.displayGeneration,
-                          run == self.preresampleRun, book === self.book else { return }
+                    guard stillCurrent() else { return }
                     book.noteResampleLayout(indices)
                     resampledPages += indices.count
                     self.notePrefetchProgress(done: resampledPages)
@@ -3035,8 +3040,7 @@ final class ReaderWindowController: NSWindowController {
                 }
                 // デコード待ちの間に表示が進んでいたら残りを破棄する
                 // (次の refreshDisplay が改めて予約する)
-                guard !Task.isCancelled, generation == self.displayGeneration,
-                      run == self.preresampleRun, book === self.book else { return }
+                guard stillCurrent() else { return }
                 let sizes = images.map { CGSize(width: $0.width, height: $0.height) }
                 guard let targets = self.readerViewForInput.predictedResampleSizes(
                     for: sizes) else { return }
@@ -3064,7 +3068,7 @@ final class ReaderWindowController: NSWindowController {
                     guard book.entries.indices.contains(index) else { continue }
                     // ページの所有者を計画から分離し、再計画の取消しで SR を失わない(設計書 §5)。
                     let entryID = book.entries[index].id
-                    let key = "\(renderKey)#\(entryID)"
+                    let key = Book.pageKey(renderKey: renderKey, entryID: entryID)
                     let target = targets[position]
                     let encrypted = self.currentBookIsEncrypted
                     // 網点処理の印も処理の同一性に入れる(切っているときは空で従来の文字列のまま)
