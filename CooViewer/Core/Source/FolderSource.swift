@@ -100,7 +100,9 @@ final class FolderSource: BookSource {
 
         // 対象外のファイルやディレクトリをソート前に弾き、大量項目時の URL.path 変換とソート負荷を抑える。
         // 相対順は部分列に対する同一比較器なので従来と変わらない。
-        var filteredURLs: [URL] = []
+        // 画像と本は別々に番号を振るため、判定した側の列へ入れて同じ名前を後で判定し直さない。
+        var imageURLs: [URL] = []
+        var bookURLs: [URL] = []
         var foundComicInfo: URL?
         for fileURL in fileURLs {
             let name = fileURL.lastPathComponent
@@ -116,38 +118,37 @@ final class FolderSource: BookSource {
                 }
                 continue
             }
-            let isImage = SupportedTypes.isImageFile(name)
-            // 分割書庫の続き巻(.002/.r00 等)は候補にしない(先頭巻から
-            // KaitoKit が .z01…zip、.r00/.partN、.001 系の分割巻を処理する。設計書 §2.4)
-            let isBook = !isImage && SupportedTypes.isBookFileName(name)
-                && !SupportedTypes.isSplitVolumeContinuation(
-                    (name as NSString).pathExtension.lowercased())
-            guard isImage || isBook else { continue }
-            filteredURLs.append(fileURL)
+            if SupportedTypes.isImageFile(name) {
+                imageURLs.append(fileURL)
+            } else if SupportedTypes.isBookFileName(name),
+                      // 分割書庫の続き巻(.002/.r00 等)は候補にしない(先頭巻から
+                      // KaitoKit が .z01…zip、.r00/.partN、.001 系の分割巻を処理する。設計書 §2.4)
+                      !SupportedTypes.isSplitVolumeContinuation(
+                        (name as NSString).pathExtension.lowercased()) {
+                bookURLs.append(fileURL)
+            }
         }
-        filteredURLs = Self.sortedByPath(filteredURLs)
 
         var entries: [PageEntry] = []
-        var candidates: [(fileURL: URL, relativePath: String)] = []
-        for fileURL in filteredURLs {
+        for fileURL in Self.sortedByPath(imageURLs) {
             let values = try? fileURL.resourceValues(forKeys: Set(keys))
             if values?.isDirectory == true { continue }
-
-            let relativePath = Self.relativePath(of: fileURL, fastPrefixes: fastPrefixes,
-                                                 standardizedBasePath: basePath).path
-
-            if SupportedTypes.isImageFile(fileURL.lastPathComponent) {
-                entries.append(PageEntry(
-                    id: entries.count,
-                    name: fileURL.lastPathComponent,
-                    pathInBook: relativePath,
-                    fileURL: fileURL,
-                    creationDate: values?.creationDate,
-                    modificationDate: values?.contentModificationDate
-                ))
-            } else {
-                candidates.append((fileURL: fileURL, relativePath: relativePath))
-            }
+            entries.append(PageEntry(
+                id: entries.count,
+                name: fileURL.lastPathComponent,
+                pathInBook: Self.relativePath(of: fileURL, fastPrefixes: fastPrefixes,
+                                              standardizedBasePath: basePath).path,
+                fileURL: fileURL,
+                creationDate: values?.creationDate,
+                modificationDate: values?.contentModificationDate
+            ))
+        }
+        var candidates: [(fileURL: URL, relativePath: String)] = []
+        for fileURL in Self.sortedByPath(bookURLs) {
+            if (try? fileURL.resourceValues(forKeys: Set(keys)))?.isDirectory == true { continue }
+            candidates.append((fileURL: fileURL,
+                               relativePath: Self.relativePath(of: fileURL, fastPrefixes: fastPrefixes,
+                                                               standardizedBasePath: basePath).path))
         }
         self.comicInfoURL = foundComicInfo
         self.pageEntries = entries

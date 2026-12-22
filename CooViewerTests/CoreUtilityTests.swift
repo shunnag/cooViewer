@@ -775,6 +775,34 @@ final class SVGSupportTests: XCTestCase {
     }
 }
 
+/// 拡張子ごとに控えた UTType の答え
+final class ImageTypeMemoTests: XCTestCase {
+    func testRepeatedNamesKeepTheirAnswer() {
+        for _ in 0..<3 {
+            XCTAssertTrue(SupportedTypes.isImageFile("a/b.JPG"))
+            XCTAssertTrue(SupportedTypes.isImageFile("b.jpg"))
+            XCTAssertFalse(SupportedTypes.isImageFile("b.txt"))
+            XCTAssertFalse(SupportedTypes.isImageFile("jpg"))
+            XCTAssertFalse(SupportedTypes.isImageFile("b.unregistered-image-extension"))
+        }
+    }
+
+    /// 細工した書庫の項目名で太らない。上限の後も、控えた答えは残る
+    func testLongExtensionsAndExcessCountAreNotRemembered() {
+        var memo = SupportedTypes.ImageTypeMemo()
+        let limit = SupportedTypes.ImageTypeMemo.extensionLengthLimit
+        memo.remember(true, for: String(repeating: "x", count: limit + 1))
+        XCTAssertEqual(memo.count, 0)
+        memo.remember(true, for: String(repeating: "x", count: limit))
+        XCTAssertEqual(memo[String(repeating: "x", count: limit)], true)
+        for index in 0..<(SupportedTypes.ImageTypeMemo.countLimit * 2) { memo.remember(false, for: "e\(index)") }
+        XCTAssertEqual(memo.count, SupportedTypes.ImageTypeMemo.countLimit)
+        XCTAssertEqual(memo[String(repeating: "x", count: limit)], true)
+        XCTAssertEqual(memo["e0"], false)
+        XCTAssertNil(memo["e\(SupportedTypes.ImageTypeMemo.countLimit * 2 - 1)"])
+    }
+}
+
 final class AnimatedImageTests: XCTestCase {
     /// 3 フレームの GIF を生成してフレームと表示時間を検証
     func testLoadsGIFFramesAndDelays() throws {
