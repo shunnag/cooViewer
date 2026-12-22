@@ -1167,29 +1167,20 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
     }
 
     private func loadedImageData(for entry: PageEntry) async -> Data? {
-        if case .child(let sourceIndex, let childEntry) = locations[entry.id] {
-            return await children[sourceIndex].imageData(for: childEntry)
-        }
-        // 子以外のページの id は最上位書庫のエントリ番号そのもの。ネスト候補のない書庫と
-        // 一覧構築(build)前は対応表が空なので、表を引けなくても同じ番号として読む
-        // (構築前に渡されたネスト id は書庫にない番号になり、展開が nil を返す)
-        guard let index = Int32(exactly: entry.id) else { return nil }
         if let data = rememberedRawData(id: entry.id) { return data }
-        do { if let data = try await spooledOrWaitingData(for: entry.id) { return data } }
-        catch { return nil }
-        guard !Task.isCancelled else { return nil }
-        // zip 爆弾対策: 宣言展開サイズが上限超のエントリは展開しない
-        guard !exceedsPerPageDecodeLimit(index) else { return nil }
-        return await readUnspooledData(at: index)
-    }
-
-    private func readUnspooledData(at index: Int32) async -> Data? {
-        if let (slot, extractor) = acquirePrefixExtractor(for: Int(index)) {
-            let data = await extractor.contents(ofEntry: index)
-            releaseExtractor(slot)
+        // 控えがなければ表示と同じ取り出し方をする。取れない理由は区別せず nil を返す。
+        switch try? await pageContent(for: entry) {
+        case .child(let child, let childEntry)?:
+            return await child.imageData(for: childEntry)
+        case .data(let data)?:
             return data
+        case .pooled(let poolIndex, let extractor, let entryIndex)?:
+            let data = await extractor.contents(ofEntry: entryIndex)
+            releaseExtractor(poolIndex)
+            return data
+        case nil:
+            return nil
         }
-        return primaryContents(ofEntry: index)
     }
 
     nonisolated func image(for entry: PageEntry, maxPixelSize: Int?) async throws -> CGImage {
@@ -1202,31 +1193,29 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
 
     private nonisolated func renderImage(for entry: PageEntry, maxPixelSize: Int?) async throws -> CGImage {
         try Task.checkCancellation()  // 待ち手が消えた要求はここで脱落
+        let data: Data
         switch try await pageContent(for: entry) {
         case .child(let child, let childEntry):
             return try await child.image(for: childEntry, maxPixelSize: maxPixelSize)
-        case .data(let data):
-            if AnimatedImage.candidateExtensions.contains((entry.name as NSString).pathExtension.lowercased()),
-               (!PageRequestIntent.isPrefetch || AnimatedImage.hasMultipleFrames(data)) {
-                await rememberRawData(id: entry.id, data: data)
-            }
-            // nonisolated async はグローバル実行系で走るため、このデコードは
-            // actor の外。展開・スプールと画像デコードが並行できる
-            return try await PageImageDecoding.decode(data, maxPixelSize: maxPixelSize)
+        case .data(let content):
+            data = content
         case .pooled(let poolIndex, let extractor, let entryIndex):
             // 展開は貸し出された係の隔離で走る(本 actor と他の係に対して並列)
-            let data = await extractor.contents(ofEntry: entryIndex)
+            let content = await extractor.contents(ofEntry: entryIndex)
             await releaseExtractor(poolIndex)
-            guard let data else {
+            guard let content else {
                 try Task.checkCancellation()
                 throw BookSourceError.pageLoadFailed(entry.name)
             }
-            if AnimatedImage.candidateExtensions.contains((entry.name as NSString).pathExtension.lowercased()),
-               (!PageRequestIntent.isPrefetch || AnimatedImage.hasMultipleFrames(data)) {
-                await rememberRawData(id: entry.id, data: data)
-            }
-            return try await PageImageDecoding.decode(data, maxPixelSize: maxPixelSize)
+            data = content
         }
+        if AnimatedImage.candidateExtensions.contains((entry.name as NSString).pathExtension.lowercased()),
+           (!PageRequestIntent.isPrefetch || AnimatedImage.hasMultipleFrames(data)) {
+            await rememberRawData(id: entry.id, data: data)
+        }
+        // nonisolated async はグローバル実行系で走るため、このデコードは
+        // actor の外。展開・スプールと画像デコードが並行できる
+        return try await PageImageDecoding.decode(data, maxPixelSize: maxPixelSize)
     }
 
     /// ページ寸法: スプール済みならヘッダ読み、子は委譲。未スプールの書庫
@@ -1280,6 +1269,9 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         if case .child(let sourceIndex, let childEntry) = locations[entry.id] {
             return .child(children[sourceIndex], childEntry)
         }
+        // 子以外のページの id は最上位書庫のエントリ番号そのもの。ネスト候補のない書庫と
+        // 一覧構築(build)前は対応表が空なので、表を引けなくても同じ番号として読む
+        // (構築前に渡されたネスト id は書庫にない番号になり、展開に失敗する)
         if let data = try await spooledOrWaitingData(for: entry.id) { return .data(data) }
         try Task.checkCancellation()
         guard let index = Int32(exactly: entry.id) else {
