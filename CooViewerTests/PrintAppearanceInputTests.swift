@@ -237,6 +237,69 @@ final class PrintAppearanceInputTests: XCTestCase {
         }
     }
 
+    /// ヘッダで決まる理由の順(どれも素通しだが、稼働状況の集計は最初の理由で数える)。
+    /// 向き・深さ・色モデルが書かれていないヘッダはここでは通し、デコードした画像で確かめる
+    func testHeaderVerdictOrder() throws {
+        func verdict(_ width: Int, _ height: Int, _ more: [CFString: Any] = [:]) throws -> PrintAppearancePassReason? {
+            var properties: [CFString: Any] = [kCGImagePropertyPixelWidth: width, kCGImagePropertyPixelHeight: height]
+            properties.merge(more) { $1 }
+            return try XCTUnwrap(PageInput.HeaderFacts(properties)).verdict(maxPixels: 1_000_000)
+        }
+        let turned: [CFString: Any] = [kCGImagePropertyOrientation: 6]
+        let deep: [CFString: Any] = [kCGImagePropertyDepth: 16]
+        let cmyk: [CFString: Any] = [kCGImagePropertyColorModel: kCGImagePropertyColorModelCMYK]
+        XCTAssertEqual(try verdict(100, 20_000, turned.merging(deep) { $1 }), .small)
+        XCTAssertEqual(try verdict(500, 20_000, turned.merging(deep) { $1 }), .orientation)
+        XCTAssertEqual(try verdict(500, 20_000, deep), .format)
+        XCTAssertEqual(try verdict(500, 20_000, cmyk), .format)
+        XCTAssertEqual(try verdict(500, 20_000), .tooLarge)
+        XCTAssertEqual(try verdict(Int.max / 2, 1000), .tooLarge, "積があふれる大きさ")
+        XCTAssertEqual(try verdict(200, 2000), .aspect)
+        XCTAssertNil(try verdict(500, 700))
+        XCTAssertNil(PageInput.HeaderFacts([kCGImagePropertyPixelWidth: 500]))
+        XCTAssertNil(PageInput.HeaderFacts([kCGImagePropertyPixelWidth: 500, kCGImagePropertyPixelHeight: 0]))
+    }
+
+    /// 作業域の予約の大きさは、prepare がヘッダで素通しにするページでは nil、それ以外では幅・高さと、ヘッダがグレーか。
+    /// 食い違うと、処理するページの予約を逃すか、素通しのページの作業域を無駄に用意する
+    func testReservationSizeFollowsTheHeaderVerdict() throws {
+        let ramp = Self.ramp(width: 200, height: 300)
+        let gray = try Self.grayImage(ramp, width: 200, height: 300)
+        let deep = try Self.image(width: 200, height: 300, bitsPerComponent: 16, bitsPerPixel: 16, bytesPerRow: 400,
+                                  space: XCTUnwrap(CGColorSpace(name: CGColorSpace.genericGrayGamma2_2)), alpha: .none,
+                                  bytes: [UInt8](repeating: 120, count: 400 * 300))
+        let cmyk = try Self.image(width: 200, height: 300, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: 800,
+                                  space: XCTUnwrap(CGColorSpace(name: CGColorSpace.genericCMYK)), alpha: .none,
+                                  bytes: [UInt8](repeating: 90, count: 800 * 300))
+        let rejected: [(String, Data)] = [
+            ("小さい", try Self.grayPNG(width: 127, height: 200)),
+            ("縦横比", try Self.grayPNG(width: 245, height: 500)),
+            ("向き", try Self.encode([gray], as: .jpeg, properties: [kCGImagePropertyOrientation: 6])),
+            ("16 bit", try Self.encode([deep], as: .png)),
+            ("CMYK", try Self.encode([cmyk], as: .jpeg)),
+            ("2 フレーム", try Self.encode([gray, gray], as: .tiff)),
+            ("読めない", Data((0..<1000).map { UInt8($0 % 251) })),
+        ]
+        for (name, data) in rejected {
+            XCTAssertNil(PrintAppearance.reservationSize(data, maxPixels: 16_000_000), name)
+            guard case .passThrough(_, raw: nil) = try PrintAppearance.prepare(data, maxPixels: 16_000_000) else {
+                XCTFail("ヘッダで素通しにならない: \(name)")
+                continue
+            }
+        }
+        let accepted: [(Data, Bool)] = [
+            (try Self.encode([gray], as: .png), true),
+            (try Self.encode([Self.rgbImage(neutral: ramp, width: 200, height: 300)], as: .png), false),
+        ]
+        for (data, grayHeader) in accepted {
+            let size = try XCTUnwrap(PrintAppearance.reservationSize(data, maxPixels: 200 * 300), "上限ちょうど")
+            XCTAssertEqual(size.width, 200)
+            XCTAssertEqual(size.height, 300)
+            XCTAssertEqual(size.grayHeader, grayHeader)
+            XCTAssertNil(PrintAppearance.reservationSize(data, maxPixels: 200 * 300 - 1), "上限を超える")
+        }
+    }
+
     /// 上限の既定値はマシンの物理メモリで決まる
     func testDefaultCeilingFollowsPhysicalMemory() {
         let expected = ProcessInfo.processInfo.physicalMemory < UInt64(16) << 30 ? 9_000_000 : 16_000_000
