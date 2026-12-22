@@ -2015,6 +2015,67 @@ final class ArchiveSourceTests: XCTestCase {
         }
     }
 
+    /// スプールを開始できない本の表示は対話枠に触れない(設計書 §5、cooViewer-b4xr.9)。一瞬でも枠を持つと、
+    /// その間に枠を求めた別の本が取得に失敗して自分の背景走査を止める。枠の actor を止めておき、
+    /// 触れれば戻れない状態で確かめる。
+    func testDisplayThatCannotStartASpoolNeverTouchesInteractiveGate() async throws {
+        let independent = try Self.spoolSource(groups: [-1, -1], probe: SpoolEngineProbe())
+        await independent.applyMediaProfile(MediaProfile(mediaClass: .fastLocal))
+        let empty = try Self.spoolSource(groups: [], probe: SpoolEngineProbe())
+        await empty.applyMediaProfile(MediaProfile(mediaClass: .network, spoolOverride: true))
+        let finished = try Self.spoolSource(groups: [0, 0], probe: SpoolEngineProbe())
+        await finished.applyMediaProfile(MediaProfile(mediaClass: .network, spoolOverride: true))
+        await ArchiveSource.$testingInteractiveSpoolGate.withValue(SourceReadGate(limit: 1)) {
+            _ = await finished.beginSpooling(sizeLimit: 1 << 30)
+        }
+        await finished.waitForSpoolCompletion()
+        XCTAssertTrue(finished.hasFinishedSpool)
+
+        for (name, source) in [("高速ローカルの独立エントリ", independent), ("直下画像なし", empty), ("完了済み", finished)] {
+            await source.configureSpooling(sizeLimit: 1 << 30)
+            let gate = SourceReadGate(limit: 2)
+            let held = expectation(description: "枠の actor を保留: \(name)")
+            let returned = expectation(description: "枠を待たずに戻る: \(name)")
+            let release = DispatchSemaphore(value: 0)
+            defer { release.signal() }
+            let holder = Task { await gate.holdForSpoolCompletionTest(entered: held, release: release) }
+            await fulfillment(of: [held], timeout: 3)
+            let display = Task {
+                let started = await ArchiveSource.$testingInteractiveSpoolGate.withValue(gate) {
+                    await source.beginSpoolingForDisplay(sizeLimit: 1 << 30)
+                }
+                returned.fulfill()
+                return started
+            }
+            await fulfillment(of: [returned], timeout: 3)
+            release.signal()
+            let started = await display.value
+            XCTAssertFalse(started, name)
+            let released = await holder.value
+            XCTAssertTrue(released, name)
+        }
+    }
+
+    /// 開始を断った表示の上限も、方針が変わった後の最初の表示へ引き継ぐ。
+    func testRejectedDisplaySpoolStillHandsOverItsLimit() async throws {
+        let probe = SpoolEngineProbe()
+        let source = try Self.spoolSource(groups: [0, 0, 0, 0], probe: probe)
+        try await ArchiveSource.$testingInteractiveSpoolGate.withValue(SourceReadGate(limit: 1)) {
+            await source.configureSpooling(sizeLimit: 1 << 30)
+            await source.applyMediaProfile(MediaProfile(mediaClass: .network, spoolOverride: false))
+            let pages = try await source.entries()
+            let started = await source.beginSpoolingForDisplay(sizeLimit: Int64(probe.data.count * 2))
+            XCTAssertFalse(started)
+            await source.applyMediaProfile(MediaProfile(mediaClass: .network, spoolOverride: true))
+            let data = await PageRequestIntent.$isDisplay.withValue(true) { await source.imageData(for: pages[0]) }
+            XCTAssertEqual(data, probe.data)
+            await source.waitForSpoolCompletion()
+        }
+        let stats = await source.spoolStats()
+        XCTAssertTrue(stats.paused)
+        XCTAssertEqual(stats.spooled, 2)
+    }
+
     func testRunningSpoolLargerLimitRefreshesPreviousDiskCeiling() async throws {
         let started = expectation(description: "空き容量を再評価した三枚目で停止")
         let release = DispatchSemaphore(value: 0)

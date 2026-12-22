@@ -1486,10 +1486,7 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
     func applyMediaProfile(_ profile: MediaProfile) async {
         mediaProfile = profile
         mediaProfileApplied = true
-        let independent = if case .perEntry = parallelMode { true } else { false }
-        if !profile.shouldSpoolArchive(fileExtension: url.pathExtension, independentEntries: independent) {
-            pauseSpooling()
-        }
+        if !mediaProfileAllowsSpooling { pauseSpooling() }
         let childProfile = Self.nestedChildMediaProfile(from: profile)
         for child in children {
             guard mediaProfile == profile, !Task.isCancelled else { return }
@@ -1641,10 +1638,14 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         return budgetForSpoolStart(sizeLimit: sizeLimit) != nil
     }
 
-    private func budgetForSpoolStart(sizeLimit: Int64, reclaimForDisplay: Bool = false) -> Int64? {
-        guard let archive else { return nil }
+    /// 置き場所の速度・高度設定・書庫の構造から決まる、この書庫をスプールしてよいか。
+    private var mediaProfileAllowsSpooling: Bool {
         let independent = if case .perEntry = parallelMode { true } else { false }
-        guard mediaProfile.shouldSpoolArchive(fileExtension: url.pathExtension, independentEntries: independent) else { return nil }
+        return mediaProfile.shouldSpoolArchive(fileExtension: url.pathExtension, independentEntries: independent)
+    }
+
+    private func budgetForSpoolStart(sizeLimit: Int64, reclaimForDisplay: Bool = false) -> Int64? {
+        guard let archive, mediaProfileAllowsSpooling else { return nil }
         let pending = outerImages.filter { !spooledIDs.contains($0.id) && !skippedSpoolIDs.contains($0.id) && !exceedsPerPageDecodeLimit(Int32($0.id)) }
         let cursor = if case .serial = parallelMode { primaryCursor ?? spoolWorkerCursor ?? 0 } else { 0 }
         guard let first = pending.first(where: { $0.id >= cursor }) ?? pending.first else { return nil }
@@ -1692,6 +1693,18 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
             return true
         }
         guard nestedSpoolPool?.writerIsBusy(for: self) != true else { return false }
+        // 開始できないと分かっている本に、対話枠を一瞬でも持たせない。その間に枠を求めた別の本が
+        // 取得に失敗し、自分の背景走査を止めてしまう。高速ローカルの zip の合本では表示のたびに
+        // ここを通る(設計書 §5、cooViewer-b4xr.9)。稼働中と予算不足は止め方や回収を伴うため、従来の経路で判定する。
+        if case .running = spoolState {} else {
+            guard archive != nil, !outerImages.isEmpty, !assemblyLifetime.withLock({ $0.abandoned }) else { return false }
+            let finished = if case .finished = spoolState { true } else { false }
+            if finished || !mediaProfileAllowsSpooling {
+                // beginSpooling が断る場合と同じく、上限だけは後の開始へ引き継ぐ。
+                updateSpoolLimit(sizeLimit)
+                return false
+            }
+        }
         let generation = spoolGeneration
         let limitRevision = spoolLimitRevision
         let gate = Self.testingInteractiveSpoolGate ?? Self.interactiveSpoolGate
