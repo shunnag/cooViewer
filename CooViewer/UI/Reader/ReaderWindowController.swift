@@ -313,13 +313,21 @@ final class ReaderWindowController: NSWindowController {
     private let pageBarBubble = NSView()
     private let bubbleImageView = NSImageView()
     private let bubbleLabel = NSTextField(labelWithString: "")
-    private var bubbleHoverIndex = -1
+    /// 吹き出しが指す先。画像本と EPUB、合本全体と 1 冊では同じ番号でも別の画面なので区別する。
+    enum BubbleHoverKey: Equatable {
+        case imageBookPage(Int)
+        case epubCollectionPage(Int)
+        case epubBookPage(Int)
+        /// census 未完了で進行率だけを出している
+        case epubProgress
+    }
+    private var bubbleHoverKey: BubbleHoverKey?
     /// ホバーサムネイルの進行中/待機中ジョブ(スクラブで EPUB のオフスクリーン
     /// レンダー FIFO にジョブを積み残さないよう、常に in-flight 1 本+最新 1 本
     /// にコアレスする。配達ガードだけでは「結果」しか捨てられない)。
     /// bubbleThumbnailTask が nil でない間が in-flight
     private var bubbleThumbnailTask: (id: UUID, task: Task<Void, Never>)?
-    private var bubbleThumbnailPending: (key: Int, request: () async -> CGImage?)?
+    private var bubbleThumbnailPending: (key: BubbleHoverKey, request: () async -> CGImage?)?
 
     /// 壊れページ用の実行時生成プレースホルダ(多言語対応。旧 broken.png の置換)
     private lazy var brokenPlaceholder: CGImage? = PlaceholderImage.make(
@@ -2524,9 +2532,7 @@ final class ReaderWindowController: NSWindowController {
             for task in tasks { task.cancel() }
             animationTasks.removeAll()
             bubbleThumbnailTask = nil
-            bubbleThumbnailPending = nil
-            bubbleHoverIndex = -1
-            pageBarBubble.isHidden = true
+            resetPageBarBubble()
             let pending = imageBookUnloadTask
             imageBookUnloadTask = Task(priority: .utility) {
                 await pending?.value
@@ -3091,12 +3097,17 @@ final class ReaderWindowController: NSWindowController {
         }
     }
 
+    /// 吹き出しを閉じ、待機中の要求を捨てる。進行中の 1 本は結果だけがキーの照合で捨てられる。
+    private func resetPageBarBubble() {
+        pageBarBubble.isHidden = true
+        bubbleHoverKey = nil
+        bubbleThumbnailPending = nil
+    }
+
     /// ページバーホバー: ページ番号+サムネイルの吹き出し(仕様書 §3.4)
     private func handlePageBarHover(_ info: (x: CGFloat, fraction: Double)?) {
         guard let info, let contentView = window?.contentView else {
-            pageBarBubble.isHidden = true
-            bubbleHoverIndex = -1
-            bubbleThumbnailPending = nil
+            resetPageBarBubble()
             return
         }
         if isEPUBMode {
@@ -3104,9 +3115,7 @@ final class ReaderWindowController: NSWindowController {
             return
         }
         guard let book, book.pageCount > 0 else {
-            pageBarBubble.isHidden = true
-            bubbleHoverIndex = -1
-            bubbleThumbnailPending = nil
+            resetPageBarBubble()
             return
         }
         // 合本の全体マップがあるときは吹き出しも全体基準に揃える
@@ -3134,23 +3143,10 @@ final class ReaderWindowController: NSWindowController {
             case .bookPage(let bookIndex):
                 thumbnailRequest = imageThumbnail(bookIndex)
             case .epubPage(let url, _, let spineIndex, let pageInItem, _):
-                // EPUB 区間は該当画面の実プレビュー(代理表紙ではなく)。
-                // マップの census と同一メトリクスで整合させる
-                // (EPUB モード側の「別 URL」分岐と同じ経路)
-                let metrics = EPUBScreenMetrics(
-                    viewportSize: contentView.bounds.size,
-                    settings: plannedEPUBSettings())
-                let isDark = isDarkWindowAppearance
-                let source = book.source
-                thumbnailRequest = {
-                    // 対象本の spread 派生はアトラス内で行うため基底値を渡す
-                    let preparsed = await source
-                        .preparsedReflowPublication(for: url)
-                    return await EPUBAtlasStore.shared.thumbnail(
-                        for: url, spineIndex: spineIndex,
-                        pageInItem: pageInItem, metrics: metrics,
-                        isDark: isDark, maxPixelSize: 296, preparsed: preparsed)
-                }
+                // EPUB 区間は該当画面の実プレビュー(代理表紙ではなく)
+                thumbnailRequest = atlasThumbnailRequest(
+                    url: url, spineIndex: spineIndex, pageInItem: pageInItem,
+                    source: book.source, contentView: contentView)
             }
         } else {
             globalPage = min(book.pageCount - 1,
@@ -3158,23 +3154,51 @@ final class ReaderWindowController: NSWindowController {
             totalLabel = book.pageCount
             thumbnailRequest = imageThumbnail(globalPage)
         }
-        // EPUB モードのキー空間(page / 1_000_000+page / -2)と衝突させない
-        let hoverKey = 2_000_000 + globalPage
-        let showsThumbnail = settings.pageBarShowThumbnail
-            && thumbnailRequest != nil
-        layoutPageBarBubble(hoverX: info.x, label: "\(globalPage + 1)/\(totalLabel)",
+        if let request = thumbnailRequest {
+            thumbnailRequest = { [weak self, weak book] in
+                let image = await request()
+                // 本の切替を跨いだ配達を防ぐ(キーは本をまたいで重複し得る)
+                guard let book else { return nil }
+                return self?.book === book ? image : nil
+            }
+        }
+        presentPageBarBubble(hoverX: info.x, label: "\(globalPage + 1)/\(totalLabel)",
+                             key: .imageBookPage(globalPage), contentView: contentView,
+                             request: thumbnailRequest)
+    }
+
+    /// リーダーで開いていない EPUB の画面プレビュー。版面と配色はホバー時点で確定し、
+    /// 全体マップの census と同一メトリクスで整合させる
+    private func atlasThumbnailRequest(url: URL, spineIndex: Int, pageInItem: Int,
+                                       source: any BookSource,
+                                       contentView: NSView) -> () async -> CGImage? {
+        let metrics = EPUBScreenMetrics(
+            viewportSize: contentView.bounds.size,
+            settings: plannedEPUBSettings())
+        let isDark = isDarkWindowAppearance
+        return {
+            // 対象本の spread 派生はアトラス内で行うため基底値を渡す
+            let preparsed = await source
+                .preparsedReflowPublication(for: url)
+            return await EPUBAtlasStore.shared.thumbnail(
+                for: url, spineIndex: spineIndex,
+                pageInItem: pageInItem, metrics: metrics,
+                isDark: isDark, maxPixelSize: 296, preparsed: preparsed)
+        }
+    }
+
+    /// 吹き出しの表示(画像本/EPUB 共用)。位置と番号は毎回合わせ、サムネイルは指す先が変わったときだけ取り直す
+    private func presentPageBarBubble(hoverX: CGFloat, label: String, key: BubbleHoverKey,
+                                      contentView: NSView, request: (() async -> CGImage?)?) {
+        let showsThumbnail = settings.pageBarShowThumbnail && request != nil
+        layoutPageBarBubble(hoverX: hoverX, label: label,
                             showsThumbnail: showsThumbnail,
                             contentView: contentView)
-        guard hoverKey != bubbleHoverIndex else { return }
-        bubbleHoverIndex = hoverKey
+        guard key != bubbleHoverKey else { return }
+        bubbleHoverKey = key
         bubbleImageView.image = nil
-        guard showsThumbnail, let thumbnailRequest else { return }
-        requestBubbleThumbnail(hoverKey: hoverKey) { [weak self, weak book] in
-            let image = await thumbnailRequest()
-            // 本の切替を跨いだ配達を防ぐ(キーは本をまたいで重複し得る)
-            guard let book else { return nil }
-            return self?.book === book ? image : nil
-        }
+        guard showsThumbnail, let request else { return }
+        requestBubbleThumbnail(hoverKey: key, request: request)
     }
 
     /// バブルの寸法・位置・番号の共通レイアウト(画像本/EPUB 共用)。
@@ -3202,8 +3226,8 @@ final class ReaderWindowController: NSWindowController {
     /// 完了時に待機分があれば 1 本だけ流す。EPUB の画面レンダラは FIFO 直列で
     /// キャンセル不能のため、要求側で本数を絞らないとスクラブで放棄ジョブが
     /// 積もり、最後のプレビューが全排出後まで届かない(レビュー指摘)
-    func requestBubbleThumbnail(hoverKey: Int,
-                                        request: @escaping () async -> CGImage?) {
+    func requestBubbleThumbnail(hoverKey: BubbleHoverKey,
+                                request: @escaping () async -> CGImage?) {
         bubbleThumbnailPending = (hoverKey, request)
         pumpBubbleThumbnail()
     }
@@ -3218,7 +3242,7 @@ final class ReaderWindowController: NSWindowController {
             // 取消し済みの旧本が、新しい本のプレビュー待機を解除しないよう同一性を照合する(設計書 §7.3)。
             guard let self, self.bubbleThumbnailTask?.id == id, !Task.isCancelled else { return }
             self.bubbleThumbnailTask = nil
-            if self.bubbleHoverIndex == pending.key, let image {
+            if self.bubbleHoverKey == pending.key, let image {
                 self.bubbleImageView.image = NSImage(
                     cgImage: image,
                     size: NSSize(width: image.width, height: image.height))
@@ -3235,14 +3259,12 @@ final class ReaderWindowController: NSWindowController {
     private func handleEPUBPageBarHover(_ info: (x: CGFloat, fraction: Double),
                                         contentView: NSView) {
         guard let epubView else {
-            pageBarBubble.isHidden = true
-            bubbleHoverIndex = -1
-            bubbleThumbnailPending = nil
+            resetPageBarBubble()
             return
         }
         let fraction = min(max(info.fraction, 0), 1)
         let label: String
-        let hoverKey: Int
+        let hoverKey: BubbleHoverKey
         var thumbnailRequest: (() async -> CGImage?)?
         if let map = activeCollectionPageMap(),
            epubView.currentGlobalPageRange != nil,
@@ -3250,7 +3272,7 @@ final class ReaderWindowController: NSWindowController {
             // 合本全体基準
             let page = Int((fraction * Double(max(1, map.total - 1))).rounded())
             label = "\(page + 1)/\(map.total)"
-            hoverKey = page
+            hoverKey = .epubCollectionPage(page)
             switch map.target(forGlobalPage: page) {
             case .bookPage(let index):
                 if context.entries.indices.contains(index) {
@@ -3273,20 +3295,9 @@ final class ReaderWindowController: NSWindowController {
                             maxPixelSize: 296)
                     }
                 } else {
-                    let metrics = EPUBScreenMetrics(
-                        viewportSize: contentView.bounds.size,
-                        settings: plannedEPUBSettings())
-                    let isDark = isDarkWindowAppearance
-                    let source = context.source
-                    thumbnailRequest = {
-                        // 対象本の spread 派生はアトラス内で行うため基底値を渡す
-                        let preparsed = await source
-                            .preparsedReflowPublication(for: url)
-                        return await EPUBAtlasStore.shared.thumbnail(
-                            for: url, spineIndex: spineIndex,
-                            pageInItem: pageInItem, metrics: metrics,
-                            isDark: isDark, maxPixelSize: 296, preparsed: preparsed)
-                    }
+                    thumbnailRequest = atlasThumbnailRequest(
+                        url: url, spineIndex: spineIndex, pageInItem: pageInItem,
+                        source: context.source, contentView: contentView)
                 }
             }
         } else if let counts = epubView.pageCensus,
@@ -3294,7 +3305,7 @@ final class ReaderWindowController: NSWindowController {
             // 本単位(単体 EPUB、または合本マップ未構築)
             let page = Int((fraction * Double(max(1, total - 1))).rounded())
             label = "\(page + 1)/\(total)"
-            hoverKey = 1_000_000 + page  // 合本キーと区別
+            hoverKey = .epubBookPage(page)
             var spineIndex = max(0, counts.count - 1)
             var pageInItem = max(0, max(1, counts.last ?? 1) - 1)
             var cursor = page
@@ -3316,18 +3327,10 @@ final class ReaderWindowController: NSWindowController {
         } else {
             // census 未完了: 進行率だけ(バー表示と同じ近似基準)
             label = "\(Int((fraction * 100).rounded()))%"
-            hoverKey = -2
+            hoverKey = .epubProgress
         }
-        let showsThumbnail = settings.pageBarShowThumbnail
-            && thumbnailRequest != nil
-        layoutPageBarBubble(hoverX: info.x, label: label,
-                            showsThumbnail: showsThumbnail,
-                            contentView: contentView)
-        guard hoverKey != bubbleHoverIndex else { return }
-        bubbleHoverIndex = hoverKey
-        bubbleImageView.image = nil
-        guard showsThumbnail, let thumbnailRequest else { return }
-        requestBubbleThumbnail(hoverKey: hoverKey, request: thumbnailRequest)
+        presentPageBarBubble(hoverX: info.x, label: label, key: hoverKey,
+                             contentView: contentView, request: thumbnailRequest)
     }
 
     // MARK: - オープン進捗 HUD
