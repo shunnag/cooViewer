@@ -18,6 +18,16 @@ final class HashedNameTests: XCTestCase {
             occurrences: [0], data: Data("abc".utf8))
     }
 
+    func testLowercaseHexMatchesKnownVectorsAndFormattedBytes() {
+        XCTAssertEqual(SHA256.hash(data: Data()).lowercaseHex,
+                       "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+        XCTAssertEqual(SHA256.hash(data: Data("abc".utf8)).lowercaseHex, Self.abcDigest)
+        XCTAssertEqual([UInt8]().lowercaseHex, "")
+        // 0x10 未満の桁落ちと大文字化を全バイト値で確かめる
+        let allBytes = (0...UInt8.max).map { $0 }
+        XCTAssertEqual(allBytes.lowercaseHex, allBytes.map { String(format: "%02x", $0) }.joined())
+    }
+
     func testArchiveEPUBRevisionMatchesKnownVectors() {
         XCTAssertEqual(ArchiveEPUBReference.revision(of: Data()),
                        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")

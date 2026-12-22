@@ -99,9 +99,7 @@ actor MLModelInstaller {
                 setStatus(.downloading)
                 let (data, _) = try await URLSession.shared.data(
                     from: specification.downloadURL)
-                let digest = SHA256.hash(data: data)
-                    .map { String(format: "%02x", $0) }.joined()
-                guard digest == specification.sha256 else {
+                guard SHA256.hash(data: data).lowercaseHex == specification.sha256 else {
                     throw CocoaError(.fileReadCorruptFile)
                 }
                 try fileManager.createDirectory(
@@ -133,8 +131,6 @@ actor MLModelInstaller {
 
     private func verifyHash() -> Bool {
         guard let data = try? Data(contentsOf: modelFileURL) else { return false }
-        let digest = SHA256.hash(data: data)
-            .map { String(format: "%02x", $0) }.joined()
-        return digest == specification.sha256
+        return SHA256.hash(data: data).lowercaseHex == specification.sha256
     }
 }

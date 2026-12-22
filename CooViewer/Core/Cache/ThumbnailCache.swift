@@ -298,20 +298,7 @@ actor ThumbnailCache {
            bookKey.utf8.count <= 200 {
             return root.appendingPathComponent(bookKey, isDirectory: true)
         }
-        return root.appendingPathComponent("k-" + sha256Hex(bookKey), isDirectory: true)
-    }
-
-    private nonisolated static func sha256Hex(_ text: String) -> String {
-        let digest = SHA256.hash(data: Data(text.utf8))
-        let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
-        var bytes = [UInt8](repeating: 0, count: 64)
-        var index = 0
-        for byte in digest {
-            bytes[index] = hexDigits[Int(byte >> 4)]
-            bytes[index + 1] = hexDigits[Int(byte & 0x0F)]
-            index += 2
-        }
-        return String(decoding: bytes, as: UTF8.self)
+        return root.appendingPathComponent("k-" + SHA256.hash(data: Data(bookKey.utf8)).lowercaseHex, isDirectory: true)
     }
 
     /// 古い本のディスクキャッシュを回収する(起動時に呼ぶ)。

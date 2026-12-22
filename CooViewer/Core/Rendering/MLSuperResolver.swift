@@ -417,8 +417,7 @@ actor MLSuperResolver {
 
     /// キャッシュファイルの場所(キーのハッシュをファイル名にする)
     nonisolated static func cacheFileURL(for key: String, at directory: URL? = nil) -> URL {
-        let digest = SHA256.hash(data: Data(key.utf8))
-            .map { String(format: "%02x", $0) }.joined()
+        let digest = SHA256.hash(data: Data(key.utf8)).lowercaseHex
         return (directory ?? cacheDirectory).appendingPathComponent(digest + ".heic")
     }
 

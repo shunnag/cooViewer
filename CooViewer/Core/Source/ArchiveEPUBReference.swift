@@ -16,7 +16,7 @@ enum ArchiveEPUBReference {
             digest.update(data: Data("\(name.utf8.count):\(occurrence):".utf8))
             digest.update(data: Data(name.utf8))
         }
-        let member = digest.finalize().map { String(format: "%02x", $0) }.joined()
+        let member = digest.finalize().lowercaseHex
         let name = (leaf as NSString).lastPathComponent
         var parts = URLComponents()
         parts.scheme = scheme
@@ -27,7 +27,7 @@ enum ArchiveEPUBReference {
     }
 
     static func revision(of data: Data) -> String {
-        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        SHA256.hash(data: data).lowercaseHex
     }
 
     static func thumbnailVersion(_ placeholders: [(index: Int, url: URL)]) -> String {
@@ -37,7 +37,7 @@ enum ArchiveEPUBReference {
             digest.update(data: Data("\(index):\(url.fragment ?? "")".utf8))
             hasMember = true
         }
-        return hasMember ? "#epub:" + digest.finalize().map { String(format: "%02x", $0) }.joined() : ""
+        return hasMember ? "#epub:" + digest.finalize().lowercaseHex : ""
     }
 
     static func fromHistoryKey(_ key: String) -> URL? {

@@ -257,7 +257,7 @@ struct ArchiveAudit: Sendable {
                 }
                 // 欠けた entry があると total は定義できない。擬似 digest を作らない。
                 record.contentsSHA256 = record.status == .ok
-                    ? Self.hex(total.finalize()) : "unreadable"
+                    ? total.finalize().lowercaseHex : "unreadable"
             }
         } catch {
             record.status = failureStage
@@ -267,8 +267,5 @@ struct ArchiveAudit: Sendable {
         return record
     }
 
-    private static func sha256(_ data: Data) -> String { hex(SHA256.hash(data: data)) }
-    private static func hex(_ digest: SHA256.Digest) -> String {
-        digest.map { String(format: "%02x", $0) }.joined()
-    }
+    private static func sha256(_ data: Data) -> String { SHA256.hash(data: data).lowercaseHex }
 }

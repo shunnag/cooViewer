@@ -105,16 +105,7 @@ final class BookHistoryStore {
     }
 
     private func stateURL(forNormalizedPath path: String) -> URL {
-        let digest = SHA256.hash(data: Data(path.utf8))
-        let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
-        var bytes = [UInt8](repeating: 0, count: 64)
-        var index = 0
-        for byte in digest {
-            bytes[index] = hexDigits[Int(byte >> 4)]
-            bytes[index + 1] = hexDigits[Int(byte & 0x0F)]
-            index += 2
-        }
-        return directory.appendingPathComponent("\(String(decoding: bytes, as: UTF8.self)).json")
+        directory.appendingPathComponent("\(SHA256.hash(data: Data(path.utf8)).lowercaseHex).json")
     }
 
     private var recentsURL: URL { directory.appendingPathComponent("recents.json") }
