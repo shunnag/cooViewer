@@ -1266,7 +1266,8 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
     nonisolated func image(for entry: PageEntry, maxPixelSize: Int?) async throws -> CGImage {
         // 利用の記録は要求の完了後のまま、ページの返却はそれを待たない。本の actor がスプールや先読みの
         // 主展開で塞がっていると、復号の終わったページまでその 1 エントリ分遅れる(設計書 §5、cooViewer-b4xr.9)。
-        defer { Task.detached(priority: .utility) { [weak self] in await self?.touchDecodedState() } }
+        // 優先度は要求のものを引き継ぐ。下げると混んだ actor で記録だけが遅れ、直前に見た本より古い本として扱われる。
+        defer { Task.detached(priority: Task.currentPriority) { [weak self] in await self?.touchDecodedState() } }
         return try await renderImage(for: entry, maxPixelSize: maxPixelSize)
     }
 
