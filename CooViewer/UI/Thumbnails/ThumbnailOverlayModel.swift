@@ -93,6 +93,8 @@ final class ThumbnailOverlayModel: ObservableObject {
     private var cachedLayout: (key: LayoutCacheKey, layout: ThumbnailGridLayout)?
     /// 検証用: グリッド構成を組んだ回数(サムネイルが 1 枚届くたびに全ページぶん組み直していないかの確認)
     private(set) var layoutBuildCount = 0
+    /// 検証用: 一覧のセルの body を評価した回数(更新のたびに全セルを作り直していないかの確認)
+    var cellBodyCount = 0
 
     private var currentKnownLargeKey: KnownLargeKey {
         KnownLargeKey(
@@ -568,6 +570,13 @@ final class ThumbnailOverlayModel: ObservableObject {
         }
         measuredAspects[index] = ratio
         measuredAspectsRevision &+= 1
+    }
+
+    /// セルが自分でサムネイルを要求してよいか(設計書 §5)。初回の波の間は、順序付きの先読みが
+    /// 用意し終えたページだけを受け取らせる
+    func allowsCellRequest(for index: Int) -> Bool {
+        if let serialReadyPages { return serialReadyPages.contains(index) }
+        return !initialPrefetchPending || measuredAspects[index] != nil
     }
 
     /// テスト・診断用: 先読みの完了を待つ
