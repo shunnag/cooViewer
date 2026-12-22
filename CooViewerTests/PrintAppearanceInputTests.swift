@@ -341,6 +341,63 @@ final class PrintAppearanceInputTests: XCTestCase {
         }
     }
 
+    /// 行ごとの輝度と色の画素の数は、すべての (R, G, B) で整数の式そのもの: Y = (299 R + 587 G + 114 B + 500) / 1000、
+    /// 数えるのは max - min >= 32。色を数える走査と数えない走査は別々に SIMD になるので両方を比べる。
+    /// 輝度はエンジンの入力なので、1 でも違えば出力のバイトが変わる(cooViewer-b4xr.12)
+    func testLumaRowsEqualTheIntegerFormulaForEveryColour() {
+        // 幅は SIMD の幅で割り切れない値にし、行の終わりの端数の画素も通す(最後の行はさらに短い)
+        let total = 1 << 24, width = 4099, rows = (total + width - 1) / width
+        let rgba = UnsafeMutablePointer<UInt8>.allocate(capacity: total * 4)
+        let expected = UnsafeMutablePointer<UInt8>.allocate(capacity: total)
+        let counted = UnsafeMutablePointer<UInt8>.allocate(capacity: total)
+        let plain = UnsafeMutablePointer<UInt8>.allocate(capacity: total)
+        defer { [rgba, expected, counted, plain].forEach { $0.deallocate() } }
+        var expectedCounts = [Int](repeating: 0, count: rows)
+        var i = 0
+        for r in 0..<256 {
+            for g in 0..<256 {
+                let partial = 299 * r + 587 * g + 500, high = max(r, g), low = min(r, g)
+                for b in 0..<256 {
+                    rgba[4 * i] = UInt8(r)
+                    rgba[4 * i + 1] = UInt8(g)
+                    rgba[4 * i + 2] = UInt8(b)
+                    rgba[4 * i + 3] = 255
+                    expected[i] = UInt8((partial + 114 * b) / 1000)
+                    if max(high, b) - min(low, b) >= 32 { expectedCounts[i / width] += 1 }
+                    i += 1
+                }
+            }
+        }
+        for y in 0..<rows {
+            let start = y * width, n = min(width, total - start)
+            let count = PageInput.lumaRow(rgba + 4 * start, to: counted + start, width: n, countingSpread: 32)
+            XCTAssertEqual(count, expectedCounts[y], "色の画素の数 (行 \(y))")
+            PageInput.lumaRow(rgba + 4 * start, to: plain + start, width: n)
+        }
+        XCTAssertEqual(memcmp(counted, expected, total), 0, "色を数える走査の輝度")
+        XCTAssertEqual(memcmp(plain, expected, total), 0, "色を数えない走査の輝度")
+    }
+
+    /// 短い行も幅の分だけを書き、その先に触れない
+    func testLumaRowsWriteOnlyTheirWidth() {
+        var rng = SplitMix64(seed: 5)
+        let rgba = (0..<(4 * 80)).map { _ in UInt8(truncatingIfNeeded: rng.next()) }
+        for width in 0...70 {
+            var expected = [UInt8](repeating: 0xA5, count: 80), expectedCount = 0
+            for x in 0..<width {
+                let r = Int(rgba[4 * x]), g = Int(rgba[4 * x + 1]), b = Int(rgba[4 * x + 2])
+                let weighted: Int = 299 * r + 587 * g + 114 * b + 500
+                expected[x] = UInt8(weighted / 1000)
+                if max(r, g, b) - min(r, g, b) >= 32 { expectedCount += 1 }
+            }
+            var counted = [UInt8](repeating: 0xA5, count: 80), plain = counted
+            XCTAssertEqual(PageInput.lumaRow(rgba, to: &counted, width: width, countingSpread: 32), expectedCount)
+            PageInput.lumaRow(rgba, to: &plain, width: width)
+            XCTAssertEqual(counted, expected, "幅 \(width)")
+            XCTAssertEqual(plain, expected, "幅 \(width)")
+        }
+    }
+
     /// ヘッダの色モデルがグレー、または不透明な 1 チャンネルの画像は色を数えない。
     /// 数える指定なら色ありになる画像でも、数えない指定では輝度を返す
     func testGrayHeaderNeverCountsColour() throws {

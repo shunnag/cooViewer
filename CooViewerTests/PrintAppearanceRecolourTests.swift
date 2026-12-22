@@ -107,6 +107,42 @@ final class PrintAppearanceRecolourTests: XCTestCase {
         try Self.assertPaddingAndFourthByte(output)
     }
 
+    /// 出力はすべてのチャンネルの値と差 d = L' - L(-255〜255)の組で clamp(値 + d)。
+    /// 行の詰め物は 0 のまま、4 番目の欄は 255(cooViewer-b4xr.12)
+    func testRecolourEqualsTheRuleForEveryValueAndDifference() throws {
+        // 行がチャンネルの値、列が d。同じ d を L が最小の組と最大の組の 2 通りで作る。
+        // 幅 1022 は SIMD の幅で割り切れず、行に詰め物が付く
+        let differences = 511, width = 2 * differences, height = 256
+        let bytesPerRow = (width * 4 + 31) & ~31
+        let source = try PageBuffer(byteCount: bytesPerRow * height)
+        let before = try PageBuffer(byteCount: width * height)
+        var after = [UInt8](repeating: 0, count: width * height)
+        var expected = [UInt8](repeating: 0, count: width * height * 3)
+        for y in 0..<height {
+            for x in 0..<width {
+                let d = x % differences - 255
+                let l = x < differences ? max(0, -d) : min(255, 255 - d)
+                before.bytes[y * width + x] = UInt8(l)
+                after[y * width + x] = UInt8(l + d)
+                for (c, value) in [y, 255 - y, (y + 85) & 255].enumerated() {
+                    source.bytes[y * bytesPerRow + 4 * x + c] = UInt8(value)
+                    expected[3 * (y * width + x) + c] = UInt8(min(255, max(0, value + d)))
+                }
+                source.bytes[y * bytesPerRow + 4 * x + 3] = 255
+            }
+        }
+        let page = PrintAppearancePage(checked: before, width: width, height: height,
+                                       redraw: SRGBRedraw(buffer: source, bytesPerRow: bytesPerRow,
+                                                          width: width, height: height))
+        let processed = PrintAppearanceGray(copying: after, width: width, height: height, changed: true)
+        guard case .rgb(let output) = try PrintAppearance.recolour(page, processed: processed) else {
+            return XCTFail("RGB のソースが RGB にならない")
+        }
+        XCTAssertGreaterThan(output.bytesPerRow, 4 * width, "詰め物のない幅では検査が空回りする")
+        XCTAssertTrue(Self.rgb(output) == expected, "色を戻す規則と違う")
+        try Self.assertPaddingAndFourthByte(output)
+    }
+
     /// R = G = B の RGB のページは R = G = B = L'(グレーの出力と同じ階調)
     func testNeutralRGBPageGivesEqualChannels() throws {
         let values = PrintAppearanceTestPages.screen(width: 1024, height: 1536, period: 4, angle: 45)

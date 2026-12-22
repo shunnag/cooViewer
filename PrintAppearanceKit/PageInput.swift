@@ -227,7 +227,7 @@ enum PageInput {
                 for x in 0..<w where row[x * 4 + 3] != 255 { return .transparent }
             }
         }
-        let level = Params.printAppearance.colourLevel
+        let level = UInt8(Params.printAppearance.colourLevel)
         let out = try PageBuffer(byteCount: w * h)
         var colourPixels = 0
         let totalPixels = Double(w * h)
@@ -236,18 +236,50 @@ enum PageInput {
         for y in 0..<h {
             let row = base + y * bpr
             let outRow = op + y * w
-            for x in 0..<w {
-                let p = row + x * 4
-                // 式を分ける: 1 つの式のままだと Xcode 26 の型検査が時間切れになる(値は同じ)
-                let r = Int(p[0]), g = Int(p[1]), b = Int(p[2])
-                let weighted: Int = 299 * r + 587 * g + 114 * b + 500
-                outRow[x] = UInt8(weighted / 1000)
-                if mayBeColour, max(r, g, b) - min(r, g, b) >= level { colourPixels += 1 }
+            guard mayBeColour else {
+                lumaRow(row, to: outRow, width: w)
+                continue
             }
+            colourPixels += lumaRow(row, to: outRow, width: w, countingSpread: level)
             // カラーページは閾値を超えた行で即座に打ち切り、残りの画素走査と仮想記憶フォルトを省く。
-            if mayBeColour, Double(colourPixels) / totalPixels > colourFrac { return .colour }
+            if Double(colourPixels) / totalPixels > colourFrac { return .colour }
         }
         return .luma(out, mayBeColour ? SRGBRedraw(buffer: buffer, bytesPerRow: bpr, width: w, height: h) : nil)
+    }
+
+    // 1 行の輝度と色の画素の数。行の中は SIMD になる形に保つ(cooViewer-b4xr.12。13.4 MP の輝度と色で
+    // 11.2 → 3.8 ms): 32 bit で計算し、UInt8 への変換と引き算は範囲の検査を付けない(検査の分岐が残ると
+    // 1 画素ずつの処理になる。輝度は (255000 + 500) / 1000 = 255 以下、max >= min なので検査は要らない)。
+    // 色の画素は輝度と同じ走査で数える: 数えるだけの走査に分けると SIMD にならず、分ける前より遅かった(実測)
+
+    /// 1 画素の輝度 Y = (299 R + 587 G + 114 B + 500) / 1000
+    @inline(__always)
+    private static func luma(_ r: UInt8, _ g: UInt8, _ b: UInt8) -> UInt8 {
+        // 式を分ける: 1 つの式のままだと Xcode 26 の型検査が時間切れになる(値は同じ)
+        let red = UInt32(r), green = UInt32(g), blue = UInt32(b)
+        let weighted: UInt32 = 299 * red + 587 * green + 114 * blue + 500
+        return UInt8(truncatingIfNeeded: weighted / 1000)
+    }
+
+    /// RGBA の 1 行の輝度
+    static func lumaRow(_ row: UnsafePointer<UInt8>, to out: UnsafeMutablePointer<UInt8>, width: Int) {
+        for x in 0..<width {
+            let p = row + x * 4
+            out[x] = luma(p[0], p[1], p[2])
+        }
+    }
+
+    /// RGBA の 1 行の輝度と、max - min が level 以上の画素の数
+    static func lumaRow(_ row: UnsafePointer<UInt8>, to out: UnsafeMutablePointer<UInt8>, width: Int,
+                        countingSpread level: UInt8) -> Int {
+        var count: UInt32 = 0
+        for x in 0..<width {
+            let p = row + x * 4
+            let r = p[0], g = p[1], b = p[2]
+            out[x] = luma(r, g, b)
+            if max(r, g, b) &- min(r, g, b) >= level { count &+= 1 }
+        }
+        return Int(count)
     }
 
     // MARK: - 縮小

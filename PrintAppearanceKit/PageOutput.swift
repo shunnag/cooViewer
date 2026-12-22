@@ -36,12 +36,14 @@ enum PageOutput {
                         let row = out + y * rowBytes
                         let a = lAfter + y * processed.bytesPerRow
                         let b = lBefore + y * w
+                        // 差も和も -255〜510 に収まるので 16 bit で計算する(SIMD の 1 回で扱える画素が増える。
+                        // cooViewer-b4xr.12。13.4 MP で 10.1 → 2.3 ms)
                         for x in 0..<w {
-                            let d = Int(a[x]) - Int(b[x])
+                            let d = Int16(a[x]) - Int16(b[x])
                             let s = src + x * 4, o = row + x * 4
-                            o[0] = clampByte(Int(s[0]) + d)
-                            o[1] = clampByte(Int(s[1]) + d)
-                            o[2] = clampByte(Int(s[2]) + d)
+                            o[0] = clampByte(Int16(s[0]) + d)
+                            o[1] = clampByte(Int16(s[1]) + d)
+                            o[2] = clampByte(Int16(s[2]) + d)
                             o[3] = 255
                         }
                     }
@@ -53,7 +55,7 @@ enum PageOutput {
     }
 
     @inline(__always)
-    private static func clampByte(_ v: Int) -> UInt8 {
+    private static func clampByte(_ v: Int16) -> UInt8 {
         UInt8(truncatingIfNeeded: min(255, max(0, v)))
     }
 
