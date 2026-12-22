@@ -1196,11 +1196,10 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
     }
 
     nonisolated func image(for entry: PageEntry, maxPixelSize: Int?) async throws -> CGImage {
-        let result: Result<CGImage, any Error>
-        do { result = .success(try await renderImage(for: entry, maxPixelSize: maxPixelSize)) }
-        catch { result = .failure(error) }
-        await touchDecodedState()
-        return try result.get()
+        // 利用の記録は要求の完了後のまま、ページの返却はそれを待たない。本の actor がスプールや先読みの
+        // 主展開で塞がっていると、復号の終わったページまでその 1 エントリ分遅れる(設計書 §5、cooViewer-b4xr.9)。
+        defer { Task.detached(priority: .utility) { [weak self] in await self?.touchDecodedState() } }
+        return try await renderImage(for: entry, maxPixelSize: maxPixelSize)
     }
 
     private nonisolated func renderImage(for entry: PageEntry, maxPixelSize: Int?) async throws -> CGImage {
@@ -1209,8 +1208,7 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         case .child(let child, let childEntry):
             return try await child.image(for: childEntry, maxPixelSize: maxPixelSize)
         case .data(let data):
-            if AnimatedImage.candidateExtensions.contains((entry.name as NSString).pathExtension.lowercased()),
-               (!PageRequestIntent.isPrefetch || AnimatedImage.hasMultipleFrames(data)) {
+            if Self.keepsRawData(of: entry, data: data) {
                 await rememberRawData(id: entry.id, data: data)
             }
             // nonisolated async はグローバル実行系で走るため、このデコードは
@@ -1219,17 +1217,26 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         case .pooled(let poolIndex, let extractor, let entryIndex):
             // 展開は貸し出された係の隔離で走る(本 actor と他の係に対して並列)
             let data = await extractor.contents(ofEntry: entryIndex)
-            await releaseExtractor(poolIndex)
+            // 係の返却と生データの保持は 1 回の呼び出しで済ませ、本 actor の空きを待つ回数を増やさない(cooViewer-b4xr.9)。
+            let kept = data.flatMap { Self.keepsRawData(of: entry, data: $0) ? $0 : nil }
+            await finishPooledRead(poolIndex, id: entry.id, keeping: kept)
             guard let data else {
                 try Task.checkCancellation()
                 throw BookSourceError.pageLoadFailed(entry.name)
             }
-            if AnimatedImage.candidateExtensions.contains((entry.name as NSString).pathExtension.lowercased()),
-               (!PageRequestIntent.isPrefetch || AnimatedImage.hasMultipleFrames(data)) {
-                await rememberRawData(id: entry.id, data: data)
-            }
             return try await PageImageDecoding.decode(data, maxPixelSize: maxPixelSize)
         }
+    }
+
+    /// 表示後のアニメ判定へ生データを渡すページか。先読みはコマが複数あるときだけ残す。
+    private nonisolated static func keepsRawData(of entry: PageEntry, data: Data) -> Bool {
+        AnimatedImage.candidateExtensions.contains((entry.name as NSString).pathExtension.lowercased())
+            && (!PageRequestIntent.isPrefetch || AnimatedImage.hasMultipleFrames(data))
+    }
+
+    private func finishPooledRead(_ poolIndex: Int, id: Int, keeping data: Data?) {
+        releaseExtractor(poolIndex)
+        if let data { rememberRawData(id: id, data: data) }
     }
 
     /// ページ寸法: スプール済みならヘッダ読み、子は委譲。未スプールの書庫

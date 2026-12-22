@@ -2532,6 +2532,46 @@ final class NestedArchiveTests: XCTestCase {
         XCTAssertGreaterThan(image.width, 0)
     }
 
+    /// 復号の終わったページは、本の actor が別の同期展開で塞がっていてもそのまま返す(cooViewer-b4xr.9)。
+    /// 後片付け(復号状態の利用記録)のためだけに actor の空きを待たせない。
+    func testDecodedPageReturnsWhileTheBookActorIsBusy() async throws {
+        let reading = expectation(description: "子のページを展開中")
+        let releaseRead = DispatchSemaphore(value: 0)
+        let child = SpoolEngineProbe(beforePrimaryRead: { _ in
+            reading.fulfill()
+            _ = releaseRead.wait(timeout: .now() + 10)
+        })
+        let parent = SpoolEngineProbe(fileExtension: "7z", data: Data([1]))
+        let factory = ArchiveEngineFactory(openFile: { _, _ in nil }, openData: { data, _ in
+            data == Data([0]) ? SpoolTestArchiveEngine(groups: [0], probe: parent)
+                : SpoolTestArchiveEngine(groups: [-1], probe: child)
+        })
+        let source = try ArchiveSource(data: Data([0]), name: "outer.7z", nestingDepth: 0,
+                                       unlocker: NestedUnlocker(), persistenceKey: .file(path: "/busy-actor.7z"),
+                                       engineFactory: factory)
+        let pages = try await source.entries()
+        XCTAssertEqual(pages.count, 1)
+        let returned = expectation(description: "actor の空きを待たずにページを返す")
+        let display = Task {
+            let image = try await source.image(for: pages[0], maxPixelSize: nil)
+            returned.fulfill()
+            return image.width
+        }
+        await fulfillment(of: [reading], timeout: 3)
+        let held = expectation(description: "本の actor を塞ぐ")
+        let releaseActor = DispatchSemaphore(value: 0)
+        defer { releaseActor.signal(); releaseRead.signal() }
+        let holder = Task { await source.holdForPageReturnTest(entered: held, release: releaseActor) }
+        await fulfillment(of: [held], timeout: 3)
+        releaseRead.signal()
+        await fulfillment(of: [returned], timeout: 3)
+        releaseActor.signal()
+        let width = try await display.value
+        XCTAssertEqual(width, 4)
+        let released = await holder.value
+        XCTAssertTrue(released)
+    }
+
     func testSpoolCoversOnlyOuterImages() async throws {
         let png = TestFixtures.pngData(width: 10, height: 10)
         let inner = TestFixtures.storedZip(entries: [(Array("a.png".utf8), png)])
@@ -2652,6 +2692,12 @@ final class SpoolTestArchiveEngine: ArchiveEngine {
 }
 
 private extension ArchiveSource {
+    /// 長い主展開と同じく、actor を同期処理で塞いだままにする。
+    func holdForPageReturnTest(entered: XCTestExpectation, release: DispatchSemaphore) -> Bool {
+        entered.fulfill()
+        return release.wait(timeout: .now() + 10) == .success
+    }
+
     /// 開始直後の観測を同じ actor 呼出し内で行い、短い ZIP の完了競合を避ける。
     func startSpoolingAndReadStats() -> SpoolStats {
         beginSpooling(sizeLimit: 1 << 30)
