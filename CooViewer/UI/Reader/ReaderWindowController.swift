@@ -1589,38 +1589,12 @@ final class ReaderWindowController: NSWindowController {
             else { unlockResult = await unlock(source, generation: generation) }
             // 取消/試行超過も表示を変更するため、成功と同じ所有権で守る。
             guard generation == openGeneration else { return }
-            switch unlockResult {
-            case .unlocked:
-                break
-            case .cancelled:
-                guard await waitForRetryFeedback(generation: generation) else { return }
-                endOpeningProgress(generation: generation)
-                presentLockedPlaceholder(
-                    source: source,
-                    reason: String(localized: "Password entry was canceled."))
-                return
-            case .attemptsExceeded:
-                guard await waitForRetryFeedback(generation: generation) else { return }
-                endOpeningProgress(generation: generation)
-                presentLockedPlaceholder(
-                    source: source,
-                    reason: String(localized: "Too many failed password attempts."))
-                return
-            case .limitExceeded:
-                guard await waitForRetryFeedback(generation: generation) else { return }
-                endOpeningProgress(generation: generation)
-                presentLockedPlaceholder(source: source,
-                    reason: String(localized: "This archive exceeds the reading limits."))
-                return
-            case .unreadable:
+            if let reason = unlockResult.failureReason {
                 guard await waitForRetryFeedback(generation: generation) else { return }
                 // 読めない本も開けなかった本と同じ空の状態で見せ、次の本へ進める
                 // (§4.17 の無音 beep では保存パスワードが「失敗」したように見える)
                 endOpeningProgress(generation: generation)
-                presentLockedPlaceholder(
-                    source: source,
-                    reason: String(localized:
-                        "This archive could not be read. Check the connection and try opening it again."))
+                presentLockedPlaceholder(source: source, reason: reason)
                 return
             }
 
@@ -2362,6 +2336,19 @@ final class ReaderWindowController: NSWindowController {
         case limitExceeded
         /// 保存パスワードの検証プローブが二度続けて読めなかった(cooViewer-3tfd)
         case unreadable
+
+        /// 開けなかった本の状態表示に出す理由。解錠できたときだけ nil
+        var failureReason: String? {
+            switch self {
+            case .unlocked: nil
+            case .cancelled: String(localized: "Password entry was canceled.")
+            case .attemptsExceeded: String(localized: "Too many failed password attempts.")
+            case .limitExceeded: String(localized: "This archive exceeds the reading limits.")
+            case .unreadable:
+                String(localized:
+                    "This archive could not be read. Check the connection and try opening it again.")
+            }
+        }
     }
 
     /// ネスト書庫/PDF 用のパスワード入力コールバック(仕様書 §4.1.3 のネスト版)。
@@ -2375,42 +2362,49 @@ final class ReaderWindowController: NSWindowController {
                 guard let self, generation == self.openGeneration else { return nil }
                 // UI 検証用の隠しフック/XCTest/--snapshot 実行(モーダルを出さずキャンセル扱い)
                 if Self.suppressesPasswordModal() { return nil }
-                let alert = NSAlert()
-                alert.messageText = Self.nestedPasswordMessage(name: name)
-                // 2 回目以降は誤入力を伝える(外側書庫のダイアログと同じ書式)
-                alert.informativeText = attempt == 1
-                    ? String(localized: "Enter the password to include it.")
-                    : String(localized: "Wrong password. \(4 - attempt) attempts left.")
-                alert.addButton(withTitle: String(localized: "OK"))
-                alert.addButton(withTitle: String(localized: "Skip"))
-                let field = NSSecureTextField(
-                    frame: NSRect(x: 0, y: 0, width: 240, height: 24))
-                let saveCheckbox = Self.makeSaveCheckbox()
-                alert.accessoryView = vaultEnabled
-                    ? Self.passwordAccessory(field: field, checkbox: saveCheckbox)
-                    : field
-                alert.window.initialFirstResponder = field
-                guard alert.runModal() == .alertFirstButtonReturn,
+                guard let answer = self.runPasswordAlert(
+                    message: Self.nestedPasswordMessage(name: name),
+                    // 2 回目以降は誤入力を伝える(外側書庫のダイアログと同じ書式)
+                    informative: attempt == 1
+                        ? String(localized: "Enter the password to include it.")
+                        : String(localized: "Wrong password. \(4 - attempt) attempts left."),
+                    dismissTitle: String(localized: "Skip"), vaultEnabled: vaultEnabled),
                       generation == self.openGeneration else { return nil }
-                let save = vaultEnabled && saveCheckbox.state == .on
-                if vaultEnabled {
-                    UserDefaults.standard.set(save, forKey: "PasswordVaultSaveByDefault")
-                }
-                return NestedPasswordAnswer(password: field.stringValue,
-                                            saveRequested: save)
+                if vaultEnabled { self.settings.passwordVaultSaveByDefault = answer.save }
+                return NestedPasswordAnswer(password: answer.password,
+                                            saveRequested: answer.save)
             }
         }
     }
 
+    /// 本(unlock)とネスト書庫/PDF に共通のパスワード入力。OK 以外は nil。
+    /// モーダルの間に別のオープンが始まり得るため、世代の照合と、それを通った後の
+    /// 「保存」の記憶は呼び出し側が行う
+    private func runPasswordAlert(message: String, informative: String, dismissTitle: String,
+                                  vaultEnabled: Bool) -> (password: String, save: Bool)? {
+        let alert = NSAlert()
+        alert.messageText = message
+        alert.informativeText = informative
+        alert.addButton(withTitle: String(localized: "OK"))
+        alert.addButton(withTitle: dismissTitle)
+        let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
+        let saveCheckbox = makeSaveCheckbox()
+        alert.accessoryView = vaultEnabled
+            ? Self.passwordAccessory(field: field, checkbox: saveCheckbox)
+            : field
+        alert.window.initialFirstResponder = field
+        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
+        return (field.stringValue, vaultEnabled && saveCheckbox.state == .on)
+    }
+
     /// パスワードダイアログの「保存」チェックボックス(既定は前回の選択。
     /// 初期値はオフ=保存はユーザーの明示チェックから。設計書 §2.4)
-    private static func makeSaveCheckbox() -> NSButton {
+    private func makeSaveCheckbox() -> NSButton {
         let checkbox = NSButton(
             checkboxWithTitle: String(
                 localized: "Save this password (unlock automatically next time)"),
             target: nil, action: nil)
-        checkbox.state = UserDefaults.standard
-            .bool(forKey: "PasswordVaultSaveByDefault") ? .on : .off
+        checkbox.state = settings.passwordVaultSaveByDefault ? .on : .off
         return checkbox
     }
 
@@ -2420,7 +2414,7 @@ final class ReaderWindowController: NSWindowController {
         let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
         field.placeholderString = String(localized: "Enter the password to open it.")
         let accessory = Self.passwordAccessory(
-            field: field, checkbox: Self.makeSaveCheckbox())
+            field: field, checkbox: makeSaveCheckbox())
         let container = NSView(frame: accessory.frame.insetBy(dx: -20, dy: -20))
         container.wantsLayer = true
         container.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
@@ -2479,29 +2473,19 @@ final class ReaderWindowController: NSWindowController {
         while await source.isEncrypted() {
             guard generation == openGeneration else { return .cancelled }
             guard attemptsLeft > 0 else { return .attemptsExceeded }
-            let alert = NSAlert()
-            alert.messageText = String(localized: "This archive is password-protected.")
-            alert.informativeText = prompt
-            alert.addButton(withTitle: String(localized: "OK"))
-            alert.addButton(withTitle: String(localized: "Cancel"))
-            let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
-            let saveCheckbox = Self.makeSaveCheckbox()
-            alert.accessoryView = settings.passwordVaultEnabled
-                ? Self.passwordAccessory(field: field, checkbox: saveCheckbox)
-                : field
-            alert.window.initialFirstResponder = field
-            guard alert.runModal() == .alertFirstButtonReturn,
+            let vaultEnabled = settings.passwordVaultEnabled
+            guard let answer = runPasswordAlert(
+                message: String(localized: "This archive is password-protected."),
+                informative: prompt, dismissTitle: String(localized: "Cancel"),
+                vaultEnabled: vaultEnabled),
                   generation == openGeneration else { return .cancelled }
-            let save = settings.passwordVaultEnabled && saveCheckbox.state == .on
-            if settings.passwordVaultEnabled {
-                // チェック状態は誤入力でも記憶する(ネスト側ダイアログと同じ)
-                settings.passwordVaultSaveByDefault = save
-            }
-            switch await source.checkAndSetPassword(field.stringValue) {
+            // チェック状態は誤入力でも記憶する(ネスト側ダイアログと同じ)
+            if vaultEnabled { settings.passwordVaultSaveByDefault = answer.save }
+            switch await source.checkAndSetPassword(answer.password) {
             case .accepted:
-                if save {
-                    await PasswordVault.shared.save(field.stringValue, for: vaultKey)
-                    await source.notePasswordSaveConsent(field.stringValue)
+                if answer.save {
+                    await PasswordVault.shared.save(answer.password, for: vaultKey)
+                    await source.notePasswordSaveConsent(answer.password)
                 }
                 return .unlocked
             case .rejected:
