@@ -399,52 +399,19 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
          extractorPoolSizing: @escaping @Sendable (Bool) -> Int = {
              ArchiveSource.extractorPoolSize(conserveEnergy: $0)
          }) throws {
-        self.url = url
-        self.hasSyntheticURL = false
-        self.contentIsSensitive = sensitive
-        self.nestingDepth = nestingDepth
-        self.unlocker = unlocker ?? NestedUnlocker()
-        self.persistenceKey = persistenceKey
-        self.memberOccurrences = memberOccurrences ?? Array(repeating: 0, count: persistenceKey.components.dropFirst().count)
-        let engineFactory = engineFactory.forContents(sensitive: sensitive)
-        self.engineFactory = engineFactory
-        self.retryPolicy = retryPolicy
-        self.powerState = powerState
-        self.extractorPoolSizing = extractorPoolSizing
         // ローカル固定ボリュームの単一ファイル書庫は mmap 経由で開く(open+全列挙が
         // 実測 −30%: 中央ディレクトリ走査の syscall・stdio シーク破棄が消える。
         // cooViewer-01h)。sourceData に載せることで展開プールも同じマップを共有し
         // 再オープンの I/O も消える。マップ中の切り詰めは SIGBUS になり得る残余
         // リスク(mappedIfSafe+ローカル限定が緩和策。エントリ数一致検証は従来通り)。
         // マップ不可ならファイル経路を使い、解析不能なら診断を記録して一度再試行する。
-        // ヘッダ暗号化書庫(RAR5 -hp / 7z -mhe / StuffIt X 等)は passwordRequired で待機状態に入り、
-        // checkAndSetPassword でパスワード付き再オープンする(cooViewer-p2r1)。
         let mapped: Data? = Self.shouldMemoryMap(url: url)
             ? (try? Data(contentsOf: url, options: .mappedIfSafe)) : nil
-        do {
-            let opened = try Self.open(
-                url: url, mappedData: mapped, nestingDepth: nestingDepth,
-                factory: engineFactory, password: nil)
-            self.archive = opened.archive
-            self.sourceData = opened.sourceData
-            self.outerImages = opened.enumerated.images
-            self.nestedCandidates = opened.enumerated.candidates
-            self.comicInfoEntryIndex = opened.enumerated.comicInfo
-            self.parallelMode = Self.computeParallelMode(
-                archive: opened.archive, images: opened.enumerated.images,
-                fileExtension: url.pathExtension)
-        } catch where Self.isHeaderPasswordRequired(error) {
-            self.archive = nil
-            self.headerLocked = true
-            self.sourceData = mapped
-            self.outerImages = []
-            self.nestedCandidates = []
-            self.comicInfoEntryIndex = nil
-            self.parallelMode = .serial
-        }
-        self.ownsNestedSpoolPool = nestedSpoolPool == nil
-        let needsPool = headerLocked ? true : !nestedCandidates.isEmpty
-        self.nestedSpoolPool = nestedSpoolPool ?? (needsPool ? NestedArchiveSpoolPool() : nil)
+        try self.init(
+            input: .file(url, mapped: mapped), nestingDepth: nestingDepth, unlocker: unlocker ?? NestedUnlocker(),
+            persistenceKey: persistenceKey, sensitive: sensitive, memberOccurrences: memberOccurrences,
+            engineFactory: engineFactory, retryPolicy: retryPolicy, powerState: powerState,
+            nestedSpoolPool: nestedSpoolPool, extractorPoolSizing: extractorPoolSizing)
     }
 
     /// mmap で開いてよい書庫か(cooViewer-01h)。条件は保守的に:
@@ -480,8 +447,56 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
          extractorPoolSizing: @escaping @Sendable (Bool) -> Int = {
              ArchiveSource.extractorPoolSize(conserveEnergy: $0)
          }) throws {
-        self.url = URL(fileURLWithPath: name)
-        self.hasSyntheticURL = true
+        try self.init(
+            input: .memory(data, name: name), nestingDepth: nestingDepth, unlocker: unlocker,
+            persistenceKey: persistenceKey, sensitive: sensitive, memberOccurrences: memberOccurrences,
+            engineFactory: engineFactory, retryPolicy: retryPolicy, powerState: powerState,
+            nestedSpoolPool: nestedSpoolPool, extractorPoolSizing: extractorPoolSizing)
+    }
+
+    /// 書庫の入力。ファイルにはマップ済みのデータを添えられる。メモリ入力は実ファイルを持たず、
+    /// 名前は表示と型判定にだけ使う。
+    private enum ArchiveInput {
+        case file(URL, mapped: Data?)
+        case memory(Data, name: String)
+
+        /// メモリ入力の URL は合成で、disk は決して読まない。
+        var url: URL {
+            switch self {
+            case .file(let url, _): url
+            case .memory(_, let name): URL(fileURLWithPath: name)
+            }
+        }
+        /// 失敗の診断に残す名前。
+        var label: String {
+            switch self {
+            case .file(let url, _): url.path
+            case .memory(_, let name): name
+            }
+        }
+        var data: Data? {
+            switch self {
+            case .file(_, let mapped): mapped
+            case .memory(let data, _): data
+            }
+        }
+        var fileExtension: String {
+            switch self {
+            case .file(let url, _): url.pathExtension
+            case .memory(_, let name): (name as NSString).pathExtension
+            }
+        }
+    }
+
+    /// 両方の入口に共通の初期化。ヘッダ暗号化書庫(RAR5 -hp / 7z -mhe / StuffIt X 等)は
+    /// passwordRequired で待機状態に入り、checkAndSetPassword でパスワード付き再オープンする(cooViewer-p2r1)。
+    private init(input: ArchiveInput, nestingDepth: Int, unlocker: NestedUnlocker,
+                 persistenceKey: PasswordVault.Key, sensitive: Bool, memberOccurrences: [Int]?,
+                 engineFactory: ArchiveEngineFactory, retryPolicy: AssemblyRetryPolicy,
+                 powerState: any PowerStateProviding, nestedSpoolPool: NestedArchiveSpoolPool?,
+                 extractorPoolSizing: @escaping @Sendable (Bool) -> Int) throws {
+        self.url = input.url
+        self.hasSyntheticURL = if case .memory = input { true } else { false }
         self.contentIsSensitive = sensitive
         self.nestingDepth = nestingDepth
         self.unlocker = unlocker
@@ -494,8 +509,7 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         self.extractorPoolSizing = extractorPoolSizing
         do {
             let opened = try Self.open(
-                data: data, name: name, nestingDepth: nestingDepth,
-                factory: engineFactory, password: nil)
+                input, nestingDepth: nestingDepth, factory: engineFactory, password: nil)
             self.archive = opened.archive
             self.sourceData = opened.sourceData
             self.outerImages = opened.enumerated.images
@@ -503,11 +517,11 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
             self.comicInfoEntryIndex = opened.enumerated.comicInfo
             self.parallelMode = Self.computeParallelMode(
                 archive: opened.archive, images: opened.enumerated.images,
-                fileExtension: (name as NSString).pathExtension)
+                fileExtension: input.fileExtension)
         } catch where Self.isHeaderPasswordRequired(error) {
             self.archive = nil
             self.headerLocked = true
-            self.sourceData = data
+            self.sourceData = input.data
             self.outerImages = []
             self.nestedCandidates = []
             self.comicInfoEntryIndex = nil
@@ -567,129 +581,88 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         return true
     }
 
-    /// ファイル入力を KaitoKit で開き、生成・列挙失敗は unreadable にする(設計書 §2.4)。
-    private static func open(url: URL, mappedData: Data?, nestingDepth: Int,
+    /// 入力を KaitoKit で開き、生成・列挙失敗は unreadable にする(設計書 §2.4)。
+    private static func open(_ input: ArchiveInput, nestingDepth: Int,
                              factory: ArchiveEngineFactory,
                              password: String?) throws -> OpenedArchive {
         do {
-            return try attemptOpen(
-                url: url, mappedData: mappedData, nestingDepth: nestingDepth,
-                factory: factory, password: password)
+            let (archive, retainedData) = try openEngine(input, factory: factory, password: password)
+            let enumerated = try enumerateEntries(archive, nestingDepth: nestingDepth)
+            return OpenedArchive(
+                archive: archive, sourceData: retainedData,
+                enumerated: enumerated)
         } catch {
             // 互換 API はキャンセルも nil にするため、診断へ記録する前に区別する。
             if error is CancellationError || Task.isCancelled { throw CancellationError() }
             if SourceReadFailure.mustPropagate(error) { throw error }
             if Self.isPasswordError(error) { throw error }
-            let message = "\(url.path): \(String(describing: error))"
+            let message = "\(input.label): \(String(describing: error))"
             ArchiveEngineDiagnostics.recordError(message: message)
             logger.error("Archive open failed: \(message)")
             if Self.preservesUnlockFailure(error, password: password) { throw error }
-            throw BookSourceError.unreadable(url)
+            throw BookSourceError.unreadable(input.url)
         }
     }
 
-    /// メモリ入力を開く。実ファイルを持たないため file 再試行はせず、暗号化祖先の平文を disk へ戻さない。
-    private static func open(data: Data, name: String, nestingDepth: Int,
-                             factory: ArchiveEngineFactory,
-                             password: String?) throws -> OpenedArchive {
-        let displayURL = URL(fileURLWithPath: name)
-        do {
-            return try attemptOpen(
-                data: data, nestingDepth: nestingDepth,
-                factory: factory, password: password)
-        } catch {
-            if error is CancellationError || Task.isCancelled { throw CancellationError() }
-            if SourceReadFailure.mustPropagate(error) { throw error }
-            if Self.isPasswordError(error) { throw error }
-            let message = "\(name): \(String(describing: error))"
-            ArchiveEngineDiagnostics.recordError(message: message)
-            logger.error("Archive open failed: \(message)")
-            if Self.preservesUnlockFailure(error, password: password) { throw error }
-            throw BookSourceError.unreadable(displayURL)
-        }
-    }
-
-    private static func attemptOpen(
-        url: URL, mappedData: Data?, nestingDepth: Int,
-        factory: ArchiveEngineFactory, password: String?
-    ) throws -> OpenedArchive {
-        let archive: any ArchiveEngine
-        let retainedData: Data?
-        if let mappedData {
+    /// 入力に応じてエンジンを作り、展開係と共有するデータを添えて返す。file: での再試行はマップした
+    /// ファイルだけ。メモリ入力は実ファイルを持たないため再試行せず、暗号化祖先の平文を disk へ戻さない。
+    private static func openEngine(
+        _ input: ArchiveInput, factory: ArchiveEngineFactory, password: String?
+    ) throws -> (archive: any ArchiveEngine, retainedData: Data?) {
+        switch input {
+        case .memory(let data, _):
+            return (try open(data: data, factory: factory, password: password), data)
+        case .file(let url, mapped: nil):
+            return (try open(file: url.path, factory: factory, password: password), nil)
+        case .file(let url, let mappedData?):
             do {
-                archive = try open(data: mappedData, factory: factory, password: password)
-                retainedData = mappedData
+                return (try open(data: mappedData, factory: factory, password: password), mappedData)
             } catch {
                 if error is CancellationError || Task.isCancelled { throw CancellationError() }
                 // ヘッダ暗号化の passwordRequired / wrongPassword と解錠時の読取上限は mmap 失敗ではないため再試行しない。
                 if Self.isPasswordError(error) || Self.preservesUnlockFailure(error, password: password) { throw error }
                 // エンジンに関係なく mmap の解析失敗だけを file: で一度再試行する。
-                // 列挙はこの catch の外で行い、列挙失敗では再試行しない(設計書 §2.4)。
+                // 列挙は呼び出し側で行い、列挙失敗では再試行しない(設計書 §2.4)。
                 let message = "\(url.path): \(String(describing: error))"
                 ArchiveEngineDiagnostics.recordRetry(message: message)
                 logger.info(
                     "\(Self.engineKind.displayName, privacy: .public) mmap open failed; retrying file once: \(message)")
-                archive = try open(file: url.path, factory: factory, password: password)
-                retainedData = nil
+                return (try open(file: url.path, factory: factory, password: password), nil)
             }
-        } else {
-            archive = try open(file: url.path, factory: factory, password: password)
-            retainedData = nil
         }
-        let enumerated = try enumerateEntries(archive, nestingDepth: nestingDepth)
-        return OpenedArchive(
-            archive: archive, sourceData: retainedData,
-            enumerated: enumerated)
     }
 
-    private static func attemptOpen(
-        data: Data, nestingDepth: Int,
-        factory: ArchiveEngineFactory, password: String?
-    ) throws -> OpenedArchive {
-        let archive = try open(data: data, factory: factory, password: password)
-        let enumerated = try enumerateEntries(archive, nestingDepth: nestingDepth)
-        return OpenedArchive(
-            archive: archive, sourceData: data,
-            enumerated: enumerated)
+    private static func open(file path: String, factory: ArchiveEngineFactory,
+                             password: String?) throws -> any ArchiveEngine {
+        try openNormalizingErrors(route: "file", password: password) {
+            try factory.openFileWithPassword(path, .primary, password)
+        }
     }
 
-    private static func open(file path: String,
-                             factory: ArchiveEngineFactory,
-                             password: String?) throws
-        -> any ArchiveEngine {
+    private static func open(data: Data, factory: ArchiveEngineFactory,
+                             password: String?) throws -> any ArchiveEngine {
+        try openNormalizingErrors(route: "data", password: password) {
+            try factory.openDataWithPassword(data, .primary, password)
+        }
+    }
+
+    /// 環境要因・パスワード・解錠時の読取上限は元の型のまま通し、残りは入口の名前を付けて包む。
+    private static func openNormalizingErrors(
+        route: String, password: String?, _ open: () throws -> (any ArchiveEngine)?
+    ) throws -> any ArchiveEngine {
         do {
-            guard let archive = try factory.openFileWithPassword(path, .primary, password) else {
-                throw EngineOpenError.returnedNil("file")
-            }
+            guard let archive = try open() else { throw EngineOpenError.returnedNil(route) }
             return archive
         } catch let error as EngineOpenError {
             throw error
         } catch {
             if SourceReadFailure.mustPropagate(error) || Self.isPasswordError(error)
                 || Self.preservesUnlockFailure(error, password: password) { throw error }
-            throw EngineOpenError.threw("file", String(describing: error))
+            throw EngineOpenError.threw(route, String(describing: error))
         }
     }
 
-    private static func open(data: Data,
-                             factory: ArchiveEngineFactory,
-                             password: String?) throws
-        -> any ArchiveEngine {
-        do {
-            guard let archive = try factory.openDataWithPassword(data, .primary, password) else {
-                throw EngineOpenError.returnedNil("data")
-            }
-            return archive
-        } catch let error as EngineOpenError {
-            throw error
-        } catch {
-            if SourceReadFailure.mustPropagate(error) || Self.isPasswordError(error)
-                || Self.preservesUnlockFailure(error, password: password) { throw error }
-            throw EngineOpenError.threw("data", String(describing: error))
-        }
-    }
-
-    /// 書庫のエントリを画像/ネスト候補へ振り分ける(両 init 共通)。
+    /// 書庫のエントリを画像/ネスト候補へ振り分ける。
     /// 旧実装(XADWrapper)同様、ディレクトリとサイズ 0 のエントリを除外し、
     /// 画像以外のファイルと macOS メタデータ(__MACOSX/、._*)も除外する。
     private static func enumerateEntries(
@@ -1292,8 +1265,12 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
     /// エントリの宣言展開サイズが上限を超えるか。サイズ不明なら false(=通す)。
     /// 32bit の size(ofEntry:) ではなく 64bit の uncompressedSize(ofEntry:) を使う
     private func exceedsPerPageDecodeLimit(_ index: Int32) -> Bool {
-        guard let archive, archive.entryHasSize(index) else { return false }
-        return archive.uncompressedSize(ofEntry: index) > Self.perPageDecodeSizeLimit
+        guard let archive else { return false }
+        return Self.exceedsPerPageDecodeLimit(index, in: archive)
+    }
+
+    private static func exceedsPerPageDecodeLimit(_ index: Int32, in archive: any ArchiveEngine) -> Bool {
+        archive.entryHasSize(index) && archive.uncompressedSize(ofEntry: index) > perPageDecodeSizeLimit
     }
 
     private func pageContent(for entry: PageEntry) async throws -> PageContent {
@@ -1565,28 +1542,21 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
     /// 成功時に一覧と並列粒度を原子的に確定する(cooViewer-p2r1)。
     func checkAndSetPassword(_ password: String) async -> PasswordCheck {
         if archive == nil {
+            let input: ArchiveInput = if hasSyntheticURL, let sourceData {
+                .memory(sourceData, name: url.path)
+            } else {
+                .file(url, mapped: sourceData)
+            }
             let opened: OpenedArchive
             do {
-                if hasSyntheticURL, let data = sourceData {
-                    opened = try Self.open(
-                        data: data, name: url.path, nestingDepth: nestingDepth,
-                        factory: engineFactory, password: password)
-                } else {
-                    opened = try Self.open(
-                        url: url, mappedData: sourceData, nestingDepth: nestingDepth,
-                        factory: engineFactory, password: password)
-                }
+                opened = try Self.open(
+                    input, nestingDepth: nestingDepth, factory: engineFactory, password: password)
             } catch {
                 return PasswordCheck.classifyProbeFailure(error)
             }
-            let candidates = opened.enumerated.images.map { Int32($0.id) }
-                + opened.enumerated.candidates.map(\.index)
-            let safe = candidates.filter { index in
-                !(opened.archive.entryHasSize(index)
-                  && opened.archive.uncompressedSize(ofEntry: index) > Self.perPageDecodeSizeLimit)
-            }
-            let pool = safe.isEmpty ? candidates : safe
-            let probe = pool.first(where: { opened.archive.entryIsEncrypted($0) }) ?? pool.first
+            let probe = Self.passwordProbeEntry(
+                in: opened.archive, images: opened.enumerated.images,
+                candidates: opened.enumerated.candidates)
             opened.archive.setPassword(password)
             if let probe {
                 do {
@@ -1602,7 +1572,7 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
             self.comicInfoEntryIndex = opened.enumerated.comicInfo
             self.parallelMode = Self.computeParallelMode(
                 archive: opened.archive, images: opened.enumerated.images,
-                fileExtension: hasSyntheticURL ? (url.path as NSString).pathExtension : url.pathExtension)
+                fileExtension: input.fileExtension)
             collectionDemand = nil
             self.password = password
             self.primaryHasDecodedState = probe != nil
@@ -1616,16 +1586,7 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
             return .accepted
         }
         guard let archive else { return .rejected }
-        // プローブは「暗号化されているエントリ」を優先する。旧実装相当の
-        // 「先頭エントリで検証」(仕様書 §4.1.3)だと、先頭が非暗号化の混在
-        // 書庫で任意のパスワードが「成功」してしまい、保存パスワードの
-        // 自動試行では誤値が無音で確定・永続化される(設計書 §2.4 の強化点)
-        // zip 爆弾対策: 保存パスワードの自動試行では無人でプローブ展開が走る
-        // ため、宣言サイズが上限内のエントリを優先する(全滅時のみ従来どおり)
-        let candidates = outerImages.map { Int32($0.id) } + nestedCandidates.map(\.index)
-        let safe = candidates.filter { !exceedsPerPageDecodeLimit($0) }
-        let pool = safe.isEmpty ? candidates : safe
-        let probe = pool.first(where: { archive.entryIsEncrypted($0) }) ?? pool.first
+        let probe = Self.passwordProbeEntry(in: archive, images: outerImages, candidates: nestedCandidates)
         // 画像も書庫/PDF もない書庫は検証しようがない(=本としては空)。
         // 拒否すると正しいパスワードでも「試行超過」になってしまうため通す
         guard let probe else { recentRawData.removeAll(); return .accepted }
@@ -1643,6 +1604,21 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         // ネストした子の解除でも再利用できるよう記録する
         await unlocker.addKnown(password)
         return .accepted
+    }
+
+    /// パスワードの検証で展開を試すエントリ。
+    /// 「暗号化されているエントリ」を優先する。旧実装相当の
+    /// 「先頭エントリで検証」(仕様書 §4.1.3)だと、先頭が非暗号化の混在
+    /// 書庫で任意のパスワードが「成功」してしまい、保存パスワードの
+    /// 自動試行では誤値が無音で確定・永続化される(設計書 §2.4 の強化点)
+    /// zip 爆弾対策: 保存パスワードの自動試行では無人でプローブ展開が走る
+    /// ため、宣言サイズが上限内のエントリを優先する(全滅時のみ従来どおり)
+    private static func passwordProbeEntry(in archive: any ArchiveEngine, images: [PageEntry],
+                                           candidates nested: [(index: Int32, path: String)]) -> Int32? {
+        let candidates = images.map { Int32($0.id) } + nested.map(\.index)
+        let safe = candidates.filter { !exceedsPerPageDecodeLimit($0, in: archive) }
+        let pool = safe.isEmpty ? candidates : safe
+        return pool.first(where: { archive.entryIsEncrypted($0) }) ?? pool.first
     }
 
     // MARK: - スプール
@@ -2300,6 +2276,9 @@ actor ArchiveEntryExtractor {
 
     /// 複製した reader も件数を照合する。拒否されたプローブが主 reader のパスワードを変えても、
     /// 展開係には受理済みの値を渡す従来の生成経路に揃える(設計書 §2.4、§5)。
+    /// expectedEntryCount: メイン書庫のエントリ数。開いた後にファイルが
+    /// 差し替えられていた場合に、一覧と食い違う内容を展開しないための検証
+    /// (エントリ数が同じ差し替えまでは検出しない割り切り。PDF 側と同じ)
     init(archive: sending any ArchiveEngine, password: String?, expectedEntryCount: Int32) throws {
         if let password { archive.setPassword(password) }
         guard archive.numberOfEntries() == expectedEntryCount else {
@@ -2308,20 +2287,13 @@ actor ArchiveEntryExtractor {
         self.archive = archive
     }
 
-    /// expectedEntryCount: メイン書庫のエントリ数。開いた後にファイルが
-    /// 差し替えられていた場合に、一覧と食い違う内容を展開しないための検証
-    /// (エントリ数が同じ差し替えまでは検出しない割り切り。PDF 側と同じ)
     init(url: URL, password: String?, expectedEntryCount: Int32,
          factory: ArchiveEngineFactory, poolSize: Int) throws {
         guard let archive = try factory.openFileWithPassword(
             url.path, .extractor(poolSize: poolSize), password) else {
             throw KaitoError.malformed("extractor open failed")
         }
-        if let password { archive.setPassword(password) }
-        guard archive.numberOfEntries() == expectedEntryCount else {
-            throw KaitoError.malformed("extractor entry count changed")
-        }
-        self.archive = archive
+        try self.init(archive: archive, password: password, expectedEntryCount: expectedEntryCount)
     }
 
     /// メモリ背景版。平文を disk に置かず、共有 NSData から独立した係を作る。
@@ -2331,11 +2303,7 @@ actor ArchiveEntryExtractor {
             data, .extractor(poolSize: poolSize), password) else {
             throw KaitoError.malformed("extractor open failed")
         }
-        if let password { archive.setPassword(password) }
-        guard archive.numberOfEntries() == expectedEntryCount else {
-            throw KaitoError.malformed("extractor entry count changed")
-        }
-        self.archive = archive
+        try self.init(archive: archive, password: password, expectedEntryCount: expectedEntryCount)
     }
 
     func contents(ofEntry index: Int32) -> Data? {
