@@ -39,7 +39,9 @@ extension ReaderWindowController {
             let preparsed = await book.source.preparsedReflowPublication(for: url)
             let publication = await self.epubParseCoalescer.publicationIfAvailable(
                 at: url, preparsed: preparsed)
-            let historyKeys = await EPUBHistoryKeys.resolve(for: url)
+            // 鍵が要るのは提示するときだけ。解析できなかった巻では解決せず、応答しなくなったボリュームでも
+            // 時間切れを待たずに失敗を知らせる(設計書 §7.3)
+            let historyKeys = await (publication == nil ? nil : EPUBHistoryKeys.resolve(for: url))
             // 解析中に別の本が開かれた/代理ページを離れたら何もしない
             // (openBookFlow の世代規則と同じ。book 同一性だけでは、新しい
             // オープンの途中(book 差し替え前)をすり抜ける)。
@@ -51,7 +53,7 @@ extension ReaderWindowController {
                   self.book === book,
                   explicitLocator != nil || book.currentIndex == entryIndex
             else { return }
-            guard let publication, !publication.isFixedLayout,
+            guard let publication, let historyKeys, !publication.isFixedLayout,
                   !EPUBImageOnlyHeuristic.qualifies(publication),
                   !publication.isDRMProtected else {
                 if let publication {
@@ -129,12 +131,13 @@ extension ReaderWindowController {
             let preparsed = await context.source.preparsedReflowPublication(for: url)
             let publication = await self.epubParseCoalescer.publicationIfAvailable(
                 at: url, preparsed: preparsed)
-            let historyKeys = await EPUBHistoryKeys.resolve(for: url)
+            // 解析できなかった巻では鍵を解決しない(enterCollectionReflowEPUB と同じ)
+            let historyKeys = await (publication == nil ? nil : EPUBHistoryKeys.resolve(for: url))
             guard self.isEPUBMode,
                   self.epubPresentEpoch == presentEpoch,
                   self.epubCollectionContext?.folderURL == context.folderURL
             else { return }
-            guard let publication, !publication.isFixedLayout,
+            guard let publication, let historyKeys, !publication.isFixedLayout,
                   !EPUBImageOnlyHeuristic.qualifies(publication),
                   !publication.isDRMProtected else {
                 NSSound.beep()
