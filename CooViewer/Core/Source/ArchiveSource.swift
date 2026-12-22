@@ -1673,9 +1673,8 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         let cursor = if case .serial = parallelMode { primaryCursor ?? spoolWorkerCursor ?? 0 } else { 0 }
         guard let first = pending.first(where: { $0.id >= cursor }) ?? pending.first else { return nil }
         let index = Int32(first.id)
-        let encrypted = spoolEncrypted || headerLocked || archive.isEncrypted() || password != nil || contentIsSensitive
         let declaredMinimum: Int64 = archive.entryHasSize(index)
-            ? max(0, archive.uncompressedSize(ofEntry: index)) + (encrypted ? 28 : 0) : 64 << 20
+            ? max(0, archive.uncompressedSize(ofEntry: index)) + (spoolWouldEncrypt ? Self.spoolSealOverhead : 0) : 64 << 20
         let minimum = if let refusedSharedWrite, refusedSharedWrite.id == first.id {
             max(declaredMinimum, refusedSharedWrite.bytes)
         } else { declaredMinimum }
@@ -1910,7 +1909,7 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
             let size = archive?.uncompressedSize(ofEntry: index) ?? .max
             let skipped = exceedsPerPageDecodeLimit(index)
             let known = (archive?.entryHasSize(index) ?? false) && size >= 0
-            let cost = skipped || !known ? 0 : size + (spoolEncrypted ? 28 : 0)
+            let cost = skipped || !known ? 0 : size + (spoolEncrypted ? Self.spoolSealOverhead : 0)
             let sum = spoolCosts.last!.addingReportingOverflow(cost)
             spoolCosts.append(sum.overflow ? .max : sum.partialValue)
             spoolUnknownCosts.append(spoolUnknownCosts.last! + (!skipped && (!known || sum.overflow) ? 1 : 0))
@@ -1920,11 +1919,16 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
     private func spoolWillReach(_ id: Int) -> Bool {
         guard let offset = spoolOrderOffsets[id], offset >= spoolOrderPosition,
               !(spoolOrderPosition < spoolTailCount && offset >= spoolTailCount),
-              !skippedSpoolIDs.contains(id), !exceedsPerPageDecodeLimit(Int32(id)),
+              !skippedSpoolIDs.contains(id), !exceedsPerPageDecodeLimit(Int32(id)) else { return false }
+        return spoolOrderFits(through: offset)
+    }
+
+    /// 現在位置からこの位置までの宣言サイズの合計が残予算に収まるか。途中に未知サイズがあれば
+    /// 届くと見込めないので false。走査が末尾・先頭のどちらにいるかは呼び出し側が確かめる。
+    private func spoolOrderFits(through offset: Int) -> Bool {
+        guard spoolCosts.indices.contains(offset + 1), spoolCosts.indices.contains(spoolOrderPosition),
               spoolUnknownCosts[offset + 1] == spoolUnknownCosts[spoolOrderPosition] else { return false }
-        let cost = spoolCosts[offset + 1] - spoolCosts[spoolOrderPosition]
-        let remaining = max(0, min(spoolBudget, diskSpoolLimit ?? spoolBudget) - spooledBytes)
-        return cost <= remaining
+        return spoolCosts[offset + 1] - spoolCosts[spoolOrderPosition] <= spoolRemaining
     }
 
     private enum SpoolStep: Sendable {
@@ -1950,8 +1954,8 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
             diskSpoolLimit = SpoolSpacePolicy.totalBudget(sizeLimit: spoolSizeLimit)
             lastSpaceCheckBytes = spooledBytes
         }
-        let remaining = max(0, min(spoolBudget, diskSpoolLimit ?? spoolBudget) - spooledBytes)
-        let overhead: Int64 = spoolEncrypted ? 28 : 0
+        let remaining = spoolRemaining
+        let overhead: Int64 = spoolEncrypted ? Self.spoolSealOverhead : 0
         guard spoolEntryFits(id, remaining: remaining) else { return .budget }
         if let pool = nestedSpoolPool, !spoolEntryFits(id, remaining: pool.available) {
             return .budget
@@ -1974,12 +1978,26 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
     private var lastSpaceCheckBytes: Int64 = 0
     private var diskSpoolLimit: Int64?
 
+    /// いまの予算と、途中で測り直した空き容量の小さい方から、保存済みの分を引いた残り。
+    private var spoolRemaining: Int64 {
+        max(0, min(spoolBudget, diskSpoolLimit ?? spoolBudget) - spooledBytes)
+    }
+
+    /// 封印(AES-GCM の combined 形式)で増えるバイト数。nonce 12 + タグ 16。
+    private static let spoolSealOverhead: Int64 = 28
+
+    /// いま新しく始めるスプールを暗号化することになるか。開始前の見積もりに使い、
+    /// 実際の値は beginSpooling がディレクトリを作るときに spoolEncrypted へ確定する。
+    private var spoolWouldEncrypt: Bool {
+        spoolEncrypted || headerLocked || (archive?.isEncrypted() ?? false) || password != nil || contentIsSensitive
+    }
+
     /// 宣言サイズのあるエントリが残予算に収まるか。未知サイズは書き込み時の上限で止める。
     private func spoolEntryFits(_ id: Int, remaining: Int64) -> Bool {
         if let refusedSharedWrite, refusedSharedWrite.id == id, refusedSharedWrite.bytes > remaining { return false }
         guard let archive, archive.entryHasSize(Int32(id)) else { return true }
         let size = archive.uncompressedSize(ofEntry: Int32(id))
-        let overhead: Int64 = spoolEncrypted ? 28 : 0
+        let overhead: Int64 = spoolEncrypted ? Self.spoolSealOverhead : 0
         return size >= 0 && remaining >= overhead && size <= remaining - overhead
     }
 
@@ -1993,8 +2011,7 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
            !assemblyLifetime.withLock({ $0.abandoned }), spoolDirectory != nil,
            spoolOrder.indices.contains(spoolOrderPosition) {
             let id = spoolOrder[spoolOrderPosition]
-            let remaining = max(0, min(spoolBudget, diskSpoolLimit ?? spoolBudget) - spooledBytes)
-            let available = min(remaining, nestedSpoolPool?.available ?? .max)
+            let available = min(spoolRemaining, nestedSpoolPool?.available ?? .max)
             if spoolEntryFits(id, remaining: available) { return Array(spoolOrder[spoolOrderPosition...]) }
         }
         finishSpooling(generation, keepWorkerForResume: budgetStopped)
@@ -2010,7 +2027,7 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         if let data = primaryContents(ofEntry: Int32(id)) {
             outcome = ArchiveSpoolWorker.store(data, key: spoolEncrypted ? spoolKey : nil,
                 to: directory.appendingPathComponent(String(id), isDirectory: false),
-                byteLimit: max(0, min(spoolBudget, diskSpoolLimit ?? spoolBudget) - spooledBytes), pool: nestedSpoolPool)
+                byteLimit: spoolRemaining, pool: nestedSpoolPool)
         } else { outcome = .skipped }
         return didSpool(id, outcome: outcome, generation: generation, directory: directory)
     }
@@ -2190,21 +2207,13 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
             // 枠待ち、または背景スプールが枠取得後に markSpoolingActive へ到達する前の隙間では
             // 待機票を登録できないため、主展開へ進まず予算内の先読みを断る(CV5-1、cooViewer-1cxx)。
             if !spoolIsActive && (!ownsGate || !spoolInteractive) && spoolWillReach(id) { return true }
+            // 末尾走査の後で、先頭部分のこの位置まで予算内に届くなら断る。
             guard spoolOrderPosition < spoolTailCount,
                   let offset = spoolOrderOffsets[id], offset >= spoolTailCount else { return false }
-            return spoolWillReachAfterTail(offset)
+            return spoolOrderFits(through: offset)
         case .paused, .finished:
             return false
         }
-    }
-
-    /// 末尾走査の後で先頭部分のこの位置まで予算内に届くか(spoolWillReach の末尾条件を除いた判定)。
-    private func spoolWillReachAfterTail(_ offset: Int) -> Bool {
-        guard spoolCosts.indices.contains(offset + 1), spoolCosts.indices.contains(spoolOrderPosition),
-              spoolUnknownCosts[offset + 1] == spoolUnknownCosts[spoolOrderPosition] else { return false }
-        let cost = spoolCosts[offset + 1] - spoolCosts[spoolOrderPosition]
-        let remaining = max(0, min(spoolBudget, diskSpoolLimit ?? spoolBudget) - spooledBytes)
-        return cost <= remaining
     }
 
     private struct SpoolDemand {
@@ -2220,7 +2229,7 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         let size = archive.uncompressedSize(ofEntry: index)
         guard size >= 0 else { return nil }
         // 1冊のエントリ数は nestedIDStride 未満、各ページは perPageDecodeSizeLimit 以下。
-        return size > Self.perPageDecodeSizeLimit ? 0 : size + (encrypted ? 28 : 0)
+        return size > Self.perPageDecodeSizeLimit ? 0 : size + (encrypted ? Self.spoolSealOverhead : 0)
     }
 
     private func recordSpoolDemand(_ id: Int, actual: Int64) {
@@ -2236,8 +2245,8 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
     /// 初回だけ全件を数え、保存や除外のたびに実サイズで更新する。表示通知からは定数時間で参照する。
     func totalSpoolDemand() -> Int64? {
         if let collectionDemand { return collectionDemand.total }
-        guard let archive else { return 0 }
-        let encrypted = spoolEncrypted || headerLocked || archive.isEncrypted() || password != nil || contentIsSensitive
+        guard archive != nil else { return 0 }
+        let encrypted = spoolWouldEncrypt
         var demand = SpoolDemand(knownBytes: spooledBytes)
         for entry in outerImages where !spooledIDs.contains(entry.id) && !skippedSpoolIDs.contains(entry.id) {
             if let size = declaredSpoolBytes(entry.id, encrypted: encrypted) { demand.knownBytes += size }
