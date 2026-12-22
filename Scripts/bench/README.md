@@ -25,13 +25,16 @@ git 履歴 **8b726c1** の `Scripts/bench/` にも残している。
 
 ```zsh
 swiftc -swift-version 6 -target arm64-apple-macos26.0 \
-  -module-cache-path /tmp/cooviewer-review-module-cache -O -parse-as-library \
-  CooViewer/Core/Cache/PageCache.swift Scripts/bench/page-cache.swift \
+  -module-cache-path /tmp/cooviewer-review-module-cache -O -wmo -parse-as-library \
+  CooViewer/Core/Cache/PageCache.swift CooViewer/Core/Cache/ByteBudgetLRU.swift \
+  CooViewer/Core/MemoryPressureMonitor.swift Scripts/bench/page-cache.swift \
   -o /tmp/cooviewer-page-cache
 /tmp/cooviewer-page-cache
 ```
 
 128 件のキャッシュを MainActor から 20,000 回参照する。先頭ラウンドはウォームアップ。
+Release ビルドと同じ `-wmo` を付ける。ファイル単位の最適化では別ファイルのジェネリックな
+`ByteBudgetLRU` が特殊化されず、アプリより数倍遅い値になる。
 変更前の actor 版 PageCache と比較するときは、そのソースと `-D PAGE_CACHE_ACTOR`
 を指定して別バイナリを作る。チェックサムは各回 160,000。
 小さな同一画像を使う索引操作の計測であり、実画像のデコード・解放やアプリ全体の

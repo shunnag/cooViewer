@@ -14,10 +14,7 @@ final class PageCache {
         let id: Int
         let colorSpaceIdentity: String
     }
-    private var storage: [Key: CGImage] = [:]
-    private var order: [Key] = []  // 末尾が最新(MRU)
-    private var costs: [Key: Int] = [:]
-    private var totalCost = 0
+    private var storage = ByteBudgetLRU<Key, CGImage>()
     /// 設定上の上限(高度設定の明示値はここに入る)。圧迫中もこれは変えない
     private(set) var configuredByteLimit: Int
     /// 実効上限 = MemoryBudgetPolicy(configured, 圧迫段階)。先読み計画もこれを読む
@@ -58,60 +55,33 @@ final class PageCache {
     }
 
     func image(for id: Int, colorSpaceIdentity: String = "source") -> CGImage? {
-        let id = Key(id: id, colorSpaceIdentity: colorSpaceIdentity)
-        guard let image = storage[id] else { return nil }
         // ヒット時は MRU へ移動(仕様書 §4.5.1)
-        if let index = order.firstIndex(of: id) {
-            order.remove(at: index)
-            order.append(id)
-        }
-        return image
+        storage.touch(Key(id: id, colorSpaceIdentity: colorSpaceIdentity))
     }
 
     func insert(_ image: CGImage, for id: Int, colorSpaceIdentity: String = "source") {
-        let id = Key(id: id, colorSpaceIdentity: colorSpaceIdentity)
-        removeEntry(id)
-        let cost = image.bytesPerRow * image.height
-        storage[id] = image
-        costs[id] = cost
-        totalCost += cost
-        order.append(id)
+        storage.insert(image, for: Key(id: id, colorSpaceIdentity: colorSpaceIdentity),
+                       cost: image.bytesPerRow * image.height)
         evictIfNeeded()
     }
 
     func removeAll() {
         storage.removeAll()
-        costs.removeAll()
-        order.removeAll()
-        totalCost = 0
     }
 
     /// 設計書 §5: 距離判定の走査では LRU を温めず、完成画像で代替できる入力だけを解放する。
     func contains(_ id: Int, colorSpaceIdentity: String = "source") -> Bool {
-        storage[Key(id: id, colorSpaceIdentity: colorSpaceIdentity)] != nil
+        storage.contains(Key(id: id, colorSpaceIdentity: colorSpaceIdentity))
     }
 
     func remove(_ id: Int, colorSpaceIdentity: String = "source") {
-        removeEntry(Key(id: id, colorSpaceIdentity: colorSpaceIdentity))
+        storage.remove(Key(id: id, colorSpaceIdentity: colorSpaceIdentity))
     }
 
     var count: Int { storage.count }
-    var currentCost: Int { totalCost }
-
-    private func removeEntry(_ id: Key) {
-        guard storage[id] != nil else { return }
-        storage.removeValue(forKey: id)
-        totalCost -= costs.removeValue(forKey: id) ?? 0
-        if let index = order.firstIndex(of: id) {
-            order.remove(at: index)
-        }
-    }
+    var currentCost: Int { storage.totalCost }
 
     /// 上限超過分を古い順に破棄。1 枚だけで超過する場合はその 1 枚は保持する
     /// (再デコードの繰り返しを防ぐ)。
-    private func evictIfNeeded() {
-        while totalCost > byteLimit, order.count > 1 {
-            removeEntry(order[0])
-        }
-    }
+    private func evictIfNeeded() { storage.evict(to: byteLimit) }
 }

@@ -25,10 +25,7 @@ actor ThumbnailCache {
         target <= 256 ? 256 : 512
     }
 
-    private var memory: [String: CGImage] = [:]
-    private var order: [String] = []  // 末尾が最新(MRU)
-    private var costs: [String: Int] = [:]
-    private var totalCost = 0
+    private var memory = ByteBudgetLRU<String, CGImage>()
     /// 設定上のメモリ上限(バイト予算)。256px≈171KB で ~560 枚、512px≈682KB で ~140 枚
     /// (どのセルサイズでも 2 画面超)。旧: 固定 400 枚は 200px 前提でしか合わず、
     /// セル追従で大きいサムネを載せるとメモリが膨れた(cooViewer-vbv。
@@ -175,10 +172,7 @@ actor ThumbnailCache {
         let px = Self.resolutionBucket(forTarget: targetPixelSize)
         let key = "\(bookKey)/\(entry.id)@\(px)"
         let failKey = "\(bookKey)/\(entry.id)"
-        if let hit = memory[key] {
-            touch(key)
-            return hit
-        }
+        if let hit = memory.touch(key) { return hit }
         // 恒久記録済みのページは期限内なら再挑戦しない(プレースホルダのまま)。
         // 期限切れは勘定ごと赦して再挑戦させる
         if let record = failures[failKey], let at = record.permanentAt {
@@ -322,7 +316,7 @@ actor ThumbnailCache {
     /// 検証用: メモリキャッシュの枚数(バイト予算 LRU の追い出し確認。vbv)
     func debugMemoryCount() -> Int { memory.count }
     /// 検証用: メモリ層の使用量と実効上限(圧迫段階の適用確認)
-    func debugMemoryUsage() -> (bytes: Int, limit: Int) { (totalCost, byteLimit) }
+    func debugMemoryUsage() -> (bytes: Int, limit: Int) { (memory.totalCost, byteLimit) }
 
     /// 検証用: 内部状態の要約(--dump-thumbnail-stats。欠けセルの原因判別)
     func debugStats() async -> String {
@@ -345,13 +339,6 @@ actor ThumbnailCache {
 
     // MARK: - 内部
 
-    private func touch(_ key: String) {
-        if let index = order.firstIndex(of: key) {
-            order.remove(at: index)
-            order.append(key)
-        }
-    }
-
     private func markFailed(_ key: String) {
         var record = failures[key] ?? FailureRecord()
         record.count += 1
@@ -370,32 +357,16 @@ actor ThumbnailCache {
         failures[key] = record
     }
 
-    /// バイト予算 LRU への格納(cooViewer-vbv。ImageResampler と同方針)。
+    /// バイト予算 LRU への格納(cooViewer-vbv)。
     /// コストは bytesPerRow×height。予算超過分は古い順に破棄し、1 枚で超過しても
     /// 最後の 1 枚は残す(再生成の繰り返し防止)。失敗勘定の消去は呼び出し側で
     /// 解像度非依存キーに対して行う(ここでは触らない)
     private func store(_ image: CGImage, for key: String) {
-        removeEntry(key)  // 置換時は旧コストを引いて順序も整える
-        let cost = max(1, image.bytesPerRow * image.height)
-        memory[key] = image
-        costs[key] = cost
-        totalCost += cost
-        order.append(key)
+        memory.insert(image, for: key, cost: max(1, image.bytesPerRow * image.height))
         evictIfNeeded()
     }
 
-    private func evictIfNeeded() {
-        while totalCost > byteLimit, order.count > 1 {
-            removeEntry(order[0])
-        }
-    }
-
-    private func removeEntry(_ key: String) {
-        guard memory[key] != nil else { return }
-        memory.removeValue(forKey: key)
-        totalCost -= costs.removeValue(forKey: key) ?? 0
-        if let index = order.firstIndex(of: key) { order.remove(at: index) }
-    }
+    private func evictIfNeeded() { memory.evict(to: byteLimit) }
 
     /// ディスク読取 → ソース生成 → 保存の予約(actor 状態に触れない。設計書 §5)。
     /// パスワード付き書庫はディスク層を素通りしメモリのみで扱う(下記)。
