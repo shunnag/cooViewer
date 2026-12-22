@@ -81,7 +81,9 @@ final class ThumbnailOverlayModel: ObservableObject {
         let comicMode: Bool
         let rows: Int
         let columns: Int
-        let knownLargeKey: KnownLargeKey
+        /// 組み方を変える横長ページそのもの(見開きモード以外では使わないので空)。計測の世代を鍵にすると、
+        /// 初回の波でサムネイルが 1 枚届くたびに、同じ結果を全ページぶん組み直してしまう
+        let largePages: Set<Int>
     }
 
     private var snapshotEntriesRevision: UInt64 = 0
@@ -89,6 +91,8 @@ final class ThumbnailOverlayModel: ObservableObject {
     private var unreadableVolumeIndices: Set<Int> = []
     private var cachedKnownLargePages: (key: KnownLargeKey, pages: Set<Int>)?
     private var cachedLayout: (key: LayoutCacheKey, layout: ThumbnailGridLayout)?
+    /// 検証用: グリッド構成を組んだ回数(サムネイルが 1 枚届くたびに全ページぶん組み直していないかの確認)
+    private(set) var layoutBuildCount = 0
 
     private var currentKnownLargeKey: KnownLargeKey {
         KnownLargeKey(
@@ -165,13 +169,14 @@ final class ThumbnailOverlayModel: ObservableObject {
     }
 
     /// 現在の状態から組んだグリッド構成。入力(エントリ数・しおり・トグル・
-    /// ビューポート・セルサイズ)が変わらない限りキャッシュを返し、ピンチや
-    /// SwiftUI 再描画のたびに全ページを走査しない
+    /// ビューポート・セルサイズ・見開きモードの横長ページ)が変わらない限り
+    /// キャッシュを返し、ピンチや SwiftUI 再描画のたびに全ページを走査しない
     var layout: ThumbnailGridLayout {
         // ジオメトリ到着前(初回表示の 1 レイアウトパスだけ)は旧既定の 3×4
         let grid = viewportSize == .zero
             ? (rows: 3, columns: 4)
             : ThumbnailGridLayout.dimensions(for: viewportSize, cellSize: cellSize)
+        let largePages = comicMode ? knownLargePages : []
         let key = LayoutCacheKey(
             entryCount: snapshot.entries.count,
             bookmarkedPages: snapshot.bookmarkedPages,
@@ -179,7 +184,7 @@ final class ThumbnailOverlayModel: ObservableObject {
             comicMode: comicMode,
             rows: grid.rows,
             columns: grid.columns,
-            knownLargeKey: currentKnownLargeKey)
+            largePages: largePages)
         if let cached = cachedLayout, cached.key == key {
             return cached.layout
         }
@@ -190,8 +195,9 @@ final class ThumbnailOverlayModel: ObservableObject {
             comicMode: comicMode,
             rows: grid.rows,
             columns: grid.columns,
-            knownLargePages: knownLargePages)
+            knownLargePages: largePages)
         cachedLayout = (key, built)
+        layoutBuildCount += 1
         return built
     }
 
