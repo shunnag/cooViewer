@@ -3,151 +3,28 @@ import AppKit
 /// キーアクション番号(仕様書 §5.5)の表示名と、キーの人間可読表記。
 /// バインディング編集 UI で使う。
 enum ActionNames {
-    static let allKeyActionNumbers = Array(0...55)
+    /// 番号は対応表(ReaderAction.fromLegacyKeyNumber)に 0 から隙間なく並ぶ
+    static let allKeyActionNumbers = (0...).prefix { ReaderAction.fromLegacyKeyNumber($0) != nil }
 
+    /// 対応表に無い番号(将来の版が保存した番号など)は番号のまま見せる
     static func keyActionName(_ number: Int) -> String {
-        switch number {
-        case 0: String(localized: "Next Page")
-        case 1: String(localized: "Previous Page")
-        case 2: String(localized: "Half Page Forward")
-        case 3: String(localized: "Half Page Backward")
-        case 4: String(localized: "Last Page")
-        case 5: String(localized: "First Page")
-        case 6: String(localized: "Next Bookmark")
-        case 7: String(localized: "Previous Bookmark")
-        case 8: String(localized: "Next Book")
-        case 9: String(localized: "Previous Book")
-        case 10: String(localized: "Add/Remove Bookmark")
-        case 11: String(localized: "Toggle Single/Spread")
-        case 12: String(localized: "Show page number")
-        case 13: String(localized: "Skip Forward")
-        case 14: String(localized: "Skip Backward")
-        case 15: String(localized: "View Original (right)")
-        case 16: String(localized: "View Original (left)")
-        case 17: String(localized: "Slideshow")
-        case 18: String(localized: "Show Thumbnails")
-        case 19: String(localized: "Cycle Reading Direction")
-        case 20: String(localized: "Show page bar")
-        case 21: String(localized: "Go to Page")
-        case 22: String(localized: "Show in Finder (right)")
-        case 23: String(localized: "Show in Finder (left)")
-        case 24: String(localized: "Screen Up")
-        case 25: String(localized: "Screen Down")
-        case 26: String(localized: "Screen Up / Previous Page")
-        case 27: String(localized: "Screen Down / Next Page")
-        case 28: String(localized: "Scroll to Top")
-        case 29: String(localized: "Scroll to End")
-        case 30: String(localized: "Scroll Up")
-        case 31: String(localized: "Scroll Down")
-        case 32: String(localized: "Scroll Left")
-        case 33: String(localized: "Scroll Right")
-        case 34: String(localized: "Toggle Loupe")
-        case 35: String(localized: "Next Subfolder")
-        case 36: String(localized: "Previous Subfolder")
-        case 37: String(localized: "Loupe Zoom In")
-        case 38: String(localized: "Loupe Zoom Out")
-        case 39: String(localized: "Go to Percent")
-        case 40: String(localized: "Rotate Right")
-        case 41: String(localized: "Rotate Left")
-        case 42: String(localized: "Cycle View Mode")
-        case 43: String(localized: "Move to Trash (right)")
-        case 44: String(localized: "Move to Trash (left)")
-        case 45: String(localized: "Cycle Sort Mode")
-        case 46: String(localized: "Close")
-        case 47: String(localized: "Shuffle")
-        case 48: String(localized: "Open the Last Book")
-        case 49: String(localized: "Toggle Full Screen")
-        case 50: String(localized: "Minimize")
-        case 51: String(localized: "Enlarge View Mode")
-        case 52: String(localized: "Reduce View Mode")
-        case 53: String(localized: "Toggle Interpolation")
-        case 54: String(localized: "EPUB: Go Back to Link Source")
-        case 55: String(localized: "Toggle Halftone Display")
-        default: "#\(number)"
-        }
+        ReaderAction.fromLegacyKeyNumber(number)?.displayName ?? "#\(number)"
     }
 
-    static let allMouseActionNumbers = Array(0...64)
+    static let allMouseActionNumbers = (0...).prefix { ReaderAction.fromLegacyMouseNumber($0) != nil }
 
     /// マウスアクション番号(仕様書 §5.6)の表示名。ジェスチャ HUD と
-    /// マウス割当編集 UI で使う。「(by side)」= 画面のどちら半分で操作したかで
-    /// 動作が変わる positional 系(仕様書 §5.6 の ** 付き)。
+    /// マウス割当編集 UI で使う。
     /// 28/29 は保存値を変えず実挙動名で表示する(仕様書 §13.3 の読替と同じ向き)
     static func mouseActionName(_ number: Int) -> String {
-        switch number {
-        case 0: String(localized: "Next/Previous Page (by side)")
-        case 1: String(localized: "Half Page Forward/Backward (by side)")
-        case 2: String(localized: "Last/First Page (by side)")
-        case 3: String(localized: "Next/Previous Bookmark (by side)")
-        case 4: String(localized: "Next/Previous Book (by side)")
-        case 5: String(localized: "Skip Forward/Backward (by side)")
-        case 6: String(localized: "Next Page")
-        case 7: String(localized: "Previous Page")
-        case 8: String(localized: "Half Page Forward")
-        case 9: String(localized: "Half Page Backward")
-        case 10: String(localized: "Last Page")
-        case 11: String(localized: "First Page")
-        case 12: String(localized: "Next Bookmark")
-        case 13: String(localized: "Previous Bookmark")
-        case 14: String(localized: "Next Book")
-        case 15: String(localized: "Previous Book")
-        case 16: String(localized: "Add/Remove Bookmark")
-        case 17: String(localized: "Toggle Single/Spread")
-        case 18: String(localized: "Show page number")
-        case 19: String(localized: "Skip Forward")
-        case 20: String(localized: "Skip Backward")
-        case 21: String(localized: "View Original (right)")
-        case 22: String(localized: "View Original (left)")
-        case 23: String(localized: "Slideshow")
-        case 24: String(localized: "Show Thumbnails")
-        case 25: String(localized: "Cycle Reading Direction")
-        case 26: String(localized: "Show page bar")
-        case 27: String(localized: "View Original (by side)")
-        case 28: String(localized: "Show in Finder (right)")
-        case 29: String(localized: "Show in Finder (left)")
-        case 30: String(localized: "Show in Finder (by side)")
-        case 31: String(localized: "Screen Up")
-        case 32: String(localized: "Screen Down")
-        case 33: String(localized: "Screen Up / Previous Page")
-        case 34: String(localized: "Screen Down / Next Page")
-        case 35: String(localized: "Scroll to Top")
-        case 36: String(localized: "Scroll to End")
-        case 37: String(localized: "Scroll Up")
-        case 38: String(localized: "Scroll Down")
-        case 39: String(localized: "Scroll Left")
-        case 40: String(localized: "Scroll Right")
-        case 41: String(localized: "Drag Scroll")
-        case 42: String(localized: "Screen Up/Down + Turn Page (by side)")
-        case 43: String(localized: "Toggle Loupe")
-        case 44: String(localized: "Next Subfolder")
-        case 45: String(localized: "Previous Subfolder")
-        case 46: String(localized: "Next/Previous Subfolder (by side)")
-        case 47: String(localized: "Loupe Zoom In")
-        case 48: String(localized: "Loupe Zoom Out")
-        case 49: String(localized: "Rotate Right")
-        case 50: String(localized: "Rotate Left")
-        case 51: String(localized: "Cycle View Mode")
-        case 52: String(localized: "Move to Trash (right)")
-        case 53: String(localized: "Move to Trash (left)")
-        case 54: String(localized: "Move to Trash (by side)")
-        case 55: String(localized: "Rotate (by side)")
-        case 56: String(localized: "Cycle Sort Mode")
-        case 57: String(localized: "Close")
-        case 58: String(localized: "Shuffle")
-        case 59: String(localized: "Contextual Menu")
-        case 60: String(localized: "Open the Last Book")
-        case 61: String(localized: "Toggle Full Screen")
-        case 62: String(localized: "Minimize")
-        case 63: String(localized: "Enlarge View Mode")
-        case 64: String(localized: "Reduce View Mode")
-        default: "#\(number)"
-        }
+        ReaderAction.fromLegacyMouseNumber(number)?.displayName ?? "#\(number)"
     }
 
     /// マウス側で switchAction(左綴じ時の対称入替)を付けられるアクション番号
+    /// = 入替ペア switchedLegacyMouseNumber の両側
     /// (旧 PreferenceController.m:2182-2196 の可否リスト。仕様書 §5.4)
-    static let mouseSwitchActionEligible: Set<Int> =
-        Set(6...15).union([19, 20, 33, 34, 44, 45])
+    static let mouseSwitchActionEligible = Set(
+        allMouseActionNumbers.filter { ReaderAction.switchedLegacyMouseNumber($0) != $0 })
 
     /// マウストリガ(button+modifier)の可読表記("shift+Left Drag Right" 等)
     static func mouseTriggerName(button: Int, modifiers: Int) -> String {
@@ -218,8 +95,8 @@ enum ActionNames {
 
     /// キー側で switchAction(左綴じ時の対称入替)を付けられるアクション
     /// (入替ペア switchedLegacyKeyNumber の両側。仕様書 §5.4)
-    static let keySwitchActionEligible: Set<Int> =
-        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 13, 14, 26, 27, 35, 36]
+    static let keySwitchActionEligible = Set(
+        allKeyActionNumbers.filter { ReaderAction.switchedLegacyKeyNumber($0) != $0 })
 
     /// 数値を使うキーアクション → (単位, 既定値)。39(%ジャンプ)は
     /// キーごとに値が異なるため機能単位の一括編集はせずチップ側で扱う
@@ -303,5 +180,85 @@ enum ActionNames {
         if binding.modifiers & LegacyModifier.numericPad != 0 { parts.append("num") }
         parts.append(keyName(for: binding.key))
         return parts.joined(separator: "+")
+    }
+}
+
+extension ReaderAction {
+    /// 設定画面とジェスチャ HUD の表示名(キーとマウスで共用)。「(by side)」= 画面のどちら半分で
+    /// 操作したかで動作が変わる positional 系(仕様書 §5.6 の ** 付き)。
+    var displayName: String {
+        switch self {
+        case .nextPage: String(localized: "Next Page")
+        case .previousPage: String(localized: "Previous Page")
+        case .halfNextPage: String(localized: "Half Page Forward")
+        case .halfPreviousPage: String(localized: "Half Page Backward")
+        case .goToLastPage: String(localized: "Last Page")
+        case .goToFirstPage: String(localized: "First Page")
+        case .nextBookmark: String(localized: "Next Bookmark")
+        case .previousBookmark: String(localized: "Previous Bookmark")
+        case .nextBook: String(localized: "Next Book")
+        case .previousBook: String(localized: "Previous Book")
+        case .addRemoveBookmark: String(localized: "Add/Remove Bookmark")
+        case .switchSingleSpread: String(localized: "Toggle Single/Spread")
+        case .toggleShowNumber: String(localized: "Show page number")
+        case .toggleShowPageBar: String(localized: "Show page bar")
+        case .skip: String(localized: "Skip Forward")
+        case .backSkip: String(localized: "Skip Backward")
+        case .viewOriginalRight: String(localized: "View Original (right)")
+        case .viewOriginalLeft: String(localized: "View Original (left)")
+        case .toggleSlideshow: String(localized: "Slideshow")
+        case .showThumbnail: String(localized: "Show Thumbnails")
+        case .cycleReadMode: String(localized: "Cycle Reading Direction")
+        case .goToPage: String(localized: "Go to Page")
+        case .showInFinderRight: String(localized: "Show in Finder (right)")
+        case .showInFinderLeft: String(localized: "Show in Finder (left)")
+        case .pageUp: String(localized: "Screen Up")
+        case .pageDown: String(localized: "Screen Down")
+        case .pageUpOrPreviousPage: String(localized: "Screen Up / Previous Page")
+        case .pageDownOrNextPage: String(localized: "Screen Down / Next Page")
+        case .scrollToTop: String(localized: "Scroll to Top")
+        case .scrollToEnd: String(localized: "Scroll to End")
+        case .scrollUp: String(localized: "Scroll Up")
+        case .scrollDown: String(localized: "Scroll Down")
+        case .scrollLeft: String(localized: "Scroll Left")
+        case .scrollRight: String(localized: "Scroll Right")
+        case .toggleLoupe: String(localized: "Toggle Loupe")
+        case .nextSubFolder: String(localized: "Next Subfolder")
+        case .previousSubFolder: String(localized: "Previous Subfolder")
+        case .loupePowerUp: String(localized: "Loupe Zoom In")
+        case .loupePowerDown: String(localized: "Loupe Zoom Out")
+        case .goToPercent: String(localized: "Go to Percent")
+        case .rotateRight: String(localized: "Rotate Right")
+        case .rotateLeft: String(localized: "Rotate Left")
+        case .cycleViewMode: String(localized: "Cycle View Mode")
+        case .trashRight: String(localized: "Move to Trash (right)")
+        case .trashLeft: String(localized: "Move to Trash (left)")
+        case .cycleSortMode: String(localized: "Cycle Sort Mode")
+        case .shuffle: String(localized: "Shuffle")
+        case .closeWindow: String(localized: "Close")
+        case .openLastPage: String(localized: "Open the Last Book")
+        case .toggleFullscreen: String(localized: "Toggle Full Screen")
+        case .minimizeWindow: String(localized: "Minimize")
+        case .enlargeViewMode: String(localized: "Enlarge View Mode")
+        case .reduceViewMode: String(localized: "Reduce View Mode")
+        case .dragScroll: String(localized: "Drag Scroll")
+        case .contextualMenu: String(localized: "Contextual Menu")
+        case .toggleInterpolation: String(localized: "Toggle Interpolation")
+        case .epubGoBack: String(localized: "EPUB: Go Back to Link Source")
+        case .toggleHalftoneDisplay: String(localized: "Toggle Halftone Display")
+
+        case .positionalNextPrevPage: String(localized: "Next/Previous Page (by side)")
+        case .positionalHalfNextPrev: String(localized: "Half Page Forward/Backward (by side)")
+        case .positionalLastTop: String(localized: "Last/First Page (by side)")
+        case .positionalNextPrevBookmark: String(localized: "Next/Previous Bookmark (by side)")
+        case .positionalNextPrevBook: String(localized: "Next/Previous Book (by side)")
+        case .positionalSkipBack: String(localized: "Skip Forward/Backward (by side)")
+        case .positionalViewOriginal: String(localized: "View Original (by side)")
+        case .positionalShowInFinder: String(localized: "Show in Finder (by side)")
+        case .positionalPageUpDownTurn: String(localized: "Screen Up/Down + Turn Page (by side)")
+        case .positionalTrash: String(localized: "Move to Trash (by side)")
+        case .positionalRotate: String(localized: "Rotate (by side)")
+        case .positionalNextPrevSubFolder: String(localized: "Next/Previous Subfolder (by side)")
+        }
     }
 }
