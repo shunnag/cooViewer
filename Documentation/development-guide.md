@@ -91,8 +91,9 @@ KaitoKit 側ビルダにも更新日時の省略判定があるため、内容�
 
 ## 2. 動作検証(スナップショット・監査 CLI)
 
-画面収録の権限なしで実描画を確認できる隠し引数がある(AppDelegate.swift の
-`handleDebugArguments`)。Debug ビルドの実行ファイルを直接起動して使う:
+画面収録の権限なしで実描画を確認できる隠し引数がある(`App/VerificationCommandLine.swift`。
+引数の読み取りが `VerificationCommandLine`、実行が `VerificationRunner`)。
+Debug ビルドの実行ファイルを直接起動して使う:
 
 ```sh
 build/Debug/cooViewer.app/Contents/MacOS/cooViewer \

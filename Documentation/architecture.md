@@ -186,7 +186,8 @@ CooViewer/
 ├── App/
 │   ├── main.swift                  — NSApplication 起動
 │   ├── AppDelegate.swift           — ライフサイクル・文書オープン・起動時キャッシュ掃除・
-│   │                                 Sparkle 自動更新・検証用スナップショット引数
+│   │                                 Sparkle 自動更新
+│   ├── VerificationCommandLine.swift — 検証用スナップショット引数の読み取りと実行
 │   │                                 (development-guide.md 参照)
 │   └── MainMenuBuilder.swift       — メニューバー構築(しおり/最近使った本の
 │                                     サブメニューは NSMenuDelegate で動的再構築)
