@@ -1731,7 +1731,7 @@ final class ArchiveSourceTests: XCTestCase {
             defer { release.signal() }
             let first = OSAllocatedUnfairLock(initialState: true)
             await ArchiveSpoolWorker.$testingBeforeStore.withValue({
-                guard first.withLock({ defer { $0 = false }; return $0 }) else { return }
+                guard first.withLock({ isFirst in let was = isFirst; isFirst = false; return was }) else { return }
                 writing.fulfill()
                 _ = release.wait(timeout: .now() + 10)
             }) { _ = await source.beginSpooling(sizeLimit: 1 << 30) }
