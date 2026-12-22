@@ -119,32 +119,96 @@ final class PageCurlRenderTests: XCTestCase {
     /// (裏面の向き・位置の整合の回帰テスト)。両リーフ方向で確認する
     func testCurlEndStateMatchesLiveContent() throws {
         for leafOnLeft in [false, true] {
-            let view = makeReaderView()
-            // 基準: オーバーレイなしのライブ表示
-            let reference = try render(view.layer!)
-            // 実経路のスナップショットを新内容としてオーバーレイを組む
-            let newContent = try XCTUnwrap(view.snapshotContent())
-            let overlay = try XCTUnwrap(PageCurlOverlay.makeStatic(
-                .init(bounds: view.bounds, leafOnLeft: leafOnLeft,
-                      oldContent: solidImage(gray: 0.5),
-                      newContent: newContent),
-                progress: 1))
-            view.layer!.addSublayer(overlay)
-            defer { overlay.removeFromSuperlayer() }
-            let rendered = try render(view.layer!)
+            try checkCurlEndState(leafOnLeft: leafOnLeft, premirrored: false)
+        }
+    }
 
-            // 全域の格子サンプルがライブ表示と一致する(ストリップ境界は避ける)
-            for x in stride(from: 12, to: Int(size.width), by: 23) {
-                for row in stride(from: 8, to: Int(size.height), by: 13) {
-                    let got = pixel(rendered, x: x, row: row)
-                    let want = pixel(reference, x: x, row: row)
-                    XCTAssertTrue(
-                        roughlyEqual(got, want),
-                        "leafOnLeft=\(leafOnLeft) (\(x),\(row)): " +
-                        "got \(got) want \(want)")
-                }
+    /// 自動再生のカールが使う、はじめから反転して描いた裏面でも、終端の絵は同じ
+    func testCurlEndStateMatchesLiveContentWithPremirroredBack() throws {
+        for leafOnLeft in [false, true] {
+            try checkCurlEndState(leafOnLeft: leafOnLeft, premirrored: true)
+        }
+    }
+
+    private func checkCurlEndState(leafOnLeft: Bool, premirrored: Bool) throws {
+        let view = makeReaderView()
+        // 基準: オーバーレイなしのライブ表示
+        let reference = try render(view.layer!)
+        // 実経路のスナップショットを新内容としてオーバーレイを組む
+        let newContent = try XCTUnwrap(view.snapshotContent(mirrored: premirrored))
+        let overlay = try XCTUnwrap(PageCurlOverlay.makeStatic(
+            .init(bounds: view.bounds, leafOnLeft: leafOnLeft,
+                  oldContent: solidImage(gray: 0.5),
+                  newContent: premirrored ? nil : newContent,
+                  mirroredNewContent: premirrored ? newContent : nil),
+            progress: 1))
+        view.layer!.addSublayer(overlay)
+        defer { overlay.removeFromSuperlayer() }
+        let rendered = try render(view.layer!)
+
+        // 全域の格子サンプルがライブ表示と一致する(ストリップ境界は避ける)
+        for x in stride(from: 12, to: Int(size.width), by: 23) {
+            for row in stride(from: 8, to: Int(size.height), by: 13) {
+                let got = pixel(rendered, x: x, row: row)
+                let want = pixel(reference, x: x, row: row)
+                XCTAssertTrue(
+                    roughlyEqual(got, want),
+                    "leafOnLeft=\(leafOnLeft) (\(x),\(row)): " +
+                    "got \(got) want \(want)")
             }
         }
+    }
+
+    /// はじめから反転して描いた像は、正像の左右を入れ替えたものと 1 画素も違わない
+    /// (縮小のかかる 1 ページと見開き、幅×倍率が整数でない画面で確認する)
+    func testMirroredSnapshotIsTheExactMirrorImage() throws {
+        let page = quadrantImage()
+        for (viewSize, pages) in [(size, [page]), (CGSize(width: 150.25, height: 77.5), [page]),
+                                  (CGSize(width: 333, height: 217), [page, page])] {
+            let view = ReaderView(frame: CGRect(origin: .zero, size: viewSize))
+            view.setPages(pages, readsFromLeft: false, keyPrefix: "", printAppearanceTag: "")
+            view.layoutSubtreeIfNeeded()
+            let upright = try XCTUnwrap(view.snapshotContent())
+            let mirrored = try XCTUnwrap(view.snapshotContent(mirrored: true))
+            XCTAssertEqual(mirrored.width, upright.width)
+            XCTAssertEqual(mirrored.height, upright.height)
+            let expected = try pixelRows(upright).map { Array($0.reversed()) }
+            XCTAssertGreaterThan(Set(expected.joined()).count, 4, "4 色の絵が写っている")
+            XCTAssertTrue(try pixelRows(mirrored) == expected, "\(viewSize) ページ数 \(pages.count)")
+        }
+    }
+
+    private func pixelRows(_ image: CGImage) throws -> [[UInt32]] {
+        let data = try XCTUnwrap(image.dataProvider?.data) as Data
+        return data.withUnsafeBytes { raw in
+            (0..<image.height).map { row in
+                (0..<image.width).map { raw.loadUnaligned(fromByteOffset: row * image.bytesPerRow + $0 * 4, as: UInt32.self) }
+            }
+        }
+    }
+
+    /// 自動再生のカールは裏面をはじめから反転して描き、画面全体の画像を作ってから反転し直さない
+    func testCurlTurnDoesNotMirrorAFinishedSnapshot() throws {
+        let view = makeReaderView()
+        let passes = PageCurlOverlay.mirrorPassCount
+        for forward in [true, false] {
+            view.setPages([solidImage(gray: 0.5)], readsFromLeft: false, keyPrefix: "", printAppearanceTag: "",
+                          turn: .init(animation: .curl, forward: forward))
+            XCTAssertNotNil(curlBackContent(in: view), "カールが始まっていない")
+        }
+        XCTAssertEqual(PageCurlOverlay.mirrorPassCount - passes, 0)
+    }
+
+    /// 再生中のカールの裏面に使う画像(パッチの表→裏の差し替えの 2 つ目)
+    private func curlBackContent(in view: ReaderView) -> CGImage? {
+        for overlay in view.layer?.sublayers ?? [] {
+            for patch in overlay.sublayers ?? [] {
+                guard let swap = patch.animation(forKey: "curlContents") as? CAKeyframeAnimation,
+                      let back = swap.values?.last else { continue }
+                return (back as! CGImage)
+            }
+        }
+        return nil
     }
 
     /// めくり途中、着地側(かぶさられて暗くなる側)と表面(リーフ)が

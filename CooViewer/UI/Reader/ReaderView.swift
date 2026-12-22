@@ -449,8 +449,8 @@ final class ReaderView: NSView {
             }
         } else if let turn {
             if turn.animation == .curl {
-                if let old = oldContentForCurl, let new = snapshotContent() {
-                    runCurlAnimation(oldContent: old, newContent: new,
+                if let old = oldContentForCurl, let new = snapshotContent(mirrored: true) {
+                    runCurlAnimation(oldContent: old, mirroredNewContent: new,
                                      forward: turn.forward)
                 }
             } else {
@@ -516,8 +516,9 @@ final class ReaderView: NSView {
     /// (internal: PageCurlRenderTests が実経路の向き検証に使う)。
     /// flipped ビューの layer を直接 render すると上下逆の像になるため
     /// 補正する(設定ウインドウの NSHostingView スナップショットと同じ癖。
-    /// 向きは PageCurlRenderTests の実描画比較で担保)
-    func snapshotContent() -> CGImage? {
+    /// 向きは PageCurlRenderTests の実描画比較で担保)。
+    /// mirrored はカールの裏面用で、水平に反転した像を同じ 1 パスで描く
+    func snapshotContent(mirrored: Bool = false) -> CGImage? {
         guard let layer else { return nil }
         let scale = window?.backingScaleFactor ?? 2
         let width = Int(bounds.width * scale)
@@ -529,6 +530,11 @@ final class ReaderView: NSView {
                 space: CGColorSpace(name: CGColorSpace.sRGB)!,
                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
         else { return nil }
+        if mirrored {
+            // 画素の幅を軸に反転する(幅×倍率が整数でない画面では、pt の幅だと 1 画素未満ずれる)
+            context.translateBy(x: CGFloat(width), y: 0)
+            context.scaleBy(x: -1, y: 1)
+        }
         context.scaleBy(x: scale, y: scale)
         context.translateBy(x: 0, y: bounds.height)
         context.scaleBy(x: 1, y: -1)
@@ -644,7 +650,7 @@ final class ReaderView: NSView {
     /// 本式のページめくり: 画面をノド(中央)で左右に分割し、空く側の半面が
     /// リーフとしてカールしながら反対側へ倒れる(構築は PageCurlOverlay)。
     /// 空いていく側は下にある live コンテンツ(新内容)がそのまま現れる
-    private func runCurlAnimation(oldContent: CGImage, newContent: CGImage,
+    private func runCurlAnimation(oldContent: CGImage, mirroredNewContent: CGImage,
                                   forward: Bool) {
         guard let layer else { return }
         let configuration = PageCurlOverlay.Configuration(
@@ -652,7 +658,7 @@ final class ReaderView: NSView {
             leafOnLeft: PageTurnAnimation.entersFromLeft(
                 forward: forward, readsFromLeft: readsFromLeft),
             oldContent: oldContent,
-            newContent: newContent)
+            mirroredNewContent: mirroredNewContent)
         guard let overlay = PageCurlOverlay.makeAnimated(configuration) else { return }
         layer.addSublayer(overlay)
         curlOverlay = overlay
