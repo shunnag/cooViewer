@@ -475,6 +475,28 @@ final class BookTests: XCTestCase {
         XCTAssertEqual(stub.decodedIDs, [9, 2, 7])
     }
 
+    /// 窓の大半がキャッシュ済みでも、残りだけを計画の順に最後まで読む。
+    func testParallelPrefetchSkipsCachedTargets() async throws {
+        let stub = StubSource(sizes: Array(repeating: portrait, count: 8))
+        stub.parallelWindowAnswer = true
+        let book = try await Book.open(source: stub)
+        book.prefetchAhead = 3
+        book.prefetchBehind = 0
+        book.mediaProfile = MediaProfile(mediaClass: .slowLocal)
+        book.reschedulePrefetch()
+        await book.waitForPrefetch()
+        XCTAssertEqual(stub.decodedIDs, [1, 2, 3])
+        stub.resetDecodeLog()
+        book.prefetchAhead = 6
+        book.reschedulePrefetch()
+        await book.waitForPrefetch()
+        XCTAssertEqual(stub.decodedIDs, [4, 5, 6])
+        stub.resetDecodeLog()
+        book.reschedulePrefetch()
+        await book.waitForPrefetch()
+        XCTAssertEqual(stub.decodedIDs, [])
+    }
+
     func testDefaultVolumeKeyKeepsSingleVolumeBehaviour() {
         for forward in [true, false] {
             let result = Book.prefetchTargets(currentIndex: 3, displayCount: 2, ahead: 3, behind: 2,

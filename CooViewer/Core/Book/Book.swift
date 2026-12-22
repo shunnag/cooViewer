@@ -1401,18 +1401,19 @@ final class Book {
                 if parallel {
                     await withTaskGroup(of: Void.self) { group in
                         var iterator = targets.makeIterator()
-                        for _ in 0..<width {
-                            if let target = iterator.next() {
-                                let load = self?.beginPrefetchImageLoad(at: target)
-                                group.addTask { _ = await load?.value }
+                        // 読み込みの要らないページ(大半はキャッシュ済み)は子タスクにせず読み飛ばし、
+                        // 並列幅には実際の読み込みだけを数える。
+                        @MainActor func addNextLoad() {
+                            while !Task.isCancelled, let target = iterator.next() {
+                                guard let load = self?.beginPrefetchImageLoad(at: target) else { continue }
+                                group.addTask { _ = await load.value }
+                                return
                             }
                         }
+                        for _ in 0..<width { addNextLoad() }
                         while await group.next() != nil {
                             if Task.isCancelled { break }
-                            if let target = iterator.next() {
-                                let load = self?.beginPrefetchImageLoad(at: target)
-                                group.addTask { _ = await load?.value }
-                            }
+                            addNextLoad()
                         }
                     }
                 } else {
