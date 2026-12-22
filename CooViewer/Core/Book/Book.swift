@@ -152,7 +152,7 @@ final class Book {
 
     private var decodedPageInfo: [Int: DecodedPageInfo] = [:]
     private var resampleLayouts: [Int: [Int]] = [:]
-    private var resampledDisplayContext: String?
+    private var resampledDisplayContext: AnyHashable?
     private var evictedResampleKeys: [Int: String] = [:]
     private(set) var spreadLayoutRevision = 0
 
@@ -653,7 +653,8 @@ final class Book {
     }
 
     /// 設計書 §5: 表示条件が変わったら先読みの省略情報も失効させ、旧サイズで復号を抑止しない。
-    func updateResampledDisplayContext(_ context: String?) {
+    /// 条件の中身は表示側が決め、ここでは等値だけを比べる。nil は完成画像だけでは表示できない状態。
+    func updateResampledDisplayContext(_ context: AnyHashable?) {
         guard context != resampledDisplayContext else { return }
         resampledDisplayContext = context
         evictedResampleKeys.removeAll()

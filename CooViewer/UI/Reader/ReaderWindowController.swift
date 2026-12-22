@@ -2832,10 +2832,29 @@ final class ReaderWindowController: NSWindowController {
         scheduleDecodedOriginalRetention()
     }
 
+    /// 完成画像をそのまま表示できる条件。Book は中身を見ず、前回と等しいかだけを比べる(設計書 §5)。
+    private struct ResampledDisplayContext: Hashable {
+        let viewSize: CGSize
+        let backingScale: CGFloat
+        let fitMode: ReaderFitMode
+        let singleSetting: Int
+        let spreadLayoutRevision: Int
+        /// 網点処理の印を含む
+        let processing: ImageProcessingSettings
+        let colorIdentity: String
+    }
+
     /// 設計書 §5: サイズ・配置・色・品質が変わると、復号先読みの省略条件も一緒に失効させる。
     private func updateResampledDisplayContext(book: Book) {
         let context = readerView.allowsResampledDisplay
-            ? "\(readerView.bounds.size)|\(readerView.window?.backingScaleFactor ?? 2)|\(readerView.fitMode.rawValue)|\(readerView.singleSetting)|layout:\(book.spreadLayoutRevision)|\(readerView.imageProcessingSettings(printAppearanceTag: book.printAppearanceTag))|\(readerView.displayColorTarget.identity)"
+            ? ResampledDisplayContext(
+                viewSize: readerView.bounds.size,
+                backingScale: readerView.window?.backingScaleFactor ?? 2,
+                fitMode: readerView.fitMode,
+                singleSetting: readerView.singleSetting,
+                spreadLayoutRevision: book.spreadLayoutRevision,
+                processing: readerView.imageProcessingSettings(printAppearanceTag: book.printAppearanceTag),
+                colorIdentity: readerView.displayColorTarget.identity)
             : nil
         book.updateResampledDisplayContext(context)
     }
@@ -2900,6 +2919,19 @@ final class ReaderWindowController: NSWindowController {
         preresampleTask?.cancel()
         preresampleTask = nil
         return preresampleJobs.cancelAllAndDrain()
+    }
+
+    /// 事前リサンプル 1 ページの処理条件。同じページでもこれが変わったら、進行中の処理をやり直す(設計書 §5)。
+    private struct PreresampleConfiguration: Hashable {
+        let sourceWidth: Int
+        let sourceHeight: Int
+        let targetSize: CGSize
+        let useMetalFX: Bool
+        let noiseReduction: NoiseReductionLevel
+        let isEncrypted: Bool
+        let colorIdentity: String
+        /// 切っているときは空
+        let printAppearanceTag: String
     }
 
     /// 進行方向の隣のスプレッド列を表示ピクセルサイズへ事前リサンプルして
@@ -3047,9 +3079,11 @@ final class ReaderWindowController: NSWindowController {
                     let key = Book.pageKey(renderKey: renderKey, entryID: entryID)
                     let target = targets[position]
                     let encrypted = self.currentBookIsEncrypted
-                    // 網点処理の印も処理の同一性に入れる(切っているときは空で従来の文字列のまま)
-                    let configuration = "\(image.width)x\(image.height)|\(target.width)x\(target.height)|\(useMetalFX)|\(reduction.rawValue)|\(encrypted)|\(colorTarget.identity)"
-                        + printAppearanceTag
+                    // 網点処理の印も処理の同一性に入れる
+                    let configuration = PreresampleConfiguration(
+                        sourceWidth: image.width, sourceHeight: image.height, targetSize: target,
+                        useMetalFX: useMetalFX, noiseReduction: reduction, isEncrypted: encrypted,
+                        colorIdentity: colorTarget.identity, printAppearanceTag: printAppearanceTag)
                     await self.preresampleJobs.run(key: key, entryID: entryID, configuration: configuration) {
                         _ = await ImageResampler.shared.resample(
                             image, to: target, cacheKey: key, upscaleWithMetalFX: useMetalFX,
