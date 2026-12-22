@@ -397,6 +397,25 @@ final class PrintAppearanceEngineTests: XCTestCase {
         XCTAssertEqual(try run(mixed[1], [pageB]), automatic)
     }
 
+    /// changed は、出力が入力と 1 画素でも違うかと一致する。周期 128 px のページは、消すべきタイルがあっても
+    /// 弱い段階では符号値が変わらないことがある(後段まで進んでから「変わらない」と答える場合)
+    func testChangedAgreesWithTheOutputBytes() throws {
+        let W = 512, H = 512
+        let pages = [PrintAppearanceTestPages.mix(width: W, height: H),
+                     PrintAppearanceTestPages.periodicPeaks(width: W, height: H, components: 100),
+                     PrintAppearanceTestPages.lineArt(width: W, height: H)]
+        for mode in Self.modes() {
+            let engine = PrintAppearanceEngine(mode: mode)
+            for (index, luma) in pages.enumerated() {
+                let page = try PrintAppearancePage(luma: luma, width: W, height: H)
+                for level in PrintAppearanceLevel.allCases {
+                    let gray = try engine.process(page, level: level, threads: 4)
+                    XCTAssertEqual(gray.changed, Self.bytes(gray) != luma, "\(mode) \(index) \(level)")
+                }
+            }
+        }
+    }
+
     /// 除去すべきピークがないページは、パス 2 と後段を省いても元の画素と停止位置を保つ
     func testNoActiveTilesFastPathPreservesBytesAndStopPoint() throws {
         let W = 384, H = 512

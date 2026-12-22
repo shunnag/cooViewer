@@ -9,7 +9,7 @@ import Foundation
 //   ゲート後の delta != 0 の各画素について、(max(0, x-ox), max(0, y-oy)) に置いた 9 窓を oy が外側・ox が内側の
 //   昇順に調べ、hi - lo が最小の最初の窓を選ぶ(厳密な <)。
 //   l = eotf[lo]、h = eotf[hi]、v = lin + delta、c = min(h, max(l, v))。c != v なら delta = c - lin(触れた画素)。
-//   その後、通常どおり delta != 0 の画素で範囲外を数え、lin + delta を符号化する。
+//   その後、通常どおり delta != 0 の画素の lin + delta を符号化する(GPU のカーネルはここで範囲外も数える)。
 
 /// q3 が使う元の符号値: encodeByte(eotf[v])。この libm では恒等だが(テストで確かめる)、そうでない環境でも
 /// 結果が変わらないよう表で持つ
@@ -63,8 +63,8 @@ func q3BoxTL(src: UnsafePointer<UInt8>, W: Int, H: Int, lo: UnsafeMutablePointer
     return (lo, hi)
 }
 
-/// CPU の q3(厳密、余裕なし)。ゲート後の delta をその場で直す。範囲外の数えと符号化の前に呼ぶ。
-/// 行ごとに並列(画素は互いに独立)。触れた画素の数を返す
+/// CPU の q3(厳密、余裕なし)。ゲート後の delta をその場で直す。符号化の前に呼ぶ。
+/// 行ごとに並列(画素は互いに独立)。触れた画素の数を返す(検査が GPU の数と比べる)
 func q3ClampCPU(lin: UnsafePointer<Float>, delta: UnsafeMutablePointer<Float>, src: UnsafePointer<UInt8>, W: Int, H: Int,
                 threads: Int) -> Int {
     let n = W * H

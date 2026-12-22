@@ -223,12 +223,10 @@ func normaliseDeltaCPU(delta: UnsafeMutablePointer<Float>, W: Int, H: Int, threa
     }
 }
 
-struct PostCPUResult { var clamped = 0; var q3Touched = 0 }
-
-/// エネルギーゲート + q3 エッジクランプ + 再符号化(厳密)。q3 はゲートの後、範囲外の数えと符号化の前に掛ける。
-/// 範囲外の画素数(q3 の後で数える)と q3 が触れた画素数を返す
+/// エネルギーゲート + q3 エッジクランプ + 再符号化(厳密)。q3 はゲートの後、符号化の前に掛ける。
+/// 出力が src と 1 画素でも違えば真を返す
 func gateAndEncodeCPU(lin: UnsafeMutablePointer<Float>, delta: UnsafeMutablePointer<Float>, src: UnsafePointer<UInt8>,
-                      out: UnsafeMutablePointer<UInt8>, W: Int, H: Int, p: Params, threads: Int) throws -> PostCPUResult {
+                      out: UnsafeMutablePointer<UInt8>, W: Int, H: Int, p: Params, threads: Int) throws -> Bool {
     let count = W * H
     // low は高域二乗の計算後に不要になるため、ed として再利用して 64 MB(16 MP 時)節約する。
     let lowOrEd = try FloatPlane(count: count), tmp = try FloatPlane(count: count),
@@ -263,28 +261,24 @@ func gateAndEncodeCPU(lin: UnsafeMutablePointer<Float>, delta: UnsafeMutablePoin
             delta[i] *= g
         }
     }
-    var res = PostCPUResult()
-    res.q3Touched = q3ClampCPU(lin: UnsafePointer(lin), delta: delta, src: src, W: W, H: H, threads: threads)
-    let clampedRows = UnsafeMutablePointer<Int>.allocate(capacity: H)
-    defer { clampedRows.deallocate() }
+    _ = q3ClampCPU(lin: UnsafePointer(lin), delta: delta, src: src, W: W, H: H, threads: threads)
+    let changedRows = UnsafeMutablePointer<Bool>.allocate(capacity: H)
+    defer { changedRows.deallocate() }
     parallelFor(H, grain: 32, threads: threads) { y in
         let base = y * W
-        var rowClamped = 0
+        var changed = false
         for x in 0..<W {
             let i = base + x
             let d = delta[i]
             if d == 0 {
                 out[i] = src[i]
             } else {
-                let raw = lin[i] + d
-                if raw < 0 || raw > 1 { rowClamped += 1 }
-                out[i] = encodeByte(raw)
+                let value = encodeByte(lin[i] + d)
+                if value != src[i] { changed = true }
+                out[i] = value
             }
         }
-        clampedRows[y] = rowClamped
+        changedRows[y] = changed
     }
-    var clamp = 0
-    for y in 0..<H { clamp += clampedRows[y] }
-    res.clamped = clamp
-    return res
+    return UnsafeBufferPointer(start: changedRows, count: H).contains(true)
 }

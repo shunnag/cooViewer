@@ -49,7 +49,7 @@ final class PrintAppearanceScratchTests: XCTestCase {
     /// 残した列は検出の列から印の付いたものを順に読んだもの。空の欄は検出の列も残した列も空
     func testKeptPeaksFollowTheKeepFlags() throws {
         func peak(_ u: Int) -> Peak {
-            Peak(u: u, v: 0, cu: Double(u), cv: 0, rho: Double(u), amp: 1, prominence: 30, cpd: 10, r: 0.5)
+            Peak(u: u, v: 0, cu: Double(u), cv: 0, rho: Double(u), amp: 1, prominence: 30, r: 0.5)
         }
         let table = PeakTable()
         try table.begin(tiles: 3)

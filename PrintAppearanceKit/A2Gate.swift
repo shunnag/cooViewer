@@ -22,10 +22,6 @@ import Foundation
 // ページごとに malloc しない(設計書 §5)。数の分かる表は先に数えてから取る。落とした成分のピークは
 // 残したかの印(PeakLists.keep)を消して列から除く。
 
-struct A2Outcome {
-    var componentsKept = 0, componentsDropped = 0, peaksDroppedComponent = 0
-}
-
 final class A2Gate {
     let q: A2Params
     init(_ q: A2Params) { self.q = q }
@@ -34,10 +30,9 @@ final class A2Gate {
     /// 作業域の確保に失敗したときは allocationFailed を投げる
     func run(peaks: PeakLists, nx: Int, ny: Int, lin: UnsafePointer<Float>, W: Int, H: Int, pool: WorkerPool,
              arena: ScratchArena, edges edgeLists: FlatLists<UInt64>, threads: Int,
-             stop: () throws -> Void = {}) throws -> A2Outcome {
-        var out = A2Outcome()
+             stop: () throws -> Void = {}) throws {
         // 成分の段は次の条件のときだけ行う
-        guard q.clusterMinTiles > 1 || q.fillCore > 0 else { return out }
+        guard q.clusterMinTiles > 1 || q.fillCore > 0 else { return }
         let T = nx * ny
         // ---- ノード(タイルごとの CSR)。ノードは残したピークのうち r < 1 - 1e-6 のもの。
         // nodeIdx はタイルの検出の列の中の位置(残したかの印を消すのに使う)
@@ -384,11 +379,6 @@ final class A2Gate {
         }
 
         // ---- 反映: 落とした成分のノードの印を消す(残した列はノードを除いた順のまま)
-        for c in 0..<C { if keep[c] { out.componentsKept += 1 } else { out.componentsDropped += 1 } }
-        for a in 0..<M where !keep[Int(compOf[a])] {
-            out.peaksDroppedComponent += 1
-            peaks.keep(Int(nodeTile[a]))[Int(nodeIdx[a])] = 0
-        }
-        return out
+        for a in 0..<M where !keep[Int(compOf[a])] { peaks.keep(Int(nodeTile[a]))[Int(nodeIdx[a])] = 0 }
     }
 }

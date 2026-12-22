@@ -109,7 +109,7 @@ final class PrintAppearanceKernelTests: XCTestCase {
     }
 
     private static func peak(rho: Double, r: Double) -> Peak {
-        Peak(u: Int(rho), v: 0, cu: rho, cv: 0, rho: rho, amp: 1, prominence: 30, cpd: 10, r: r)
+        Peak(u: Int(rho), v: 0, cu: rho, cv: 0, rho: rho, amp: 1, prominence: 30, r: r)
     }
 
     // MARK: - 表と選択

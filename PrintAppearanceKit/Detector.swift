@@ -17,9 +17,8 @@ protocol TileDetector: AnyObject {
 }
 
 protocol TileGate {
-    /// 絞り込み前のパス 1 の列に対するタイル間の判定。残すピークに印を付け(PeakLists.keep)、
-    /// 落としたピークの数を返す
-    func gate(_ peaks: PeakLists, nx: Int, ny: Int) -> Int
+    /// 絞り込み前のパス 1 の列に対するタイル間の判定。残すピークに印を付ける(PeakLists.keep)
+    func gate(_ peaks: PeakLists, nx: Int, ny: Int)
 }
 
 /// 半平面の走査の 1 ビン(v = 0...63 が外側、u = -63...63 が内側。v = 0 かつ u <= 0 と、半径 rminBins 未満は除く)。
@@ -230,8 +229,8 @@ final class DetectorA: TileDetector {
         guard amp >= p.ampMin else { return }
         let cu = su / se, cv = sv / se
         let rho = (cu * cu + cv * cv).squareRoot()
-        let f = geo.cpd(rho / Double(N))
-        peaks.append(Peak(u: u, v: v, cu: cu, cv: cv, rho: rho, amp: amp, prominence: prominence, cpd: f, r: retention(f)))
+        peaks.append(Peak(u: u, v: v, cu: cu, cv: cv, rho: rho, amp: amp, prominence: prominence,
+                          r: retention(geo.cpd(rho / Double(N)))))
     }
 
     /// 網点ではない構造(線の繰り返しなど)の倍音を見分け、そのピークは残す(r = 1)
@@ -278,13 +277,9 @@ final class DetectorA: TileDetector {
 struct NeighbourGateA: TileGate {
     let p: Params
     let threads: Int
-    func gate(_ peaks: PeakLists, nx: Int, ny: Int) -> Int {
-        let T = nx * ny
-        let drops = UnsafeMutablePointer<Int>.allocate(capacity: T)
-        drops.initialize(repeating: 0, count: T)
-        defer { drops.deallocate() }
+    func gate(_ peaks: PeakLists, nx: Int, ny: Int) {
         let tol = p.neighbourTolBins, minN = p.minNeighbours
-        parallelFor(T, grain: 64, threads: threads) { t in
+        parallelFor(nx * ny, grain: 64, threads: threads) { t in
             let list = peaks.found(t)
             if list.isEmpty { return }
             let keep = peaks.keep(t)
@@ -303,24 +298,10 @@ struct NeighbourGateA: TileGate {
                 }
                 return count
             }
-            var d = 0
             for j in 0..<list.count {
                 let pk = list[j]
-                let kept: Bool
-                if !pk.isNotched {
-                    kept = true
-                } else if recurs(pk) >= minN {
-                    kept = true
-                } else {
-                    d += 1
-                    kept = false
-                }
-                keep[j] = kept ? 1 : 0
+                keep[j] = (!pk.isNotched || recurs(pk) >= minN) ? 1 : 0
             }
-            drops[t] = d
         }
-        var dropped = 0
-        for t in 0..<T { dropped += drops[t] }
-        return dropped
     }
 }

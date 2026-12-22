@@ -25,12 +25,6 @@ struct EngineOptions {
     static let cpuOnly = EngineOptions(prefilter: false, pass2: .cpu, post: .cpu)
 }
 
-struct DescreenResult {
-    var tiles = 0, tilesWithPeaks = 0, tilesNotched = 0, dropped = 0, clamped = 0, changed = 0
-    var a2: A2Outcome?
-    var q3Touched = 0
-}
-
 /// 各タイルのピーク数 n の二乗和は、隣接タイル同士の総当たりの上限にもなる
 /// (2ab ≤ a²+b²、隣接は最大8枚)。ピーク表の大きさと照合の仕事量を別々に制限する。
 struct PagePeakBudget {
@@ -222,10 +216,11 @@ final class Descreener {
         committed.removeAll()
     }
 
+    /// 1 ページを処理して出力を outS に残し、出力が src と 1 画素でも違えば真を返す。
     /// stop は各停止位置で呼ばれ、止めるときは例外を投げる。呼ぶのは run を呼んだスレッドだけ
     /// (並列の反復の中からは呼ばない)
     func run(src: UnsafePointer<UInt8>, W: Int, H: Int, geo: Geometry, threads requested: Int,
-             stop: (PrintAppearanceStopPoint) throws -> Void = { _ in }) throws -> DescreenResult {
+             stop: (PrintAppearanceStopPoint) throws -> Void = { _ in }) throws -> Bool {
         guard W >= N && H >= N else {
             throw PrintAppearanceError.unsupportedPage("辺が 128 px 未満 (\(W)x\(H))")
         }
@@ -234,12 +229,10 @@ final class Descreener {
         let threads = max(1, requested)
         self.threads = threads
         try pool.reserve(threads)
-        var res = DescreenResult()
         let count = W * H
         let (nx, ny) = grid(W, H)
         let T = nx * ny
         let K = min(opts.chunk, T)
-        res.tiles = T
         try prepare(W: W, H: H)   // それまでより大きいページでなければ何もしない
         arena.rewind()
         let detector = DetectorA(params: p, geometry: geo, scan: scan)
@@ -274,26 +267,19 @@ final class Descreener {
             try commitFrontWork(count: count, pg: &pg)
         }
         // ---- 近傍の一致(タイルをまたぐ唯一の同期点)。残したピークは peaks の印で表す
-        res.dropped = NeighbourGateA(p: p, threads: threads).gate(peaks, nx: nx, ny: ny)
+        NeighbourGateA(p: p, threads: threads).gate(peaks, nx: nx, ny: ny)
         try stop(.afterNeighbourGate)
         // ---- A2: 連結成分の一貫性(CPU、Double)を残った列に対して行う
-        res.a2 = try A2Gate(a2).run(peaks: peaks, nx: nx, ny: ny, lin: UnsafePointer(lin), W: W, H: H, pool: pool,
-                                    arena: arena, edges: edgeLists, threads: threads,
-                                    stop: { try stop(.betweenFillRounds) })
+        try A2Gate(a2).run(peaks: peaks, nx: nx, ny: ny, lin: UnsafePointer(lin), W: W, H: H, pool: pool,
+                           arena: arena, edges: edgeLists, threads: threads,
+                           stop: { try stop(.betweenFillRounds) })
         let activeSlots = try arena.take(Int.self, T)
         var activeCount = 0
-        for ti in 0..<T {
-            var any = false, notched = false
-            for pk in peaks.kept(ti) {
-                any = true
-                if pk.isNotched { notched = true; break }
-            }
-            if !any { continue }
-            res.tilesWithPeaks += 1
-            if notched { activeSlots[activeCount] = ti; activeCount += 1 }
+        for ti in 0..<T where peaks.kept(ti).contains(where: { $0.isNotched }) {
+            activeSlots[activeCount] = ti
+            activeCount += 1
         }
         let active = UnsafeBufferPointer(rebasing: activeSlots[0..<activeCount])
-        res.tilesNotched = active.count
         // 出力を作る段(最後のコマンドバッファ)に入る前の最後の停止位置
         try stop(.beforeOutput)
         // 消すべきタイルが 0 のページは delta が全域 0 で出力が入力と厳密一致するため、パス 2 と後段を省く。
@@ -303,9 +289,10 @@ final class Descreener {
                 try checkStatus(cb)
             }
             memcpy(outS.u8(), src, count)
-            return res
+            return false
         }
         // ---- パス 2 + 後段
+        var changed = false
         let delta = deltaS.f()
         if opts.pass2 == .gpu, let g = gpu {
             let cb = try g.makeCommandBuffer()
@@ -318,10 +305,8 @@ final class Descreener {
                 commit(cb); cb.waitUntilCompleted()
                 try checkStatus(cb)
                 normaliseDeltaCPU(delta: delta, W: W, H: H, threads: threads)
-                let pr = try gateAndEncodeCPU(lin: lin, delta: delta, src: src, out: outS.u8(), W: W, H: H, p: p,
-                                              threads: threads)
-                res.clamped = pr.clamped
-                res.q3Touched = pr.q3Touched
+                changed = try gateAndEncodeCPU(lin: lin, delta: delta, src: src, out: outS.u8(), W: W, H: H, p: p,
+                                               threads: threads)
             }
         } else {
             // 厳密な CPU のパス 2(解析し直し、Double のノッチ、vDSP の逆変換、1 タイル行ずつ ty 昇順→tx 昇順に集約)。
@@ -369,10 +354,8 @@ final class Descreener {
                 commit(cb); cb.waitUntilCompleted()
                 try checkStatus(cb)
             } else {
-                let pr = try gateAndEncodeCPU(lin: lin, delta: delta, src: src, out: outS.u8(), W: W, H: H, p: p,
-                                              threads: threads)
-                res.clamped = pr.clamped
-                res.q3Touched = pr.q3Touched
+                changed = try gateAndEncodeCPU(lin: lin, delta: delta, src: src, out: outS.u8(), W: W, H: H, p: p,
+                                               threads: threads)
             }
         }
         // 前段(delta の 0 埋め・ゲートの高域エネルギー・q3 の窓)の結果も出力に入るので、積んだ
@@ -382,16 +365,9 @@ final class Descreener {
             cb.waitUntilCompleted()
             try checkStatus(cb)
         }
-        if opts.post == .gpu {
-            let c = cntS.u32()
-            res.clamped = Int(c[0]); res.changed = Int(c[1]); res.q3Touched = Int(c[2])
-        } else {
-            let o = outS.u8()
-            var ch = 0
-            for i in 0..<count where o[i] != src[i] { ch += 1 }
-            res.changed = ch
-        }
-        return res
+        // gateEncodeQ3 が数えた、出力が入力と違う画素の数
+        if opts.post == .gpu { changed = cntS.u32()[1] > 0 }
+        return changed
     }
 
     func checkStatus(_ cb: MTLCommandBuffer) throws {

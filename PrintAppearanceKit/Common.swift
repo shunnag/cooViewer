@@ -128,12 +128,10 @@ struct Peak {
     var rho: Double
     var amp: Double
     var prominence: Double
-    var cpd: Double
     var r: Double
     var kind = 0
     var fundamentalPeriod = 0.0
     var ortho = false           // A2: 同じタイルの別のピークが 90 ± orthoAngleTol 度、半径差 orthoRadiusTol 以内にある
-    var fill = 0.0              // A2: 位相の揃い方(それを使うピークについてだけ求める。A2Gate.swift)
 }
 
 extension Peak {
