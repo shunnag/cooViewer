@@ -1372,12 +1372,7 @@ final class ReaderWindowController: NSWindowController {
         // 消す唯一の合流点。DRM/壊れ EPUB の routeEPUBIfNeeded 早期 return や
         // 世代失効 return も含めて残さない。世代ガードは、この古いフローの defer が
         // より新しいオープンの立てたフラグを潰さないため(cooViewer-s7j/ari)
-        defer {
-            if openGeneration == generation {
-                collectionNavigation.returnPending = false
-                isOpeningBook = false
-            }
-        }
+        defer { endOpenAttempt(generation: generation) }
         // EPUB 提示専用のエポックも進める。画像本オープンでも採番するのは、
         // dismissEPUBMode より前に in-flight の openCollectionEPUB のパースが
         // 完走して古い EPUB が画像本 commit の前に提示されるのを防ぐため
@@ -1978,13 +1973,19 @@ final class ReaderWindowController: NSWindowController {
         openFailureObservers.removeAll()
     }
 
-    private func clearFailedOpen() {
+    /// 失敗画面が抱える最低表示の待機・監視・到達確認だけを止める。失敗の記録は
+    /// 捨てる場合と新しい本の採用まで保つ場合があるため、呼び出し側が扱う(設計書 §7.4)。
+    private func cancelOpenFailureWork() {
         minimumRetryFeedback?.task?.cancel()
         minimumRetryFeedback = nil
         removeOpenFailureObservers()
         openFailureProbe?.task.cancel()
         openFailureProbe = nil
         openFailureProbeNeedsRecheck = false
+    }
+
+    private func clearFailedOpen() {
+        cancelOpenFailureWork()
         failedOpenRetryGeneration = nil
         failedOpen = nil
         failureButtons.isHidden = true
@@ -2004,13 +2005,8 @@ final class ReaderWindowController: NSWindowController {
 
     private func beginOpeningFromFailure(generation: Int, name: String) {
         guard let failed = failedOpen, displaysFailedBook(failed) else { clearFailedOpen(); return }
-        minimumRetryFeedback?.task?.cancel()
-        minimumRetryFeedback = nil
         // 別の本を開く操作も失敗し得るため、新しい本の採用までは元の操作手段を保持する(設計書 §7.4)。
-        removeOpenFailureObservers()
-        openFailureProbe?.task.cancel()
-        openFailureProbe = nil
-        openFailureProbeNeedsRecheck = false
+        cancelOpenFailureWork()
         failedOpenRetryGeneration = generation
         statusLabel.isHidden = true
         failureButtons.isHidden = true
@@ -2036,11 +2032,17 @@ final class ReaderWindowController: NSWindowController {
         return generation == openGeneration && !Task.isCancelled
     }
 
+    /// 失効した試行の終了処理は、より新しいオープンが立てたフラグに触れない(cooViewer-s7j/ari)。
+    private func endOpenAttempt(generation: Int) {
+        guard openGeneration == generation else { return }
+        collectionNavigation.returnPending = false
+        isOpeningBook = false
+    }
+
     private func finishOpeningFromFailure(generation: Int) {
         guard openGeneration == generation, failedOpenRetryGeneration == generation else { return }
         failedOpenRetryGeneration = nil
-        isOpeningBook = false
-        collectionNavigation.returnPending = false
+        endOpenAttempt(generation: generation)
         endOpeningProgress(generation: generation)
         restoreOpenFailurePresentation()
     }
