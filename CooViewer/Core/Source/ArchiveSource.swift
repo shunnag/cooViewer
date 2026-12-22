@@ -23,10 +23,11 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
     /// ヘッダ暗号化書庫(RAR5 -hp / 7z -mhe / StuffIt X 等)では解除前のみ nil(cooViewer-p2r1)。
     private var archive: (any ArchiveEngine)?
     private var headerLocked = false
+    /// 書庫を開く実装は KaitoKit のみ(設計書 §2.4)。ログと失敗理由の表示名にも使う。
+    private static let engineKind = ArchiveEngineKind.kaitokit
     /// このソースを実際に開いた実装。ファイル情報と診断表示に使う。
-    nonisolated let archiveEngineKind: ArchiveEngineKind
-    /// ネスト子と展開係も同じエンジンで生成する。
-    private let preferredEngine: ArchiveEngineKind
+    nonisolated var archiveEngineKind: ArchiveEngineKind { Self.engineKind }
+    /// ネスト子と展開係も同じ窓口で生成する。
     private let engineFactory: ArchiveEngineFactory
     private let retryPolicy: AssemblyRetryPolicy
     private let powerState: any PowerStateProviding
@@ -391,7 +392,6 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
     /// コンパイル時に防ぐため)
     init(url: URL, nestingDepth: Int = 0, unlocker: NestedUnlocker? = nil,
          persistenceKey: PasswordVault.Key, sensitive: Bool = false, memberOccurrences: [Int]? = nil,
-         preferredEngine: ArchiveEngineKind = .kaitokit,
          engineFactory: ArchiveEngineFactory = .forBook(),
          retryPolicy: AssemblyRetryPolicy = .default,
          powerState: any PowerStateProviding = PowerStateMonitor.shared,
@@ -406,7 +406,6 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         self.unlocker = unlocker ?? NestedUnlocker()
         self.persistenceKey = persistenceKey
         self.memberOccurrences = memberOccurrences ?? Array(repeating: 0, count: persistenceKey.components.dropFirst().count)
-        self.preferredEngine = preferredEngine
         let engineFactory = engineFactory.forContents(sensitive: sensitive)
         self.engineFactory = engineFactory
         self.retryPolicy = retryPolicy
@@ -425,9 +424,8 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         do {
             let opened = try Self.open(
                 url: url, mappedData: mapped, nestingDepth: nestingDepth,
-                preferredEngine: preferredEngine, factory: engineFactory, password: nil)
+                factory: engineFactory, password: nil)
             self.archive = opened.archive
-            self.archiveEngineKind = opened.kind
             self.sourceData = opened.sourceData
             self.outerImages = opened.enumerated.images
             self.nestedCandidates = opened.enumerated.candidates
@@ -438,7 +436,6 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         } catch where Self.isHeaderPasswordRequired(error) {
             self.archive = nil
             self.headerLocked = true
-            self.archiveEngineKind = preferredEngine
             self.sourceData = mapped
             self.outerImages = []
             self.nestedCandidates = []
@@ -476,7 +473,6 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
     /// 使われる(disk は決して読まない)。sensitive は常に true(暗号化祖先由来)
     init(data: Data, name: String, nestingDepth: Int, unlocker: NestedUnlocker,
          persistenceKey: PasswordVault.Key, sensitive: Bool = true, memberOccurrences: [Int]? = nil,
-         preferredEngine: ArchiveEngineKind = .kaitokit,
          engineFactory: ArchiveEngineFactory = .forBook(),
          retryPolicy: AssemblyRetryPolicy = .default,
          powerState: any PowerStateProviding = PowerStateMonitor.shared,
@@ -491,7 +487,6 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         self.unlocker = unlocker
         self.persistenceKey = persistenceKey
         self.memberOccurrences = memberOccurrences ?? Array(repeating: 0, count: persistenceKey.components.dropFirst().count)
-        self.preferredEngine = preferredEngine
         let engineFactory = engineFactory.forContents(sensitive: sensitive)
         self.engineFactory = engineFactory
         self.retryPolicy = retryPolicy
@@ -500,9 +495,8 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         do {
             let opened = try Self.open(
                 data: data, name: name, nestingDepth: nestingDepth,
-                preferredEngine: preferredEngine, factory: engineFactory, password: nil)
+                factory: engineFactory, password: nil)
             self.archive = opened.archive
-            self.archiveEngineKind = opened.kind
             self.sourceData = opened.sourceData
             self.outerImages = opened.enumerated.images
             self.nestedCandidates = opened.enumerated.candidates
@@ -513,7 +507,6 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         } catch where Self.isHeaderPasswordRequired(error) {
             self.archive = nil
             self.headerLocked = true
-            self.archiveEngineKind = preferredEngine
             self.sourceData = data
             self.outerImages = []
             self.nestedCandidates = []
@@ -532,24 +525,24 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
 
     private struct OpenedArchive {
         let archive: any ArchiveEngine
-        let kind: ArchiveEngineKind
         let sourceData: Data?
         let enumerated: EnumeratedEntries
     }
 
     private enum EngineOpenError: Error, CustomStringConvertible {
-        case returnedNil(ArchiveEngineKind, String)
-        case threw(ArchiveEngineKind, String, String)
-        case invalidEntryCount(ArchiveEngineKind, Int32)
+        case returnedNil(String)
+        case threw(String, String)
+        case invalidEntryCount(Int32)
 
         var description: String {
-            switch self {
-            case .returnedNil(let kind, let route):
-                "\(kind.displayName) が \(route) から書庫を開けませんでした"
-            case .threw(let kind, let route, let message):
-                "\(kind.displayName) の \(route) オープンに失敗しました: \(message)"
-            case .invalidEntryCount(let kind, let count):
-                "\(kind.displayName) が不正なエントリ数 \(count) を返しました"
+            let engine = ArchiveSource.engineKind.displayName
+            return switch self {
+            case .returnedNil(let route):
+                "\(engine) が \(route) から書庫を開けませんでした"
+            case .threw(let route, let message):
+                "\(engine) の \(route) オープンに失敗しました: \(message)"
+            case .invalidEntryCount(let count):
+                "\(engine) が不正なエントリ数 \(count) を返しました"
             }
         }
     }
@@ -576,13 +569,12 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
 
     /// ファイル入力を KaitoKit で開き、生成・列挙失敗は unreadable にする(設計書 §2.4)。
     private static func open(url: URL, mappedData: Data?, nestingDepth: Int,
-                             preferredEngine: ArchiveEngineKind,
                              factory: ArchiveEngineFactory,
                              password: String?) throws -> OpenedArchive {
         do {
             return try attemptOpen(
                 url: url, mappedData: mappedData, nestingDepth: nestingDepth,
-                kind: preferredEngine, factory: factory, password: password)
+                factory: factory, password: password)
         } catch {
             // 互換 API はキャンセルも nil にするため、診断へ記録する前に区別する。
             if error is CancellationError || Task.isCancelled { throw CancellationError() }
@@ -598,14 +590,13 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
 
     /// メモリ入力を開く。実ファイルを持たないため file 再試行はせず、暗号化祖先の平文を disk へ戻さない。
     private static func open(data: Data, name: String, nestingDepth: Int,
-                             preferredEngine: ArchiveEngineKind,
                              factory: ArchiveEngineFactory,
                              password: String?) throws -> OpenedArchive {
         let displayURL = URL(fileURLWithPath: name)
         do {
             return try attemptOpen(
                 data: data, nestingDepth: nestingDepth,
-                kind: preferredEngine, factory: factory, password: password)
+                factory: factory, password: password)
         } catch {
             if error is CancellationError || Task.isCancelled { throw CancellationError() }
             if SourceReadFailure.mustPropagate(error) { throw error }
@@ -620,14 +611,13 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
 
     private static func attemptOpen(
         url: URL, mappedData: Data?, nestingDepth: Int,
-        kind: ArchiveEngineKind, factory: ArchiveEngineFactory,
-        password: String?
+        factory: ArchiveEngineFactory, password: String?
     ) throws -> OpenedArchive {
         let archive: any ArchiveEngine
         let retainedData: Data?
         if let mappedData {
             do {
-                archive = try open(data: mappedData, kind: kind, factory: factory, password: password)
+                archive = try open(data: mappedData, factory: factory, password: password)
                 retainedData = mappedData
             } catch {
                 if error is CancellationError || Task.isCancelled { throw CancellationError() }
@@ -638,40 +628,38 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
                 let message = "\(url.path): \(String(describing: error))"
                 ArchiveEngineDiagnostics.recordRetry(message: message)
                 logger.info(
-                    "\(kind.displayName, privacy: .public) mmap open failed; retrying file once: \(message)")
-                archive = try open(file: url.path, kind: kind, factory: factory, password: password)
+                    "\(Self.engineKind.displayName, privacy: .public) mmap open failed; retrying file once: \(message)")
+                archive = try open(file: url.path, factory: factory, password: password)
                 retainedData = nil
             }
         } else {
-            archive = try open(file: url.path, kind: kind, factory: factory, password: password)
+            archive = try open(file: url.path, factory: factory, password: password)
             retainedData = nil
         }
-        let enumerated = try enumerateEntries(
-            archive, nestingDepth: nestingDepth, kind: kind)
+        let enumerated = try enumerateEntries(archive, nestingDepth: nestingDepth)
         return OpenedArchive(
-            archive: archive, kind: kind, sourceData: retainedData,
+            archive: archive, sourceData: retainedData,
             enumerated: enumerated)
     }
 
     private static func attemptOpen(
-        data: Data, nestingDepth: Int, kind: ArchiveEngineKind,
+        data: Data, nestingDepth: Int,
         factory: ArchiveEngineFactory, password: String?
     ) throws -> OpenedArchive {
-        let archive = try open(data: data, kind: kind, factory: factory, password: password)
-        let enumerated = try enumerateEntries(
-            archive, nestingDepth: nestingDepth, kind: kind)
+        let archive = try open(data: data, factory: factory, password: password)
+        let enumerated = try enumerateEntries(archive, nestingDepth: nestingDepth)
         return OpenedArchive(
-            archive: archive, kind: kind, sourceData: data,
+            archive: archive, sourceData: data,
             enumerated: enumerated)
     }
 
-    private static func open(file path: String, kind: ArchiveEngineKind,
+    private static func open(file path: String,
                              factory: ArchiveEngineFactory,
                              password: String?) throws
         -> any ArchiveEngine {
         do {
-            guard let archive = try factory.openFileWithPassword(kind, path, .primary, password) else {
-                throw EngineOpenError.returnedNil(kind, "file")
+            guard let archive = try factory.openFileWithPassword(path, .primary, password) else {
+                throw EngineOpenError.returnedNil("file")
             }
             return archive
         } catch let error as EngineOpenError {
@@ -679,17 +667,17 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         } catch {
             if SourceReadFailure.mustPropagate(error) || Self.isPasswordError(error)
                 || Self.preservesUnlockFailure(error, password: password) { throw error }
-            throw EngineOpenError.threw(kind, "file", String(describing: error))
+            throw EngineOpenError.threw("file", String(describing: error))
         }
     }
 
-    private static func open(data: Data, kind: ArchiveEngineKind,
+    private static func open(data: Data,
                              factory: ArchiveEngineFactory,
                              password: String?) throws
         -> any ArchiveEngine {
         do {
-            guard let archive = try factory.openDataWithPassword(kind, data, .primary, password) else {
-                throw EngineOpenError.returnedNil(kind, "data")
+            guard let archive = try factory.openDataWithPassword(data, .primary, password) else {
+                throw EngineOpenError.returnedNil("data")
             }
             return archive
         } catch let error as EngineOpenError {
@@ -697,7 +685,7 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         } catch {
             if SourceReadFailure.mustPropagate(error) || Self.isPasswordError(error)
                 || Self.preservesUnlockFailure(error, password: password) { throw error }
-            throw EngineOpenError.threw(kind, "data", String(describing: error))
+            throw EngineOpenError.threw("data", String(describing: error))
         }
     }
 
@@ -705,19 +693,18 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
     /// 旧実装(XADWrapper)同様、ディレクトリとサイズ 0 のエントリを除外し、
     /// 画像以外のファイルと macOS メタデータ(__MACOSX/、._*)も除外する。
     private static func enumerateEntries(
-        _ archive: any ArchiveEngine, nestingDepth: Int,
-        kind: ArchiveEngineKind
+        _ archive: any ArchiveEngine, nestingDepth: Int
     ) throws -> EnumeratedEntries {
         var images: [PageEntry] = []
         var candidates: [(index: Int32, path: String)] = []
         var comicInfo: Int32?
         let count = archive.numberOfEntries()
-        guard count >= 0 else { throw EngineOpenError.invalidEntryCount(kind, count) }
+        guard count >= 0 else { throw EngineOpenError.invalidEntryCount(count) }
         for index in 0..<count {
             guard let name = archive.name(ofEntry: index) else {
                 // 名前を取得できないエントリだけを除外し、残りのページを残す(設計書 §2.4)。
                 logger.warning(
-                    "\(kind.displayName, privacy: .public) skipped entry \(index) with no name")
+                    "\(Self.engineKind.displayName, privacy: .public) skipped entry \(index) with no name")
                 continue
             }
             // 空判定はサイズ申告がある場合だけ 64bit 値で行う。未知サイズを 0 と
@@ -862,7 +849,7 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
                 return try EPUBPublication(data: data, displayURL: url)
             },
             depth: nestingDepth, sensitive: contentIsSensitive || headerLocked || archive.isEncrypted(),
-            unlocker: unlocker, persistenceKey: persistenceKey, engine: preferredEngine,
+            unlocker: unlocker, persistenceKey: persistenceKey,
             factory: engineFactory, policy: retryPolicy, powerState: powerState, spoolPool: nestedSpoolPool,
             poolSizing: extractorPoolSizing, writeTemp: { candidate, data in
                 try await self.writeNestedTemp(candidate, data: data, root: root, availableCapacity: availableCapacity)
@@ -951,7 +938,6 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         let sensitive: Bool
         let unlocker: NestedUnlocker
         let persistenceKey: PasswordVault.Key
-        let engine: ArchiveEngineKind
         let factory: ArchiveEngineFactory
         let policy: AssemblyRetryPolicy
         let powerState: any PowerStateProviding
@@ -998,7 +984,6 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         let unlocker = context.unlocker
         let persistenceKey = context.persistenceKey
         let nestingDepth = context.depth
-        let preferredEngine = context.engine
         let engineFactory = context.factory
         let retryPolicy = context.policy
         let powerState = context.powerState
@@ -1066,7 +1051,7 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
             let nested = try ArchiveSource(
                 data: data, name: candidate.path, nestingDepth: nestingDepth + 1,
                 unlocker: unlocker, persistenceKey: childKey, sensitive: true, memberOccurrences: occurrences,
-                preferredEngine: preferredEngine, engineFactory: engineFactory, retryPolicy: retryPolicy, powerState: powerState,
+                engineFactory: engineFactory, retryPolicy: retryPolicy, powerState: powerState,
                 nestedSpoolPool: context.spoolPool, extractorPoolSizing: extractorPoolSizing)
             child = nested
         } else {
@@ -1075,7 +1060,7 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
                 child = try ArchiveSource(
                     url: fileURL, nestingDepth: nestingDepth + 1,
                     unlocker: unlocker, persistenceKey: childKey, sensitive: sensitive, memberOccurrences: occurrences,
-                    preferredEngine: preferredEngine, engineFactory: engineFactory, retryPolicy: retryPolicy, powerState: powerState,
+                    engineFactory: engineFactory, retryPolicy: retryPolicy, powerState: powerState,
                     nestedSpoolPool: context.spoolPool, extractorPoolSizing: extractorPoolSizing)
             } catch {
                 try? FileManager.default.removeItem(at: fileURL)
@@ -1416,11 +1401,11 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
                         expectedEntryCount: expected)
                 } else if let sourceData {
                     grown = try ArchiveEntryExtractor(data: sourceData, password: password,
-                        expectedEntryCount: expected, engineKind: archiveEngineKind,
+                        expectedEntryCount: expected,
                         factory: engineFactory, poolSize: poolSize)
                 } else {
                     grown = try ArchiveEntryExtractor(url: url, password: password,
-                        expectedEntryCount: expected, engineKind: archiveEngineKind,
+                        expectedEntryCount: expected,
                         factory: engineFactory, poolSize: poolSize)
                 }
                 extractors.append(grown)
@@ -1598,13 +1583,11 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
                 if hasSyntheticURL, let data = sourceData {
                     opened = try Self.open(
                         data: data, name: url.path, nestingDepth: nestingDepth,
-                        preferredEngine: preferredEngine, factory: engineFactory,
-                        password: password)
+                        factory: engineFactory, password: password)
                 } else {
                     opened = try Self.open(
                         url: url, mappedData: sourceData, nestingDepth: nestingDepth,
-                        preferredEngine: preferredEngine, factory: engineFactory,
-                        password: password)
+                        factory: engineFactory, password: password)
                 }
             } catch {
                 return PasswordCheck.classifyProbeFailure(error)
@@ -2333,9 +2316,9 @@ actor ArchiveEntryExtractor {
     /// 差し替えられていた場合に、一覧と食い違う内容を展開しないための検証
     /// (エントリ数が同じ差し替えまでは検出しない割り切り。PDF 側と同じ)
     init(url: URL, password: String?, expectedEntryCount: Int32,
-         engineKind: ArchiveEngineKind, factory: ArchiveEngineFactory, poolSize: Int) throws {
+         factory: ArchiveEngineFactory, poolSize: Int) throws {
         guard let archive = try factory.openFileWithPassword(
-            engineKind, url.path, .extractor(poolSize: poolSize), password) else {
+            url.path, .extractor(poolSize: poolSize), password) else {
             throw KaitoError.malformed("extractor open failed")
         }
         if let password { archive.setPassword(password) }
@@ -2347,9 +2330,9 @@ actor ArchiveEntryExtractor {
 
     /// メモリ背景版。平文を disk に置かず、共有 NSData から独立した係を作る。
     init(data: Data, password: String?, expectedEntryCount: Int32,
-         engineKind: ArchiveEngineKind, factory: ArchiveEngineFactory, poolSize: Int) throws {
+         factory: ArchiveEngineFactory, poolSize: Int) throws {
         guard let archive = try factory.openDataWithPassword(
-            engineKind, data, .extractor(poolSize: poolSize), password) else {
+            data, .extractor(poolSize: poolSize), password) else {
             throw KaitoError.malformed("extractor open failed")
         }
         if let password { archive.setPassword(password) }

@@ -371,7 +371,7 @@ final class NestedArchiveSourceTests: XCTestCase {
         // 書庫の暗号化フラグだけでも封印する。保存済み・先行設定済みパスワードでも平文にしない(設計書 §5)。
         for setPassword in [false, true] {
             let probe = SpoolEngineProbe(encrypted: true)
-            let factory = ArchiveEngineFactory(openFile: { _, _, _ in nil }, openData: { _, _, _ in
+            let factory = ArchiveEngineFactory(openFile: { _, _ in nil }, openData: { _, _ in
                 SpoolTestArchiveEngine(groups: [0, 0], probe: probe)
             })
             let source = try ArchiveSource(data: Data([0]), name: "sealed.7z", nestingDepth: 0,

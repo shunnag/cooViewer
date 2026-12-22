@@ -157,8 +157,8 @@ final class ArchiveDecodedStateCacheTests: XCTestCase {
     func testBudgetStoppedSpoolWorkerIsReleasedByIdleBookLimit() async throws {
         let probe = SpoolEngineProbe()
         let factory = ArchiveEngineFactory(
-            openFile: { _, _, _ in SpoolTestArchiveEngine(groups: [0, 0, 0, 0], probe: probe) },
-            openData: { _, _, _ in SpoolTestArchiveEngine(groups: [0, 0, 0, 0], probe: probe) })
+            openFile: { _, _ in SpoolTestArchiveEngine(groups: [0, 0, 0, 0], probe: probe) },
+            openData: { _, _ in SpoolTestArchiveEngine(groups: [0, 0, 0, 0], probe: probe) })
         let source = try ArchiveSource(data: Data([0]), name: "budget.7z", nestingDepth: 0,
                                        unlocker: NestedUnlocker(), persistenceKey: .file(path: "/budget.7z"),
                                        sensitive: false, engineFactory: factory)

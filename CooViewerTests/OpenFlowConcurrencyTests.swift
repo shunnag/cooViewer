@@ -107,7 +107,7 @@ final class OpenFlowConcurrencyTests: XCTestCase {
         let missingURL = URL(fileURLWithPath: CanonicalPath.normalize(
             url.appendingPathExtension("missing").path), isDirectory: false)
         let controller = ReaderWindowController(window: nil, history: history)
-        controller.preparedNextBook = (url.path, source, controller.settings.effectiveArchiveEngine)
+        controller.preparedNextBook = (url.path, source)
         let opening = controller.openBook(at: url, atPage: 1)
         await fulfillment(of: [source.paused], timeout: 2)
         XCTAssertNil(controller.book, "保護状態の準備中は新しい本を現在の本にしない")
@@ -193,8 +193,7 @@ final class OpenFlowConcurrencyTests: XCTestCase {
 
     private func makeController(source: OpeningBookSource) -> ReaderWindowController {
         let controller = ReaderWindowController(window: nil)
-        controller.preparedNextBook = (
-            source.url.path, source, controller.settings.effectiveArchiveEngine)
+        controller.preparedNextBook = (source.url.path, source)
         return controller
     }
 }

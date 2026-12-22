@@ -5,9 +5,6 @@ import os
 /// 書庫の読み込みと展開を actor 内へ閉じ込める最小境界(設計書 §2.4)。
 /// 非スレッド安全な実体は `ArchiveSource` または展開係の actor が一つずつ所有する。
 protocol ArchiveEngine: AnyObject {
-    init?(file path: String, role: ArchiveReaderRole)
-    init?(data: Data, role: ArchiveReaderRole)
-
     func numberOfEntries() -> Int32
     func name(ofEntry index: Int32) -> String?
     func contents(ofEntry index: Int32) -> Data?
@@ -28,9 +25,6 @@ protocol ArchiveEngine: AnyObject {
     /// 展開係の実行予算で複製する。呼出しは主書庫を所有する actor 内に限る(設計書 §5、§7.3)。
     func reopened(role: ArchiveReaderRole) throws -> sending (any ArchiveEngine)?
     func discardDecodedState()
-
-    static var defaultZipLazyLocalHeaders: Bool { get }
-    static func setDefaultZipLazyLocalHeaders(_ enabled: Bool)
 }
 
 extension ArchiveEngine {
@@ -217,7 +211,7 @@ final class KaitoKitEngine: ArchiveEngine {
         try self.init(input: .data(data), options: options)
     }
 
-    /// 生成窓口は errno を保持する。protocol の旧 failable init は偽エンジン向けに残す。
+    /// 生成窓口は errno を保持する。理由を捨てて nil にする下の init? は、成否だけを見るテスト向けに残す。
     static func open(file path: String, role: ArchiveReaderRole, password: String? = nil,
                      bookResources: ArchiveBookResources? = nil) throws -> KaitoKitEngine {
         var opts = Self.options(role: role)
@@ -379,7 +373,7 @@ final class KaitoKitEngine: ArchiveEngine {
         executionOptions.password = options.password
         // 設計書 §5 の展開係予算と open 時点の電力・入力遅延方針を適用する。
         // lazyLocalHeaders や rar5QuickOpenPolicy も設定変更で異なり得るが、reopen は変更を許さない。
-        // その場合は例外を呼出し側で受け、従来の openFile / openData へ戻す(設計書 §7.5)。
+        // その場合は例外を呼出し側で受け、ArchiveEngineFactory の生成窓口へ戻す(設計書 §7.5)。
         let reopened = try reader.reopen(options: executionOptions)
         return KaitoKitEngine(reader: reopened, input: input, options: executionOptions)
     }
@@ -410,32 +404,17 @@ struct ArchiveBookResources: Sendable {
 /// KaitoKit の生成窓口。テストでは open 失敗や列挙失敗を注入できる。
 /// クロージャは不変で、生成した非スレッド安全な実体を呼び出し側 actor が所有する。
 struct ArchiveEngineFactory: Sendable {
-    typealias FileOpener = @Sendable (ArchiveEngineKind, String, ArchiveReaderRole) throws
+    typealias PasswordFileOpener = @Sendable (String, ArchiveReaderRole, String?) throws
         -> (any ArchiveEngine)?
-    typealias DataOpener = @Sendable (ArchiveEngineKind, Data, ArchiveReaderRole) throws
-        -> (any ArchiveEngine)?
-    typealias PasswordFileOpener = @Sendable (ArchiveEngineKind, String, ArchiveReaderRole, String?) throws
-        -> (any ArchiveEngine)?
-    typealias PasswordDataOpener = @Sendable (ArchiveEngineKind, Data, ArchiveReaderRole, String?) throws
+    typealias PasswordDataOpener = @Sendable (Data, ArchiveReaderRole, String?) throws
         -> (any ArchiveEngine)?
 
     private(set) var bookResources: ArchiveBookResources?
-    let openFile: FileOpener
-    let openData: DataOpener
     let openFileWithPassword: PasswordFileOpener
     let openDataWithPassword: PasswordDataOpener
 
-    init(openFile: @escaping FileOpener, openData: @escaping DataOpener) {
-        self.openFile = openFile
-        self.openData = openData
-        self.openFileWithPassword = { kind, path, role, _ in try openFile(kind, path, role) }
-        self.openDataWithPassword = { kind, data, role, _ in try openData(kind, data, role) }
-    }
-
     init(openFileWithPassword: @escaping PasswordFileOpener,
          openDataWithPassword: @escaping PasswordDataOpener) {
-        self.openFile = { kind, path, role in try openFileWithPassword(kind, path, role, nil) }
-        self.openData = { kind, data, role in try openDataWithPassword(kind, data, role, nil) }
         self.openFileWithPassword = openFileWithPassword
         self.openDataWithPassword = openDataWithPassword
     }
@@ -459,17 +438,11 @@ struct ArchiveEngineFactory: Sendable {
 
     private init(bookResources: ArchiveBookResources?) {
         self.init(
-            openFileWithPassword: { kind, path, role, password in
-                switch kind {
-                case .kaitokit:
-                    try KaitoKitEngine.open(file: path, role: role, password: password, bookResources: bookResources)
-                }
+            openFileWithPassword: { path, role, password in
+                try KaitoKitEngine.open(file: path, role: role, password: password, bookResources: bookResources)
             },
-            openDataWithPassword: { kind, data, role, password in
-                switch kind {
-                case .kaitokit:
-                    try KaitoKitEngine.open(data: data, role: role, password: password, bookResources: bookResources)
-                }
+            openDataWithPassword: { data, role, password in
+                try KaitoKitEngine.open(data: data, role: role, password: password, bookResources: bookResources)
             }
         )
         self.bookResources = bookResources

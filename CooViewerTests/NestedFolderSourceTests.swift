@@ -201,9 +201,9 @@ final class NestedFolderSourceTests: XCTestCase {
         for name in ["a.zip", "b.zip", "solid.7z"] {
             try Data().write(to: tempDir.appendingPathComponent(name))
         }
-        let factory = ArchiveEngineFactory(openFile: { _, path, _ in
+        let factory = ArchiveEngineFactory(openFile: { path, _ in
             WindowQueryArchiveEngine(serial: path.hasSuffix("solid.7z"))
-        }, openData: { _, _, _ in nil })
+        }, openData: { _, _ in nil })
         let source: any BookSource = NestedFolderSource(
             folder: try FolderSource(url: tempDir, readSubFolders: false),
             engineFactory: factory, retryPolicy: .immediate)
@@ -484,8 +484,6 @@ private final class ProgressCollector: @unchecked Sendable {
 private final class WindowQueryArchiveEngine: ArchiveEngine {
     private let serial: Bool
     init(serial: Bool) { self.serial = serial }
-    init?(file path: String, role: ArchiveReaderRole) { return nil }
-    init?(data: Data, role: ArchiveReaderRole) { return nil }
     func numberOfEntries() -> Int32 { 2 }
     func name(ofEntry index: Int32) -> String? { "page-\(index).avifs" }
     func contents(ofEntry index: Int32) -> Data? { nil }
@@ -496,6 +494,4 @@ private final class WindowQueryArchiveEngine: ArchiveEngine {
     func isEncrypted() -> Bool { false }
     func setPassword(_ password: String) {}
     func solidGroup(ofEntry index: Int32) -> Int32 { serial ? 0 : -1 }
-    static var defaultZipLazyLocalHeaders: Bool { true }
-    static func setDefaultZipLazyLocalHeaders(_ enabled: Bool) {}
 }

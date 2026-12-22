@@ -185,13 +185,12 @@ final class ReaderWindowController: NSWindowController {
         let readSubFolders: Bool
         let passwordProvider: NestedPasswordProvider?
         let publication: EPUBPublication?
-        let engine: ArchiveEngineKind
         let unlocker: NestedUnlocker?
     }
     var openSourceFactory: (SourceRequest) async throws -> any BookSource = { request in
         try await BookSourceFactory.make(for: request.url, readSubFolders: request.readSubFolders,
             nestedPasswordProvider: request.passwordProvider, preparsedEPUB: request.publication,
-            archiveEngine: request.engine, unlocker: request.unlocker)
+            unlocker: request.unlocker)
     }
 
     /// オープン進捗 HUD(大書庫入りフォルダの統合など、開くのに時間が
@@ -295,11 +294,7 @@ final class ReaderWindowController: NSWindowController {
     var bookmarkEditorWindow: NSWindow?
 
     /// 事前準備済みの「次の本」(巻末接近時にバックグラウンドでスプール開始)。
-    /// 書庫エンジンの設定変更後に旧エンジンの準備結果を再利用しないよう、
-    /// 生成時の選択もキャッシュ同一性へ含める(設計書 §2.4)。
-    var preparedNextBook: (
-        path: String, source: any BookSource, archiveEngine: ArchiveEngineKind
-    )?
+    var preparedNextBook: (path: String, source: any BookSource)?
     /// 次の EPUB は展開せず publication の解析だけ先行する
     /// （cooViewer-oxr.45、設計書 §2.4）。
     private(set) var backgroundPreparationTask: Task<Void, Never>?
@@ -1492,9 +1487,6 @@ final class ReaderWindowController: NSWindowController {
                                  name: bookURL.lastPathComponent)
         }
 
-        // オープン途中の設定変更で親とネスト子の選択が混ざらないよう、
-        // この一回の要求に使う値を固定する(設計書 §2.4)。
-        let requestedArchiveEngine = settings.effectiveArchiveEngine
         let canonical = await canonicalBookPath(bookURL)
         guard generation == openGeneration, !Task.isCancelled else { return }
         if let retrying, book !== retrying.placeholder { return }
@@ -1506,7 +1498,7 @@ final class ReaderWindowController: NSWindowController {
         func makeSource(unlocker: NestedUnlocker? = nil) async throws -> any BookSource {
             try await openSourceFactory(SourceRequest(url: bookURL, readSubFolders: settings.readSubFolder,
                 passwordProvider: nestedPasswordProvider(), publication: preparsedEPUB,
-                engine: requestedArchiveEngine, unlocker: unlocker))
+                unlocker: unlocker))
         }
         do {
             let source: any BookSource
@@ -1549,8 +1541,7 @@ final class ReaderWindowController: NSWindowController {
                 source = context.source
                 returningToCollection = true
             } else if let prepared = preparedNextBook,
-                      prepared.path == bookURL.path,
-                      prepared.archiveEngine == requestedArchiveEngine {
+                      prepared.path == bookURL.path {
                 preparedNextBook = nil
                 if await prepared.source.hasSkippedLockedContent() {
                     // バックグラウンド準備(パスワード UI なし)がロック済みの
@@ -1570,9 +1561,8 @@ final class ReaderWindowController: NSWindowController {
                 // データを抱えたまま居座るリーク。監査 #11)。同フォルダ内なら
                 // 巻末で maybePrepareNextBook が置換するので保持のままでよい
                 if let prepared = preparedNextBook,
-                   prepared.archiveEngine != requestedArchiveEngine
-                    || URL(fileURLWithPath: prepared.path).deletingLastPathComponent().path
-                        != bookURL.deletingLastPathComponent().path {
+                   URL(fileURLWithPath: prepared.path).deletingLastPathComponent().path
+                    != bookURL.deletingLastPathComponent().path {
                     preparedNextBook = nil
                 }
                 source = try await makeSource(unlocker: (matchingRetry?.source as? NestedFolderSource)?.unlocker)

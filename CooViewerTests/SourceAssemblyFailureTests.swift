@@ -8,8 +8,8 @@ final class SourceAssemblyFailureTests: XCTestCase {
     func testSpoolingAcrossBooksHasBoundedConcurrencyAndReleasesDecoders() async throws {
         let root = try directory()
         let activity = OSAllocatedUnfairLock(initialState: (active: 0, peak: 0, reads: 0, discarded: 0))
-        let factory = ArchiveEngineFactory(openFile: { kind, path, role in
-            guard let engine = try ArchiveEngineFactory.live.openFile(kind, path, role) else { return nil }
+        let factory = ArchiveEngineFactory(openFile: { path, role in
+            guard let engine = try ArchiveEngineFactory.live.openFile(path, role) else { return nil }
             return SpoolActivityEngine(engine: engine, read: {
                 activity.withLock { state in
                     state.active += 1
@@ -19,7 +19,7 @@ final class SourceAssemblyFailureTests: XCTestCase {
                 Thread.sleep(forTimeInterval: 0.03)
                 activity.withLock { $0.active -= 1 }
             }, discard: { activity.withLock { $0.discarded += 1 } })
-        }, openData: { _, _, _ in nil })
+        }, openData: { _, _ in nil })
         var sources: [ArchiveSource] = []
         for index in 0..<12 {
             let url = root.appendingPathComponent("book-\(index).zip")
@@ -69,14 +69,14 @@ final class SourceAssemblyFailureTests: XCTestCase {
 
     private func failingOnce(suffix: String) -> ArchiveEngineFactory {
         let failed = OSAllocatedUnfairLock(initialState: false)
-        return ArchiveEngineFactory(openFile: { kind, path, role in
+        return ArchiveEngineFactory(openFile: { path, role in
             if path.hasSuffix(suffix), failed.withLock({ value in
                 if value { return false }
                 value = true
                 return true
             }) { throw KaitoError.io(EMFILE) }
-            return try ArchiveEngineFactory.live.openFile(kind, path, role)
-        }, openData: { _, _, _ in nil })
+            return try ArchiveEngineFactory.live.openFile(path, role)
+        }, openData: { _, _ in nil })
     }
 
     func testFolderIOFailureDoesNotBecomePermanentMissingChild() async throws {
@@ -119,8 +119,6 @@ private final class SpoolActivityEngine: ArchiveEngine {
     init(engine: any ArchiveEngine, read: @escaping () -> Void, discard: @escaping () -> Void) {
         self.engine = engine; self.read = read; self.discard = discard
     }
-    init?(file path: String, role: ArchiveReaderRole) { return nil }
-    init?(data: Data, role: ArchiveReaderRole) { return nil }
     func contents(ofEntry index: Int32) -> Data? { read(); return engine.contents(ofEntry: index) }
     func numberOfEntries() -> Int32 { engine.numberOfEntries() }
     func name(ofEntry index: Int32) -> String? { engine.name(ofEntry: index) }
@@ -132,6 +130,4 @@ private final class SpoolActivityEngine: ArchiveEngine {
     func setPassword(_ password: String) { engine.setPassword(password) }
     func solidGroup(ofEntry index: Int32) -> Int32 { engine.solidGroup(ofEntry: index) }
     func discardDecodedState() { discard(); engine.discardDecodedState() }
-    static var defaultZipLazyLocalHeaders: Bool { KaitoKitEngine.defaultZipLazyLocalHeaders }
-    static func setDefaultZipLazyLocalHeaders(_ enabled: Bool) { KaitoKitEngine.setDefaultZipLazyLocalHeaders(enabled) }
 }

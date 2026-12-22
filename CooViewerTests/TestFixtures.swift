@@ -10,14 +10,31 @@ extension ArchiveSource {
     /// アプリ本体では persistenceKey を必須にして一時パス由来のキー混入を
     /// コンパイル時に防いでいるため、省略形はテストにのみ置く
     init(url: URL, nestingDepth: Int = 0, unlocker: NestedUnlocker? = nil,
-         preferredEngine: ArchiveEngineKind = .kaitokit,
          engineFactory: ArchiveEngineFactory = .live,
          retryPolicy: AssemblyRetryPolicy = .immediate,
          powerState: any PowerStateProviding = FixedPowerState(isLowPowerModeEnabled: false)) throws {
         try self.init(url: url, nestingDepth: nestingDepth, unlocker: unlocker,
                       persistenceKey: .file(path: url.path),
-                      preferredEngine: preferredEngine, engineFactory: engineFactory,
+                      engineFactory: engineFactory,
                       retryPolicy: retryPolicy, powerState: powerState)
+    }
+}
+
+extension ArchiveEngineFactory {
+    /// テスト用の省略形: パスワードに関心のない偽の生成窓口を注入する(渡された値は無視する)。
+    /// アプリ本体はヘッダ暗号化書庫のため常にパスワード付きの窓口を使う(cooViewer-p2r1)
+    init(openFile: @escaping @Sendable (String, ArchiveReaderRole) throws -> (any ArchiveEngine)?,
+         openData: @escaping @Sendable (Data, ArchiveReaderRole) throws -> (any ArchiveEngine)?) {
+        self.init(openFileWithPassword: { path, role, _ in try openFile(path, role) },
+                  openDataWithPassword: { data, role, _ in try openData(data, role) })
+    }
+
+    func openFile(_ path: String, _ role: ArchiveReaderRole) throws -> (any ArchiveEngine)? {
+        try openFileWithPassword(path, role, nil)
+    }
+
+    func openData(_ data: Data, _ role: ArchiveReaderRole) throws -> (any ArchiveEngine)? {
+        try openDataWithPassword(data, role, nil)
     }
 }
 

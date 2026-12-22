@@ -74,7 +74,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         SettingsStore.shared.registerDefaults()
         SettingsStore.shared.applyArchiveParserSettings()
         SettingsStore.shared.applyPowerPolicy()
-        applyArchiveEngineArgumentOverride()
+        checkArchiveEngineArgument()
         // 旧形式の本の状態(BookSettings/RecentItems/LastPages)を v2 へ
         // 一括インポート(初回のみ。旧キーは 1.x 用に凍結保持)
         BookHistoryStore.shared.migrateLegacyDataIfNeeded()
@@ -692,19 +692,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         try? PrintAppearanceStatsReport.json(report).write(to: URL(fileURLWithPath: path))
     }
 
-    /// 互換用の CLI 指定を UserDefaults へ保存せず、このプロセスで今後開く本だけに
-    /// 適用する。起動時の文書イベントより先に固定する(設計書 §2.4)。
-    private func applyArchiveEngineArgumentOverride() {
+    /// 互換用の `--engine` を受理し、未知の名前だけ警告する(設計書 §2.4)。実装は KaitoKit のみなので
+    /// 選択には影響せず、UserDefaults へも保存しない。
+    private func checkArchiveEngineArgument() {
         let arguments = CommandLine.arguments
         guard let index = arguments.firstIndex(of: "--engine"),
               index + 1 < arguments.count else { return }
         let name = arguments[index + 1]
-        guard let engine = ArchiveEngineKind(rawValue: name) else {
+        if ArchiveEngineKind(rawValue: name) == nil {
             Logger(subsystem: "jp.coo.cooViewer", category: "ArchiveEngine").warning(
                 "Ignoring unsupported archive engine: \(name, privacy: .public); this version uses KaitoKit only")
-            return
         }
-        SettingsStore.shared.overrideArchiveEngineForCurrentRun(engine)
     }
 
     /// draw(_:) ベースのビュー(SwiftUI シート等)は cacheDisplay で撮る

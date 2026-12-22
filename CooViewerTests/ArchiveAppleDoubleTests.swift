@@ -42,11 +42,11 @@ final class ArchiveAppleDoubleTests: XCTestCase {
     }
 
     private static var mergedFactory: ArchiveEngineFactory {
-        ArchiveEngineFactory(openFile: { _, path, role in
+        ArchiveEngineFactory(openFile: { path, role in
             var options = KaitoKitEngine.options(role: role)
             options.appleDoublePolicy = .merge
             return try KaitoKitEngine(file: path, options: options)
-        }, openData: { _, data, role in
+        }, openData: { data, role in
             var options = KaitoKitEngine.options(role: role)
             options.appleDoublePolicy = .merge
             return try KaitoKitEngine(data: data, options: options)

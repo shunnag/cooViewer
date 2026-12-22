@@ -110,10 +110,10 @@ final class OpenFailureControllerTests: XCTestCase {
         var policy = AssemblyRetryPolicy.immediate
         policy.sleep = { try await clock.sleep($0) }
         policy.reachabilityProbe = { _ in true }
-        let engineFactory = ArchiveEngineFactory(openFile: { kind, path, role in
+        let engineFactory = ArchiveEngineFactory(openFile: { path, role in
             if path.hasSuffix("/missing.zip") { throw CocoaError(.fileReadNoSuchFile) }
-            return try ArchiveEngineFactory.live.openFile(kind, path, role)
-        }, openData: { _, _, _ in nil })
+            return try ArchiveEngineFactory.live.openFile(path, role)
+        }, openData: { _, _ in nil })
         let original = NestedFolderSource(folder: try FolderSource(url: folderURL, readSubFolders: false),
             unlocker: unlocker, engineFactory: engineFactory, retryPolicy: policy)
         var factoryCalls = 0

@@ -47,10 +47,10 @@ final class CollectionSpoolWindowTests: XCTestCase {
             context.endPDFPage()
             context.closePDF()
         }
-        let factory = ArchiveEngineFactory(openFile: { _, path, _ in
+        let factory = ArchiveEngineFactory(openFile: { path, _ in
             let child = Int((path as NSString).lastPathComponent.prefix(3))!
             return SpoolTestArchiveEngine(groups: Array(repeating: 0, count: pagesPerChild), probe: probes[child])
-        }, openData: { _, _, _ in nil })
+        }, openData: { _, _ in nil })
         let source = NestedFolderSource(folder: try FolderSource(url: root, readSubFolders: false), engineFactory: factory)
         await source.configureSpooling(sizeLimit: 4 << 20)
         if applyProfile { await source.applyMediaProfile(MediaProfile(mediaClass: .network, spoolOverride: true)) }

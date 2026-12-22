@@ -23,8 +23,8 @@ final class ArchiveEngineTests: XCTestCase {
 
         let file = try bundledFixture("solid", "7z")
         let data = try Data(contentsOf: file)
-        let first = try XCTUnwrap(ordinary.openFile(.kaitokit, file.path, .primary))
-        let inner = try XCTUnwrap(protected.openData(.kaitokit, data, .primary))
+        let first = try XCTUnwrap(ordinary.openFile(file.path, .primary))
+        let inner = try XCTUnwrap(protected.openData(data, .primary))
         let worker = try XCTUnwrap(inner.reopened(role: .extractor(poolSize: 2)))
         let last = first.numberOfEntries() - 1
         XCTAssertGreaterThan(last, 0)
@@ -46,9 +46,6 @@ final class ArchiveEngineTests: XCTestCase {
 
     /// 列挙開始時に不正な件数を返し、KaitoKit 側の列挙失敗を再現する。
     private final class EnumerationFailureEngine: ArchiveEngine {
-        init?(file path: String, role: ArchiveReaderRole) {}
-        init?(data: Data, role: ArchiveReaderRole) {}
-
         func numberOfEntries() -> Int32 { -1 }
         func name(ofEntry index: Int32) -> String? { nil }
         func contents(ofEntry index: Int32) -> Data? { nil }
@@ -59,16 +56,11 @@ final class ArchiveEngineTests: XCTestCase {
         func isEncrypted() -> Bool { false }
         func setPassword(_ password: String) {}
         func solidGroup(ofEntry index: Int32) -> Int32 { -1 }
-
-        static var defaultZipLazyLocalHeaders: Bool { true }
-        static func setDefaultZipLazyLocalHeaders(_ enabled: Bool) {}
     }
 
     /// 契約上の名前欠落を再現し、後続の正規ページまで列挙する。
     private final class MissingNameEngine: ArchiveEngine {
         init() {}
-        init?(file path: String, role: ArchiveReaderRole) {}
-        init?(data: Data, role: ArchiveReaderRole) {}
         func numberOfEntries() -> Int32 { 3 }
         func name(ofEntry index: Int32) -> String? { index == 1 ? nil : "page-\(index).avifs" }
         func contents(ofEntry index: Int32) -> Data? { TestFixtures.pngData(width: 2, height: 3) }
@@ -79,8 +71,6 @@ final class ArchiveEngineTests: XCTestCase {
         func isEncrypted() -> Bool { false }
         func setPassword(_ password: String) {}
         func solidGroup(ofEntry index: Int32) -> Int32 { -1 }
-        static var defaultZipLazyLocalHeaders: Bool { true }
-        static func setDefaultZipLazyLocalHeaders(_ enabled: Bool) {}
     }
 
     private var tempDir: URL!
@@ -314,13 +304,13 @@ final class ArchiveEngineTests: XCTestCase {
         try XCTSkipUnless(ArchiveSource.shouldMemoryMap(url: fixture), "mmap 対象のローカルボリュームが必要")
         let routes = OSAllocatedUnfairLock(initialState: [String]())
         let factory = ArchiveEngineFactory(
-            openFile: { _, path, role in
+            openFile: { _, _ in
                 routes.withLock { $0.append("file") }
-                return EnumerationFailureEngine(file: path, role: role)
+                return EnumerationFailureEngine()
             },
-            openData: { _, data, role in
+            openData: { _, _ in
                 routes.withLock { $0.append("data") }
-                return EnumerationFailureEngine(data: data, role: role)
+                return EnumerationFailureEngine()
             })
         XCTAssertThrowsError(try ArchiveSource(url: fixture, engineFactory: factory)) { error in
             self.assertUnreadable(error, url: fixture)
@@ -344,8 +334,8 @@ final class ArchiveEngineTests: XCTestCase {
     func testMissingEntryNameKeepsRemainingPages() async throws {
         let fixture = try makeCBZFixture()
         let factory = ArchiveEngineFactory(
-            openFile: { _, _, role in MissingNameEngine() },
-            openData: { _, _, role in MissingNameEngine() })
+            openFile: { _, role in MissingNameEngine() },
+            openData: { _, role in MissingNameEngine() })
         let sources = [
             try ArchiveSource(url: fixture, engineFactory: factory),
             try ArchiveSource(
@@ -369,12 +359,12 @@ final class ArchiveEngineTests: XCTestCase {
         let fixture = tempDir.appendingPathComponent("failed.rar")
         let routes = OSAllocatedUnfairLock(initialState: [String]())
         let factory = ArchiveEngineFactory(
-            openFile: { _, _, role in
+            openFile: { _, role in
                 routes.withLock { $0.append("file") }
                 if throwsOnOpen { throw StubOpenError.rejected }
                 return nil
             },
-            openData: { _, _, role in
+            openData: { _, role in
                 routes.withLock { $0.append("data") }
                 if throwsOnOpen { throw StubOpenError.rejected }
                 return nil
@@ -417,18 +407,18 @@ final class ArchiveEngineTests: XCTestCase {
             ArchiveEngineDiagnostics.resetForTesting()
             let routes = OSAllocatedUnfairLock(initialState: [String]())
             let factory = ArchiveEngineFactory(
-                openFile: { _, _, role in
+                openFile: { _, role in
                     routes.withLock { $0.append("file") }
                     if throwsOnOpen { throw StubOpenError.rejected }
                     return nil
                 },
-                openData: { _, _, role in
+                openData: { _, role in
                     routes.withLock { $0.append("data") }
                     if throwsOnOpen { throw StubOpenError.rejected }
                     return nil
                 })
             XCTAssertThrowsError(try ArchiveSource(
-                url: fixture, preferredEngine: .kaitokit, engineFactory: factory)) { error in
+                url: fixture, engineFactory: factory)) { error in
                 guard case BookSourceError.unreadable(let url) = error else {
                     return XCTFail("unreadable が必要: \(error)")
                 }
@@ -439,60 +429,44 @@ final class ArchiveEngineTests: XCTestCase {
         }
     }
 
-    private func supportsExtractorReopen(_ kind: ArchiveEngineKind) -> Bool {
-        switch kind {
-        case .kaitokit: true
-        }
-    }
-
     private func assertMappedOpenRetriesFile(throwsOnData: Bool) async throws {
         // 入口の再試行を単独で検証するため、型データベース不要の画像拡張子を使う。
         // 内容は PNG のままで、デコーダはマジックから形式を判別する。
         let fixture = try makeCBZFixture(imageExtension: "avifs")
         try XCTSkipUnless(ArchiveSource.shouldMemoryMap(url: fixture), "mmap 対象のローカルボリュームが必要")
-        for kind in ArchiveEngineKind.allCases {
-            ArchiveEngineDiagnostics.resetForTesting()
-            let supportsReopen = supportsExtractorReopen(kind)
-            let reopenProbe = ReopenProbe()
-            let routes = OSAllocatedUnfairLock(initialState: [String]())
-            let factory = ArchiveEngineFactory(
-                openFile: { actualKind, path, role in
-                    XCTAssertEqual(actualKind, kind)
-                    routes.withLock { $0.append("file") }
-                    guard let engine = try ArchiveEngineFactory.live.openFile(actualKind, path, role) else { return nil }
-                    return ReopenRecordingEngine(engine: engine, probe: reopenProbe, role: role)
-                },
-                openData: { actualKind, _, role in
-                    XCTAssertEqual(actualKind, kind)
-                    routes.withLock { $0.append("data") }
-                    if throwsOnData { throw StubOpenError.rejected }
-                    return nil
-                })
-            let source = try ArchiveSource(
-                url: fixture, preferredEngine: kind, engineFactory: factory)
-            XCTAssertEqual(source.archiveEngineKind, kind)
-            let entries = try await source.entries()
-            XCTAssertEqual(entries.count, 2)
-            let isMemoryMapped = await source.isMemoryMapped
-            XCTAssertFalse(isMemoryMapped, "file 再試行後は sourceData を保持しない")
-            XCTAssertEqual(routes.withLock { $0 }, ["data", "file"])
-            let diagnostics = ArchiveEngineDiagnostics.snapshot()
-            XCTAssertEqual(diagnostics.mmapRetryCount, 1)
-            XCTAssertTrue(diagnostics.lastError?.contains(kind.displayName) == true)
+        ArchiveEngineDiagnostics.resetForTesting()
+        let reopenProbe = ReopenProbe()
+        let routes = OSAllocatedUnfairLock(initialState: [String]())
+        let factory = ArchiveEngineFactory(
+            openFile: { path, role in
+                routes.withLock { $0.append("file") }
+                guard let engine = try ArchiveEngineFactory.live.openFile(path, role) else { return nil }
+                return ReopenRecordingEngine(engine: engine, probe: reopenProbe, role: role)
+            },
+            openData: { _, _ in
+                routes.withLock { $0.append("data") }
+                if throwsOnData { throw StubOpenError.rejected }
+                return nil
+            })
+        let source = try ArchiveSource(url: fixture, engineFactory: factory)
+        XCTAssertEqual(source.archiveEngineKind, .kaitokit)
+        let entries = try await source.entries()
+        XCTAssertEqual(entries.count, 2)
+        let isMemoryMapped = await source.isMemoryMapped
+        XCTAssertFalse(isMemoryMapped, "file 再試行後は sourceData を保持しない")
+        XCTAssertEqual(routes.withLock { $0 }, ["data", "file"])
+        let diagnostics = ArchiveEngineDiagnostics.snapshot()
+        XCTAssertEqual(diagnostics.mmapRetryCount, 1)
+        XCTAssertTrue(diagnostics.lastError?.contains("KaitoKit") == true)
 
-            // 再試行後は file 背景の主書庫から複製し、複製非対応なら file 入口で開く。
-            // どちらも失敗した data 入口へ戻らない(設計書 §2.4、§5)。
-            let image = try await source.image(for: XCTUnwrap(entries.first), maxPixelSize: nil)
-            XCTAssertEqual(image.width, 3)
-            let expectedRoutes = supportsReopen ? ["data", "file"] : ["data", "file", "file"]
-            XCTAssertEqual(routes.withLock { $0 }, expectedRoutes)
-            let extractorCount = await source.extractorCount
-            XCTAssertEqual(extractorCount, 1)
-            if supportsReopen {
-                XCTAssertEqual(reopenProbe.state.withLock { $0.reopenedRoles },
-                               [.extractor(poolSize: ArchiveSource.extractorPoolSize(conserveEnergy: false))])
-            }
-        }
+        // 再試行後は file 背景の主書庫から複製し、失敗した data 入口へ戻らない(設計書 §2.4、§5)。
+        let image = try await source.image(for: XCTUnwrap(entries.first), maxPixelSize: nil)
+        XCTAssertEqual(image.width, 3)
+        XCTAssertEqual(routes.withLock { $0 }, ["data", "file"])
+        let extractorCount = await source.extractorCount
+        XCTAssertEqual(extractorCount, 1)
+        XCTAssertEqual(reopenProbe.state.withLock { $0.reopenedRoles },
+                       [.extractor(poolSize: ArchiveSource.extractorPoolSize(conserveEnergy: false))])
     }
 
     /// KaitoKit が報告する 7z folder の solidGroup を ArchiveSource の純粋な
@@ -506,7 +480,7 @@ final class ArchiveEngineTests: XCTestCase {
 
         for item in cases {
             let url = try bundledFixture(item.name, "7z")
-            let source = try ArchiveSource(url: url, preferredEngine: .kaitokit)
+            let source = try ArchiveSource(url: url)
             XCTAssertEqual(source.archiveEngineKind, .kaitokit, item.name)
             let granularity = await source.parallelGranularityForTesting
             XCTAssertEqual(granularity, item.expected, item.name)

@@ -783,9 +783,7 @@ extension ReaderWindowController {
             }
             return
         }
-        let archiveEngine = settings.effectiveArchiveEngine
-        guard preparedNextBook?.path != nextPath
-                || preparedNextBook?.archiveEngine != archiveEngine,
+        guard preparedNextBook?.path != nextPath,
               SupportedTypes.isArchive(nextURL) else { return }
         preparingNextBookPath = nextPath
         // 準備対象は「今の本の次の兄弟」。準備中に別の本へ切り替わったら、古い
@@ -803,8 +801,7 @@ extension ReaderWindowController {
             defer { self?.preparingNextBookPath = nil }
             guard let source = try? await BookSourceFactory.make(
                 for: nextURL,
-                readSubFolders: readSubFolders,
-                archiveEngine: archiveEngine) else { return }
+                readSubFolders: readSubFolders) else { return }
             guard book != nil, self?.book === book else { return }
             // パスワード書庫は解除 UI が必要なため展開はしない(開く時に通常フロー)
             if await !source.isEncrypted() {
@@ -816,7 +813,7 @@ extension ReaderWindowController {
             guard let self, let book, self.book === book,
                   self.settings.archiveSpoolSizeLimit == spoolLimit,
                   self.settings.archiveSpoolPolicy == spoolPolicy else { return }
-            preparedNextBook = (nextPath, source, archiveEngine)
+            preparedNextBook = (nextPath, source)
         }
     }
 

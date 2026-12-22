@@ -9,9 +9,6 @@ final class SettingsStore {
     private let defaults: UserDefaults
     /// 電力方針の受け手。テストは隔離した監視器を渡し、共有の状態に触れない(設計書 §5)
     private let powerMonitor: PowerStateMonitor
-    /// スナップショット CLI の 1 実行だけに使う上書き。UserDefaults へは書かず、
-    /// A/B 撮影後も通常起動の選択を変えない(設計書 §2.4 検証可能性)。
-    private var archiveEngineOverride: ArchiveEngineKind?
 
     init(defaults: UserDefaults = .standard, powerMonitor: PowerStateMonitor = .shared) {
         self.defaults = defaults
@@ -416,24 +413,12 @@ final class SettingsStore {
         set { defaults.set(newValue, forKey: "AdaptiveMediaTuning") }
     }
 
-    /// 新しく開く書庫に使うエンジン。未知値は既定の KaitoKit へ写像する。
-    /// 旧版との往復で選択が残るよう、保存値は書き戻さない(設計書 §2.4)。
+    /// 保存されている書庫エンジンの選択。実装は KaitoKit のみなので、旧 `"xadmaster"` 等の
+    /// 未知値も KaitoKit へ写像する。旧版との往復で選択が残るよう、保存値は書き戻さない
+    /// (読み取り専用。設計書 §2.4)。
     var archiveEngine: ArchiveEngineKind {
-        get {
-            defaults.string(forKey: "ArchiveEngine")
-                .flatMap(ArchiveEngineKind.init(rawValue:)) ?? .kaitokit
-        }
-        set { defaults.set(newValue.rawValue, forKey: "ArchiveEngine") }
-    }
-
-    /// CLI 上書きを含む、このプロセスで新しく開く書庫の実効値。
-    var effectiveArchiveEngine: ArchiveEngineKind {
-        archiveEngineOverride ?? archiveEngine
-    }
-
-    /// `--engine` の指定をこのプロセス内だけへ適用する。
-    func overrideArchiveEngineForCurrentRun(_ engine: ArchiveEngineKind?) {
-        archiveEngineOverride = engine
+        defaults.string(forKey: "ArchiveEngine")
+            .flatMap(ArchiveEngineKind.init(rawValue:)) ?? .kaitokit
     }
 
     /// ZIP のローカルヘッダをデータ取得時まで遅延する(既定 ON)。

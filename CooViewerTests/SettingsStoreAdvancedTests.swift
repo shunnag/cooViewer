@@ -157,17 +157,11 @@ final class SettingsStoreAdvancedTests: XCTestCase {
         XCTAssertEqual(powerMonitor.powerPolicy, .lowPowerModeOnly)
     }
 
-    /// KaitoKit の文字列往復と、保存しない CLI 上書きの契約(設計書 §2.4)。
-    func testArchiveEngineRoundTripAndRuntimeOverride() {
+    /// 未設定なら登録済みの既定値を KaitoKit と解釈する(設計書 §2.4)。
+    func testArchiveEngineRegisteredDefaultReadsAsKaitoKit() {
         store.registerDefaults()
         XCTAssertEqual(defaults.string(forKey: "ArchiveEngine"), "kaitokit")
         XCTAssertEqual(store.archiveEngine, .kaitokit)
-        store.archiveEngine = .kaitokit
-        XCTAssertEqual(defaults.string(forKey: "ArchiveEngine"), "kaitokit")
-        store.overrideArchiveEngineForCurrentRun(.kaitokit)
-        XCTAssertEqual(store.effectiveArchiveEngine, .kaitokit)
-        store.overrideArchiveEngineForCurrentRun(nil)
-        XCTAssertEqual(store.effectiveArchiveEngine, .kaitokit)
     }
 
     /// 旧版の保存値を解釈しても書き戻さず、旧版へ戻したときの選択を保つ。
@@ -175,12 +169,6 @@ final class SettingsStoreAdvancedTests: XCTestCase {
         for savedValue in ["xadmaster", "unknown"] {
             defaults.set(savedValue, forKey: "ArchiveEngine")
             XCTAssertEqual(store.archiveEngine, .kaitokit)
-            XCTAssertEqual(store.effectiveArchiveEngine, .kaitokit)
-            store.overrideArchiveEngineForCurrentRun(.kaitokit)
-            XCTAssertEqual(store.effectiveArchiveEngine, .kaitokit)
-            XCTAssertEqual(defaults.string(forKey: "ArchiveEngine"), savedValue)
-            store.overrideArchiveEngineForCurrentRun(nil)
-            XCTAssertEqual(store.effectiveArchiveEngine, .kaitokit)
             XCTAssertEqual(defaults.string(forKey: "ArchiveEngine"), savedValue)
         }
     }

@@ -70,7 +70,7 @@ final class ThumbnailInitialGenerationTests: XCTestCase {
         model.setCellSize(80, commit: false)
         let probe = SpoolEngineProbe()
         let groups = Array(repeating: Int32(0), count: 90)
-        let factory = ArchiveEngineFactory(openFile: { _, _, _ in nil }, openData: { _, _, _ in
+        let factory = ArchiveEngineFactory(openFile: { _, _ in nil }, openData: { _, _ in
             SpoolTestArchiveEngine(groups: groups, probe: probe)
         })
         let source = try ArchiveSource(data: Data([0]), name: "solid.7z", nestingDepth: 0,

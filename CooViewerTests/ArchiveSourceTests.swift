@@ -126,13 +126,13 @@ final class ArchiveSourceTests: XCTestCase {
         for power in powerStates {
             let roles = OSAllocatedUnfairLock(initialState: [ArchiveReaderRole]())
             let factory = ArchiveEngineFactory(
-                openFile: { kind, path, role in
+                openFile: { path, role in
                     roles.withLock { $0.append(role) }
-                    return try ArchiveEngineFactory.live.openFile(kind, path, role)
+                    return try ArchiveEngineFactory.live.openFile(path, role)
                 },
-                openData: { kind, data, role in
+                openData: { data, role in
                     roles.withLock { $0.append(role) }
-                    return try ArchiveEngineFactory.live.openData(kind, data, role)
+                    return try ArchiveEngineFactory.live.openData(data, role)
                 })
             let sources = [
                 try ArchiveSource(url: url, engineFactory: factory, powerState: power),
@@ -176,8 +176,8 @@ final class ArchiveSourceTests: XCTestCase {
         defer { for _ in 0..<normalCount { release.signal() } }
         let factory = ArchiveEngineFactory(
             openFile: ArchiveEngineFactory.live.openFile,
-            openData: { kind, data, role in
-                guard let engine = try ArchiveEngineFactory.live.openData(kind, data, role) else { return nil }
+            openData: { data, role in
+                guard let engine = try ArchiveEngineFactory.live.openData(data, role) else { return nil }
                 // 生成窓口で係の使用を計測し、電力変更時の貸し出しを検証する(設計書 §5)。
                 guard case .extractor = role else { return PoolTestArchiveEngine(engine: engine) }
                 let id = opens.withLock { $0 += 1; return $0 }
@@ -240,13 +240,13 @@ final class ArchiveSourceTests: XCTestCase {
         XCTAssertFalse(ArchiveSource.shouldMemoryMap(url: fileURL))
         let calls = OSAllocatedUnfairLock(initialState: [String]())
         let factory = ArchiveEngineFactory(
-            openFile: { kind, path, role in
+            openFile: { path, role in
                 calls.withLock { $0.append("file") }
-                return try ArchiveEngineFactory.live.openFile(kind, path, role)
+                return try ArchiveEngineFactory.live.openFile(path, role)
             },
-            openData: { kind, data, role in
+            openData: { data, role in
                 calls.withLock { $0.append("data") }
-                return try ArchiveEngineFactory.live.openData(kind, data, role)
+                return try ArchiveEngineFactory.live.openData(data, role)
             })
         for route in 0..<3 {
             ArchiveEngineDiagnostics.resetForTesting()
@@ -283,10 +283,10 @@ final class ArchiveSourceTests: XCTestCase {
         let opens = OSAllocatedUnfairLock(initialState: 0)
         let factory = ArchiveEngineFactory(
             openFile: ArchiveEngineFactory.live.openFile,
-            openData: { kind, data, role in
+            openData: { data, role in
                 let ordinal = opens.withLock { $0 += 1; return $0 }
                 guard ordinal == 1 else { return nil }
-                guard let engine = try ArchiveEngineFactory.live.openData(kind, data, role) else { return nil }
+                guard let engine = try ArchiveEngineFactory.live.openData(data, role) else { return nil }
                 return PoolTestArchiveEngine(engine: engine)
             })
         let source = try ArchiveSource(url: url, engineFactory: factory)
@@ -328,10 +328,10 @@ final class ArchiveSourceTests: XCTestCase {
         ])
         let opens = OSAllocatedUnfairLock(initialState: 0)
         let factory = ArchiveEngineFactory(openFile: ArchiveEngineFactory.live.openFile,
-            openData: { kind, data, role in
+            openData: { data, role in
                 let ordinal = opens.withLock { $0 += 1; return $0 }
                 if ordinal == 2 { throw KaitoError.io(EMFILE) }
-                guard let engine = try ArchiveEngineFactory.live.openData(kind, data, role) else { return nil }
+                guard let engine = try ArchiveEngineFactory.live.openData(data, role) else { return nil }
                 return PoolTestArchiveEngine(engine: engine)
             })
         let source = try ArchiveSource(url: url, engineFactory: factory)
@@ -351,10 +351,10 @@ final class ArchiveSourceTests: XCTestCase {
         let opens = OSAllocatedUnfairLock(initialState: 0)
         let factory = ArchiveEngineFactory(
             openFile: ArchiveEngineFactory.live.openFile,
-            openData: { kind, data, role in
+            openData: { data, role in
                 let ordinal = opens.withLock { $0 += 1; return $0 }
                 if ordinal == 2 { withUnsafeCurrentTask { $0?.cancel() } }
-                guard let engine = try ArchiveEngineFactory.live.openData(kind, data, role) else { return nil }
+                guard let engine = try ArchiveEngineFactory.live.openData(data, role) else { return nil }
                 return PoolTestArchiveEngine(engine: engine)
             })
         let source = try ArchiveSource(url: url, engineFactory: factory)
@@ -385,7 +385,7 @@ final class ArchiveSourceTests: XCTestCase {
         let opens = OSAllocatedUnfairLock(initialState: 0)
         let factory = ArchiveEngineFactory(
             openFile: ArchiveEngineFactory.live.openFile,
-            openData: { kind, data, role in
+            openData: { data, role in
                 let ordinal = opens.withLock { $0 += 1; return $0 }
                 if ordinal == 3, resourceFailure {
                     cancelledOpen.fulfill()
@@ -396,7 +396,7 @@ final class ArchiveSourceTests: XCTestCase {
                 if ordinal == 3 { withUnsafeCurrentTask { $0?.cancel() } }
                 let engine: (any ArchiveEngine)?
                 do {
-                    engine = try ArchiveEngineFactory.live.openData(kind, data, role)
+                    engine = try ArchiveEngineFactory.live.openData(data, role)
                 } catch {
                     if ordinal == 3 {
                         XCTAssertTrue(Task.isCancelled)
@@ -1776,8 +1776,8 @@ final class ArchiveSourceTests: XCTestCase {
 
     private static func spoolSource(groups: [Int32], probe: SpoolEngineProbe, sensitive: Bool = false) throws -> ArchiveSource {
         let factory = ArchiveEngineFactory(
-            openFile: { _, _, _ in SpoolTestArchiveEngine(groups: groups, probe: probe) },
-            openData: { _, _, _ in SpoolTestArchiveEngine(groups: groups, probe: probe) })
+            openFile: { _, _ in SpoolTestArchiveEngine(groups: groups, probe: probe) },
+            openData: { _, _ in SpoolTestArchiveEngine(groups: groups, probe: probe) })
         return try ArchiveSource(data: Data([0]), name: "spool.7z", nestingDepth: 0,
                                  unlocker: NestedUnlocker(), persistenceKey: .file(path: "/spool.7z"),
                                  sensitive: sensitive, engineFactory: factory)
@@ -2106,7 +2106,7 @@ final class ArchiveSourceTests: XCTestCase {
         for never in [false, true] {
             let parentProbe = SpoolEngineProbe(fileExtension: "7z", data: Data([1]))
             let childProbe = SpoolEngineProbe()
-            let factory = ArchiveEngineFactory(openFile: { _, _, _ in nil }, openData: { _, data, _ in
+            let factory = ArchiveEngineFactory(openFile: { _, _ in nil }, openData: { data, _ in
                 if data == Data([0]) { return SpoolTestArchiveEngine(groups: [0], probe: parentProbe) }
                 return SpoolTestArchiveEngine(groups: [0, 0, 0], probe: childProbe)
             })
@@ -2464,8 +2464,6 @@ final class SpoolTestArchiveEngine: ArchiveEngine {
         self.isSpool = isSpool
         if isSpool { probe.state.withLock { $0.liveSpoolEngines += 1 } }
     }
-    init?(file path: String, role: ArchiveReaderRole) { return nil }
-    init?(data: Data, role: ArchiveReaderRole) { return nil }
 
     deinit {
         if isSpool {
@@ -2512,8 +2510,6 @@ final class SpoolTestArchiveEngine: ArchiveEngine {
     func isEncrypted() -> Bool { probe.encrypted }
     func setPassword(_ password: String) {}
     func solidGroup(ofEntry index: Int32) -> Int32 { groups[Int(index)] }
-    static var defaultZipLazyLocalHeaders: Bool { true }
-    static func setDefaultZipLazyLocalHeaders(_ enabled: Bool) {}
 }
 
 private extension ArchiveSource {
@@ -2544,9 +2540,6 @@ private final class PoolTestArchiveEngine: ArchiveEngine {
         self.pause = pause
     }
 
-    init?(file path: String, role: ArchiveReaderRole) { return nil }
-    init?(data: Data, role: ArchiveReaderRole) { return nil }
-
     func contents(ofEntry index: Int32) -> Data? {
         guard !Task.isCancelled else { return nil }
         let once = pause
@@ -2567,8 +2560,4 @@ private final class PoolTestArchiveEngine: ArchiveEngine {
     func isEncrypted() -> Bool { engine.isEncrypted() }
     func setPassword(_ password: String) { engine.setPassword(password) }
     func solidGroup(ofEntry index: Int32) -> Int32 { engine.solidGroup(ofEntry: index) }
-    static var defaultZipLazyLocalHeaders: Bool { KaitoKitEngine.defaultZipLazyLocalHeaders }
-    static func setDefaultZipLazyLocalHeaders(_ enabled: Bool) {
-        KaitoKitEngine.setDefaultZipLazyLocalHeaders(enabled)
-    }
 }
