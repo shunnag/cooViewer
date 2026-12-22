@@ -101,14 +101,14 @@ actor ImageResampler {
     private let superResolver: MLSuperResolver
 
     /// 同期の Metal/CG 待ちは協調スレッドの外へ置く。QoS は各要求の処理単位で指定し、
-    /// 先読みへ表示が合流しても、同じ処理を一度だけ続ける。
+    /// 先読みへ表示が合流しても、同じ処理を一度だけ続ける。超解像の保存済み画像の読み出しも同じ仕組みで走らせる。
     private static let workQueue: OperationQueue = {
         let queue = OperationQueue()
         queue.name = "jp.coo.cooViewer.imageResampler.work"
         return queue
     }()
 
-    private nonisolated static func runOffActor<T: Sendable>(
+    nonisolated static func runOffActor<T: Sendable>(
         request: SRJobRequest,
         _ work: @escaping @Sendable () -> T
     ) async -> T {

@@ -64,18 +64,21 @@ actor MLSuperResolver {
 
     private let diskRoot: URL
     private let diskWriter: DeferredImageWriter
+    private let diskRead: (@Sendable (URL) -> CGImage?)?
     private let diskWrite: (@Sendable (CGImage, URL, SymmetricKey?) async throws -> Void)?
     private let upscaleOverride: (@Sendable (CGImage) async -> CGImage?)?
     private let jobs = SRJobQueue()
 
     init(diskRoot: URL? = nil, diskWriter: DeferredImageWriter = .shared,
          cacheEncryptionKey: SymmetricKey? = nil,
+         diskRead: (@Sendable (URL) -> CGImage?)? = nil,
          diskWrite: (@Sendable (CGImage, URL, SymmetricKey?) async throws -> Void)? = nil,
          upscaleOverride: (@Sendable (CGImage) async -> CGImage?)? = nil) {
         cacheKeyLoaded = cacheEncryptionKey != nil
         cacheKeyValue = cacheEncryptionKey
         self.diskRoot = diskRoot ?? Self.cacheDirectory
         self.diskWriter = diskWriter
+        self.diskRead = diskRead
         self.diskWrite = diskWrite
         self.upscaleOverride = upscaleOverride
     }
@@ -92,8 +95,10 @@ actor MLSuperResolver {
 
     /// image を 4 倍へ超解像した画像を返す。cacheKey を渡すとディスク
     /// キャッシュを使う(キーは呼び出し側が画像サイズまで含めて一意にする)。
-    /// 大きすぎる画像・モデル未導入・失敗時は nil
-    func upscale(_ image: CGImage, cacheKey: String?,
+    /// 大きすぎる画像・モデル未導入・失敗時は nil。
+    /// 保存済みの画像の読み出しと復号は actor の外で行い、保存が無いときだけ actor に入って推論する。
+    /// 1 ページの復号や遅いディスクが、別のページの推論と読み出しを止めないようにする(設計書 §5)
+    nonisolated func upscale(_ image: CGImage, cacheKey: String?,
                  encrypted: Bool = false, displaySize: CGSize? = nil,
                  writeGeneration: UUID? = nil,
                  request: SRJobRequest = SRJobRequest()) async -> CGImage? {
@@ -106,15 +111,31 @@ actor MLSuperResolver {
         // 暗号化してからディスクに残す(復号済みページを平文で残さない。CWE-312)。
         // 鍵が取得できないときはディスクキャッシュを諦めメモリのみで動く
         // (平文で書き出すことは絶対にしない)。非暗号化本は従来どおり平文。
-        let encryptionKey = encrypted ? diskEncryptionKey() : nil
+        let encryptionKey = encrypted ? await diskEncryptionKey() : nil
         let diskKey = (encrypted && encryptionKey == nil) ? nil : cacheKey
         if let diskKey {
             let url = Self.cacheFileURL(for: diskKey, at: diskRoot)
             if let pending = diskWriter.image(at: url) { return pending }
-            if let cached = Self.readDiskCache(at: url, directory: diskRoot,
-                encryptionKey: encryptionKey, maxPixelSize: Self.decodeCap(for: displaySize)) {
+            // 要求の優先度で走らせる。先読みに表示が合流したときの引き上げは request が受け持つ
+            let read = diskRead, directory = diskRoot
+            if let cached = await ImageResampler.runOffActor(request: request, {
+                if let read { return read(url) }
+                return Self.readDiskCache(at: url, directory: directory,
+                    encryptionKey: encryptionKey, maxPixelSize: Self.decodeCap(for: displaySize))
+            }) {
                 return cached
             }
+        }
+        return await infer(image, diskKey: diskKey, encryptionKey: encryptionKey,
+                           writeGeneration: writeGeneration, request: request)
+    }
+
+    /// 保存済みの画像が無かったページを推論し、結果を遅延保存に渡す
+    private func infer(_ image: CGImage, diskKey: String?, encryptionKey: SymmetricKey?,
+                       writeGeneration: UUID, request: SRJobRequest) async -> CGImage? {
+        // 読み出しの間に同じキーの推論が終わっていたら、その結果を使う
+        if let diskKey, let pending = diskWriter.image(at: Self.cacheFileURL(for: diskKey, at: diskRoot)) {
+            return pending
         }
         if ProcessInfo.processInfo.environment["COO_TRACE"] != nil {
             NSLog("SR start %@ (%dx%d)", diskKey ?? "-", image.width, image.height)
