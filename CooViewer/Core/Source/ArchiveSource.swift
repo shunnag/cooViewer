@@ -189,6 +189,7 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
     var spoolDirectoryForTesting: URL? { spoolDirectory }
     var nestedArchivesForTesting: [ArchiveSource] { children.compactMap { $0 as? ArchiveSource } }
     var nestedRootsForTesting: [URL] { nestedRoots }
+    var primaryCursorForTesting: Int? { primaryCursor }
     private var recentRawData: [(id: Int, data: Data)] = []
     /// 主書庫で読み終え、actor の外で書き込んでいるページ。読み取りの間に並んだ同じページの要求は書き込みの
     /// 完了より先に届くため、これで応えないと低速媒体や solid の先頭からもう一度読んでしまう(cooViewer-b4xr.9)。
@@ -1089,9 +1090,13 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
 
     private func primaryContents(ofEntry index: Int32) -> Data? {
         guard let archive else { return nil }
+        notePrimaryRead(index)
+        return archive.contents(ofEntry: index)
+    }
+
+    private func notePrimaryRead(_ index: Int32) {
         primaryHasDecodedState = true
         primaryCursor = Int(index) + 1
-        return archive.contents(ofEntry: index)
     }
 
     private func touchDecodedState(background: Bool = false) {
@@ -1131,7 +1136,9 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
 
     /// ネスト候補の展開後バイト(temp には書かない)。
     private func nestedChildData(_ candidate: (index: Int32, path: String)) throws -> Data? {
-        try archiveForNestedChild(candidate)?.readContents(ofEntry: candidate.index)
+        guard let archive = archiveForNestedChild(candidate) else { return nil }
+        notePrimaryRead(candidate.index)
+        return try archive.readContents(ofEntry: candidate.index)
     }
 
     /// ネスト候補を展開してよければ主書庫を返す。
@@ -1147,8 +1154,6 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
             let uncompressedSize = archive.uncompressedSize(ofEntry: candidate.index)
             guard uncompressedSize <= Self.nestedEntrySizeLimit else { return nil }
         }
-        primaryHasDecodedState = true
-        primaryCursor = Int(candidate.index) + 1
         return archive
     }
 
@@ -1199,7 +1204,15 @@ actor ArchiveSource: ArchiveThumbnailOrdering {
         guard let room = Self.nestedTempPolicy.room(liveBytes: nestedTempBytes, availableCapacity: available),
               let archive = archiveForNestedChild(candidate) else { return nil }
         let fileURL = try nestedTempFile(for: candidate, in: root)
-        guard let written = try archive.extract(entry: candidate.index, to: fileURL, byteLimit: room) else { return nil }
+        // 読んでいない子の位置は控えない。スプールが位置付きでない主書庫を引き取り、主側を開き直してしまう。
+        // 失敗した子と、書きながら残りを超えたサイズ不明の子は途中まで読んでいるため、従来どおり控える。
+        var wasRead = true
+        defer { if wasRead { notePrimaryRead(candidate.index) } }
+        guard let written = try archive.extract(entry: candidate.index, to: fileURL, byteLimit: room) else {
+            // 宣言サイズが残りに収まらない子は読まずに飛ばすため、壊れていても除外冊数には数えない(cooViewer-b4xr.9)。
+            wasRead = !archive.entryHasSize(candidate.index)
+            return nil
+        }
         nestedTempBytes += written
         return fileURL
     }

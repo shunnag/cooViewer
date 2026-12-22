@@ -268,6 +268,22 @@ final class ArchiveEngineTests: XCTestCase {
         }
     }
 
+    /// 宣言サイズで収まらないと分かる子は、solid の手前のエントリを復号する前に断る(cooViewer-b4xr.9)。
+    func testExtractDeclinesAnOversizedSolidEntryWithoutDecodingItsPrefix() throws {
+        var data = try Data(contentsOf: bundledFixture("solid", "7z"))
+        // 本体の先頭を LZMA2 の不正な制御バイトにすると、復号を始めた時点で必ず失敗する。
+        data[32] = 0x03
+        let engine = try KaitoKitEngine(data: data, options: KaitoKitEngine.options(role: .primary))
+        let last = engine.numberOfEntries() - 1
+        XCTAssertGreaterThan(last, 0)
+        XCTAssertGreaterThanOrEqual(engine.solidGroup(ofEntry: last), 0)
+        let size = engine.uncompressedSize(ofEntry: last)
+        let url = tempDir.appendingPathComponent("entry")
+        XCTAssertNil(try engine.extract(entry: last, to: url, byteLimit: size - 1))
+        XCTAssertThrowsError(try engine.extract(entry: last, to: url, byteLimit: size), "収まる子は読んで失敗を伝える")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+    }
+
     /// 失敗の理由は readContents と同じで、読めた分までのファイルも残さない。
     func testExtractFailsLikeReadContentsAndLeavesNothingBehind() throws {
         let output = tempDir.appendingPathComponent("out", isDirectory: true)

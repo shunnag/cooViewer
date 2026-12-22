@@ -112,6 +112,22 @@ final class NestedArchiveSourceTests: XCTestCase {
         }
     }
 
+    /// 読まずに飛ばした子の位置を控えると、スプールが位置付きでない主書庫を引き取って主側を開き直す。
+    func testChildDeclinedByItsDeclaredSizeDoesNotMoveThePrimaryCursor() async throws {
+        let child = zipData([("page.avifs", png(width: 2))])
+        let url = try writeZip(named: "declined.zip", [("cover.avifs", png(width: 3)), ("child.zip", child)])
+        for (room, pages, cursor) in [(child.count - 1, 1, nil), (child.count, 2, 2)] as [(Int, Int, Int?)] {
+            let capacity = 256 << 20 + Int64(room)
+            let source = try ArchiveSource(url: url)
+            let entries = try await ArchiveSource.$testingNestedAvailableCapacity.withValue({ _ in capacity }) {
+                try await source.entries()
+            }
+            XCTAssertEqual(entries.count, pages, "残り \(room) バイト")
+            let observed = await source.primaryCursorForTesting
+            XCTAssertEqual(observed, cursor, "残り \(room) バイト")
+        }
+    }
+
     func testInsufficientSpaceSkipsNestedTempWrite() async throws {
         let child = zipData([("page.avifs", png(width: 2))])
         let url = try writeZip(named: "low-space.zip", [("child.zip", child)])

@@ -359,12 +359,13 @@ final class KaitoKitEngine: ArchiveEngine {
     /// 最後の読み取りで出るため別名で書き、読み切ったときだけ正式な名前にする。別名は長いエントリ名から
     /// 作らない(設計書 §2.4、cooViewer-b4xr.9)。
     private func writeAll(_ entry: ArchiveEntry, to fileURL: URL, byteLimit: Int64) throws -> Int64? {
-        let stream = try reader.streamForRandomAccess(entry)
         let declaredSize = entry.uncompressedSize
         let limit = UInt64(max(0, byteLimit))
-        if let declaredSize {
-            guard declaredSize <= limits.maxInMemorySize else { throw KaitoError.limitExceeded("in-memory entry size") }
-            guard declaredSize <= limit else { return nil }
+        // solid の stream は開くだけで手前のエントリを復号しうるため、収まらないと分かる子は開く前に断る。
+        if let declaredSize, declaredSize <= limits.maxInMemorySize, declaredSize > limit { return nil }
+        let stream = try reader.streamForRandomAccess(entry)
+        if let declaredSize, declaredSize > limits.maxInMemorySize {
+            throw KaitoError.limitExceeded("in-memory entry size")
         }
         let partialPath = fileURL.deletingLastPathComponent()
             .appendingPathComponent("\(UUID().uuidString).partial", isDirectory: false).path
