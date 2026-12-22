@@ -103,17 +103,11 @@ final class FillScratch {
     /// 各レーンは自分のブロックを同じ順序で足す
     func load(_ lin: UnsafePointer<Float>, W: Int, H: Int, tile t: Int, x0: Int, y0: Int, block b: Int) {
         tile = t; block = b   // ページや繰り返しで lin が変わるので常に読み直す
-        for x in 0..<N {
-            var xx = x0 + x
-            if xx < 0 { xx = -xx - 1 } else if xx >= W { xx = 2 * W - xx - 1 }
-            xs[x] = xx
-        }
+        for x in 0..<N { xs[x] = mirrorIndex(x0 + x, W) }
         if b != 16 {
             // スカラー版のための自然な並び
             for y in 0..<N {
-                var yy = y0 + y
-                if yy < 0 { yy = -yy - 1 } else if yy >= H { yy = 2 * H - yy - 1 }
-                let row = lin + yy * W
+                let row = lin + mirrorIndex(y0 + y, H) * W
                 let dst = raw + y * N
                 for x in 0..<N { dst[x] = row[xs[x]] }
             }
@@ -121,9 +115,7 @@ final class FillScratch {
         }
         // Float のレーンの並び: raw[(y * 16 + xl) * 8 + bx] = タイルの (y, bx * 16 + xl) の値
         for y in 0..<N {
-            var yy = y0 + y
-            if yy < 0 { yy = -yy - 1 } else if yy >= H { yy = 2 * H - yy - 1 }
-            let row = lin + yy * W
+            let row = lin + mirrorIndex(y0 + y, H) * W
             let dst = raw + y * N
             for bx in 0..<8 {
                 for xl in 0..<16 { dst[xl * 8 + bx] = row[xs[bx * 16 + xl]] }

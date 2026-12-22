@@ -61,14 +61,10 @@ final class CPUTileWorker {
     func analyse(_ lin: UnsafePointer<Float>, w W: Int, h H: Int, x0: Int, y0: Int) -> Float {
         var sum: Float = 0
         for y in 0..<N {
-            var yy = y0 + y
-            if yy < 0 { yy = -yy - 1 } else if yy >= H { yy = 2 * H - yy - 1 }
-            let row = lin + yy * W
+            let row = lin + mirrorIndex(y0 + y, H) * W
             let dst = re + y * N
             for x in 0..<N {
-                var xx = x0 + x
-                if xx < 0 { xx = -xx - 1 } else if xx >= W { xx = 2 * W - xx - 1 }
-                let value = row[xx]
+                let value = row[mirrorIndex(x0 + x, W)]
                 dst[x] = value
                 sum += value
             }
@@ -89,26 +85,20 @@ final class CPUTileWorker {
         for k in 0..<NN { out[k] = re[k] * re[k] + im[k] * im[k] }
     }
 
+    /// スペクトルの並びの添字 k のビンの半径(周波数は符号付きに直す)
+    @inline(__always) private static func binRadius(_ k: Int) -> Double {
+        let su = k % N < N / 2 ? k % N : k % N - N, sv = k / N < N / 2 ? k / N : k / N - N
+        return Double(su * su + sv * sv).squareRoot()
+    }
+
     /// タイルの変化量(実部、スケール済み)を re に残す。利得の係数は Double で求めるので厳密
     func notchDelta(_ peaks: [Peak], _ p: Params, _ geo: Geometry) -> Bool {
-        var activeCount = 0
-        var rhoLow = 0.0
-        for pk in peaks where pk.r < 1 - 1e-6 {
-            if activeCount == 0 || pk.rho < rhoLow { rhoLow = pk.rho }
-            activeCount += 1
-        }
-        guard activeCount > 0 else { return false }
-        func shape(_ rho: Double) -> (flat: Double, sigma: Double, extent: Double) {
-            let flat = max(p.notchFlatBins, p.notchFlatFrac * rho)
-            let sigma = max(p.notchSigmaBins, p.notchSigmaFrac * rho)
-            return (flat, sigma, max(p.notchExtentBins, flat + 3 * sigma))
-        }
-        let guardRadius = rhoLow - shape(rhoLow).extent
+        guard let guardRadius = notchGuardRadius(peaks, params: p)?.radius else { return false }
         for k in touched { gain[k] = 1 }
         touched.removeAll(keepingCapacity: true)
-        for pk in peaks where pk.r < 1 - 1e-6 {
-            let sh = shape(pk.rho)
-            let e = Int(ceil(sh.extent))
+        for pk in peaks where pk.isNotched {
+            let sh = NotchShape(rho: pk.rho, params: p)
+            let e = sh.reach
             for sign in [1.0, -1.0] {
                 let cu = sign * pk.cu, cv = sign * pk.cv
                 let bu = Int(cu.rounded()), bv = Int(cv.rounded())
@@ -117,8 +107,7 @@ final class CPUTileWorker {
                         let d = ((Double(u) - cu) * (Double(u) - cu) + (Double(v) - cv) * (Double(v) - cv)).squareRoot()
                         guard d <= sh.extent else { continue }
                         let k = pidx(u, v)
-                        let su = k % N < N / 2 ? k % N : k % N - N, sv = k / N < N / 2 ? k / N : k / N - N
-                        guard Double(su * su + sv * sv).squareRoot() >= max(1.5, guardRadius) else { continue }
+                        guard Self.binRadius(k) >= max(1.5, guardRadius) else { continue }
                         let m = d <= sh.flat ? 1.0 : exp(-pow(d - sh.flat, 2) / (2 * sh.sigma * sh.sigma))
                         if gain[k] == 1 { touched.append(k) }
                         gain[k] *= Float(1 - (1 - pk.r) * m)
@@ -128,8 +117,7 @@ final class CPUTileWorker {
         }
         if p.floorAtBinRetention {
             for k in touched {
-                let su = k % N < N / 2 ? k % N : k % N - N, sv = k / N < N / 2 ? k / N : k / N - N
-                let rb = Float(retention(geo.cpd(Double(su * su + sv * sv).squareRoot() / Double(N))))
+                let rb = Float(retention(geo.cpd(Self.binRadius(k) / Double(N))))
                 if gain[k] < rb { gain[k] = rb }
             }
         }

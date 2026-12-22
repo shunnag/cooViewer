@@ -46,7 +46,7 @@ final class A2Gate {
             let list = peaks.found(t)
             if list.isEmpty { continue }
             let keep = peaks.keep(t)
-            for j in 0..<list.count where keep[j] != 0 && list[j].r < 1 - 1e-6 { M += 1 }
+            for j in 0..<list.count where keep[j] != 0 && list[j].isNotched { M += 1 }
         }
         let nodeStart = try arena.take(Int.self, T + 1)
         let nodeTile = try arena.take(Int32.self, M), nodeIdx = try arena.take(Int32.self, M)
@@ -58,7 +58,7 @@ final class A2Gate {
             let list = peaks.found(t)
             if list.isEmpty { continue }
             let keep = peaks.keep(t)
-            for j in 0..<list.count where keep[j] != 0 && list[j].r < 1 - 1e-6 {
+            for j in 0..<list.count where keep[j] != 0 && list[j].isNotched {
                 let pk = list[j]
                 nodeTile[m] = Int32(t); nodeIdx[m] = Int32(j); ncu[m] = pk.cu; ncv[m] = pk.cv; northo[m] = pk.ortho
                 namp[m] = pk.amp

@@ -260,7 +260,7 @@ final class Descreener {
         // 消すべきピーク候補(r < 1)が 1 つも無いページ(白紙・文字・線画のみ等)では GPU 前段を積まない。
         var hasNotchCandidate = false
         outer: for ti in 0..<T {
-            for pk in peaks.found(ti) where pk.r < 1 - 1e-6 {
+            for pk in peaks.found(ti) where pk.isNotched {
                 hasNotchCandidate = true
                 break outer
             }
@@ -286,7 +286,7 @@ final class Descreener {
             var any = false, notched = false
             for pk in peaks.kept(ti) {
                 any = true
-                if pk.r < 1 - 1e-6 { notched = true; break }
+                if pk.isNotched { notched = true; break }
             }
             if !any { continue }
             res.tilesWithPeaks += 1
@@ -563,18 +563,13 @@ final class Descreener {
         for (i, ti) in order.enumerated() { act[i] = UInt32(ti) }
         // タイルごとのノッチのパラメータは Double で求め、Float で渡す
         let nt = try ntS.ensure(max(1, A) * 16).bindMemory(to: NotchTile.self, capacity: max(1, A))
-        func shape(_ rho: Double) -> (flat: Double, sigma: Double, extent: Double) {
-            let flat = max(p.notchFlatBins, p.notchFlatFrac * rho)
-            let sigma = max(p.notchSigmaBins, p.notchSigmaFrac * rho)
-            return (flat, sigma, max(p.notchExtentBins, flat + 3 * sigma))
-        }
         // ノッチの項目は neS へ直接書く(配列を append で伸ばすと 11 MP のページで 32 MB とその倍々の列を
         // malloc に残すため。設計書 §5)。先に数を数え、ノッチの範囲が GPU の集約に収まるかもここで確かめる
         var entryCount = 0
         for ti in order {
-            for pk in kept.kept(ti) where pk.r < 1 - 1e-6 {
-                let sh = shape(pk.rho)
-                let e = Int(ceil(sh.extent))
+            for pk in kept.kept(ti) where pk.isNotched {
+                let sh = NotchShape(rho: pk.rho, params: p)
+                let e = sh.reach
                 guard 2 * e + 1 <= 127 else {
                     throw PrintAppearanceError.unsupportedPage("ノッチの範囲 \(sh.extent) が GPU の集約に収まらない")
                 }
@@ -584,20 +579,16 @@ final class Descreener {
         let entries = try neS.ensure(max(1, entryCount) * 48).bindMemory(to: NotchEntry.self, capacity: max(1, entryCount))
         var written = 0
         for (i, ti) in order.enumerated() {
-            // 列の最小の半径(Sequence.min と同じく、先頭から小さいものに置き換える)
-            var actCount = 0, rhoLow = 0.0
-            for pk in kept.kept(ti) where pk.r < 1 - 1e-6 {
-                if actCount == 0 || pk.rho < rhoLow { rhoLow = pk.rho }
-                actCount += 1
+            guard let (guardRadius, actCount) = notchGuardRadius(kept.kept(ti), params: p) else {
+                preconditionFailure("消すピークの無いタイルがパス 2 に入った")
             }
-            precondition(actCount > 0)
-            let guardR = max(1.5, rhoLow - shape(rhoLow).extent)
+            let guardR = max(1.5, guardRadius)
             var nGuard = max(0, Int((guardR * guardR).rounded(.down)) - 2)
             while Double(nGuard).squareRoot() < guardR { nGuard += 1 }
             nt[i] = NotchTile(entryStart: UInt32(written), entryCount: UInt32(actCount * 2), nGuard: Int32(nGuard))
-            for pk in kept.kept(ti) where pk.r < 1 - 1e-6 {
-                let sh = shape(pk.rho)
-                let e = Int(ceil(sh.extent))
+            for pk in kept.kept(ti) where pk.isNotched {
+                let sh = NotchShape(rho: pk.rho, params: p)
+                let e = sh.reach
                 for sign in [1.0, -1.0] {
                     let cx = sign * pk.cu, cy = sign * pk.cv
                     let cxh = Float(cx), cyh = Float(cy)

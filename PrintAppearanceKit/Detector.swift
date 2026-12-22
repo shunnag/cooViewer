@@ -203,7 +203,7 @@ final class DetectorA: TileDetector {
     /// A2(倍音の判定の後): r < 1 - 1e-6 のピークは、同じタイルの絞り込み前の列に別のピーク(r は問わず kind != 1)
     /// があり、半径の差が orthoRadiusTol 以内で角度が 90 ± orthoAngleTol 度離れていれば ortho とする
     func markOrtho(_ peaks: inout [Peak], radiusTol: Double, angleTol: Double) {
-        for i in peaks.indices where peaks[i].r < 1 - 1e-6 {
+        for i in peaks.indices where peaks[i].isNotched {
             let a = atan2(peaks[i].cv, peaks[i].cu) * 180 / Double.pi
             for j in peaks.indices where j != i && peaks[j].kind != 1 {
                 guard abs(peaks[j].rho - peaks[i].rho) <= radiusTol * peaks[i].rho else { continue }
@@ -307,7 +307,7 @@ struct NeighbourGateA: TileGate {
             for j in 0..<list.count {
                 let pk = list[j]
                 let kept: Bool
-                if pk.r >= 1 - 1e-6 {
+                if !pk.isNotched {
                     kept = true
                 } else if recurs(pk) >= minN {
                     kept = true

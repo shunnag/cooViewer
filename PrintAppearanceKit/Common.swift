@@ -136,6 +136,41 @@ struct Peak {
     var fill = 0.0              // A2: 位相の揃い方(それを使うピークについてだけ求める。A2Gate.swift)
 }
 
+extension Peak {
+    /// 消すべきピークか(残すピークの r は 1)。候補の有無・直交フラグ・近傍の一致・A2・ノッチが同じ境目を使う
+    @inline(__always) var isNotched: Bool { r < 1 - 1e-6 }
+}
+
+/// 1 つのノッチの形(ビン)。中心から flat までは r 倍、その外は sigma のガウスで 1 へ戻し、extent で打ち切る。
+/// CPU のノッチ(notchDelta)と GPU へ渡す値(encodePass2)が同じ形を使う(両者の差を 1 階調以内に保つため)
+struct NotchShape {
+    let flat: Double
+    let sigma: Double
+    let extent: Double
+
+    @inline(__always) init(rho: Double, params p: Params) {
+        flat = max(p.notchFlatBins, p.notchFlatFrac * rho)
+        sigma = max(p.notchSigmaBins, p.notchSigmaFrac * rho)
+        extent = max(p.notchExtentBins, flat + 3 * sigma)
+    }
+
+    /// 中心のビンの両側に調べるビンの数
+    @inline(__always) var reach: Int { Int(ceil(extent)) }
+}
+
+/// 直流の周りの守る半径(消すピークの最小の半径から、そのノッチの範囲を引いたもの)と、消すピークの数。
+/// 消すピークが無ければ nil。下限の 1.5 は含めない(負にもなる。呼び出し側が掛ける)
+@inline(__always) func notchGuardRadius(_ peaks: some Sequence<Peak>, params p: Params) -> (radius: Double, count: Int)? {
+    // 列の最小の半径(Sequence.min と同じく、先頭から小さいものに置き換える)
+    var count = 0, rhoLow = 0.0
+    for pk in peaks where pk.isNotched {
+        if count == 0 || pk.rho < rhoLow { rhoLow = pk.rho }
+        count += 1
+    }
+    guard count > 0 else { return nil }
+    return (rhoLow - NotchShape(rho: rhoLow, params: p).extent, count)
+}
+
 /// 周期的な Hann 窓(Double で求めて Float に丸める)と、その Float の積による 2 次元窓
 let hann: [Float] = (0..<128).map { i in Float(0.5 - 0.5 * cos(2 * Double.pi * Double(i) / 128)) }
 let window2D: [Float] = {
@@ -170,6 +205,12 @@ func tileOrigins(_ extent: Int, maxExtent: Int) -> [Int] {
     var o = -(N - HOP)
     while o < maxExtent { origins.append(o); o += HOP }
     return origins.filter { $0 < extent }
+}
+
+/// ページの外の位置を鏡像で折り返す(端の画素を繰り返す: -1 は 0、n は n - 1)。タイルのはみ出しは 128 px 未満、
+/// ページの辺は 128 px 以上なので、折り返しは 1 回で足りる
+@inline(__always) func mirrorIndex(_ i: Int, _ n: Int) -> Int {
+    i < 0 ? -i - 1 : (i >= n ? 2 * n - i - 1 : i)
 }
 
 /// ガウスぼかしの係数(Double で求めて Float に丸め、Float の逐次和で正規化する)
