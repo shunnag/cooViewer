@@ -30,11 +30,13 @@ enum LegacyModifier {
     }
 
     static func encode(flags: NSEvent.ModifierFlags) -> Int {
-        var modifier = 0
-        if flags.contains(.shift) { modifier += shift }
-        if flags.contains(.option) { modifier += option }
-        if flags.contains(.control) { modifier += control }
-        return modifier
+        encode(shift: flags.contains(.shift), option: flags.contains(.option),
+               control: flags.contains(.control))
+    }
+
+    /// NSEvent を持たないクリック(EPUB の Web ビューからの通知)にも同じ符号を使う
+    static func encode(shift hasShift: Bool, option hasOption: Bool, control hasControl: Bool) -> Int {
+        (hasShift ? shift : 0) + (hasOption ? option : 0) + (hasControl ? control : 0)
     }
 }
 
@@ -48,6 +50,36 @@ enum VirtualButton {
     static let pinchOut = 6000
     static let rotateRight = 7000
     static let rotateLeft = 8000
+
+    /// スワイプの向きを仮想ボタンへ写像する(画像本と EPUB で共用。設計書 §2.4)。
+    /// 斜めは変位の大きい軸、同じなら水平として扱う
+    static func swipe(deltaX: CGFloat, deltaY: CGFloat) -> Int {
+        if abs(deltaX) >= abs(deltaY) {
+            return deltaX > 0 ? swipeLeft : swipeRight
+        }
+        return deltaY > 0 ? swipeUp : swipeDown
+    }
+}
+
+/// 回転ジェスチャの角度を溜め、指を離した時点で仮想ボタンへ写像する(画像本と EPUB で共用。
+/// 設計書 §2.4)。途中のイベントとしきい値以下では、イベントを消費するかが呼び出し側で異なる
+struct RotationGestureAccumulator {
+    enum Outcome: Equatable {
+        case inProgress
+        case belowThreshold
+        case button(Int)
+    }
+
+    private var sum: CGFloat = 0
+
+    mutating func feed(phase: NSEvent.Phase, rotation: CGFloat) -> Outcome {
+        if phase == .began { sum = 0 }
+        sum += rotation
+        guard phase == .ended else { return .inProgress }
+        defer { sum = 0 }
+        guard abs(sum) > 5 else { return .belowThreshold }
+        return .button(sum > 0 ? VirtualButton.rotateLeft : VirtualButton.rotateRight)
+    }
 }
 
 struct KeyBinding: Sendable, Equatable {

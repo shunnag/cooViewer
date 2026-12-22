@@ -243,8 +243,8 @@ final class ReaderWindowController: NSWindowController {
     var epubMouseMonitor: Any?
     /// 中・サイドボタンの押下〜解放を分類し、EPUB 退出時にリセットする
     var epubMouseRecognizer = MouseGestureRecognizer()
-    /// 回転ジェスチャの累積角(.began でリセット・.ended で発火。ReaderView と同型)
-    var epubRotationSum: CGFloat = 0
+    /// EPUB モードで拾った回転ジェスチャの累積。前の本の途中の角度は次の提示へ持ち越さない
+    var epubRotationGesture = RotationGestureAccumulator()
     /// EPUB 提示の世代。presentReflowableEPUB へ至る全入口(単体オープン・合本
     /// 自動入場・合本横断)で採番し、提示直前で照合する。合本内の EPUB↔EPUB 移動は
     /// openBookFlow(openGeneration)を通らないため、提示専用にもう 1 本持つ

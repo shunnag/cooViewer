@@ -1282,20 +1282,12 @@ final class ReaderView: NSView {
     }
 
     override func swipe(with event: NSEvent) {
-        let virtualButton: Int
-        if abs(event.deltaX) >= abs(event.deltaY) {
-            virtualButton = event.deltaX > 0
-                ? VirtualButton.swipeLeft : VirtualButton.swipeRight
-        } else {
-            virtualButton = event.deltaY > 0
-                ? VirtualButton.swipeUp : VirtualButton.swipeDown
-        }
-        delegate?.readerView(self, gesture: virtualButton,
+        delegate?.readerView(self, gesture: VirtualButton.swipe(deltaX: event.deltaX, deltaY: event.deltaY),
                              modifiers: LegacyModifier.encode(flags: event.modifierFlags),
                              leftHalf: isLeftHalf(locationInWindow: event.locationInWindow))
     }
 
-    private var rotationSum: CGFloat = 0
+    private var rotationGesture = RotationGestureAccumulator()
     /// ライブズームのカーソルアンカー(.began で固定)
     private var zoomAnchorRatio = CGPoint(x: 0.5, y: 0.5)
     private var zoomAnchorCursor = CGPoint.zero
@@ -1384,13 +1376,8 @@ final class ReaderView: NSView {
     }
 
     override func rotate(with event: NSEvent) {
-        if event.phase == .began { rotationSum = 0 }
-        rotationSum += CGFloat(event.rotation)
-        guard event.phase == .ended else { return }
-        defer { rotationSum = 0 }
-        guard abs(rotationSum) > 5 else { return }
-        let virtualButton = rotationSum > 0
-            ? VirtualButton.rotateLeft : VirtualButton.rotateRight
+        guard case .button(let virtualButton) = rotationGesture.feed(
+            phase: event.phase, rotation: CGFloat(event.rotation)) else { return }
         delegate?.readerView(self, gesture: virtualButton,
                              modifiers: LegacyModifier.encode(flags: event.modifierFlags),
                              leftHalf: isLeftHalf(locationInWindow: event.locationInWindow))

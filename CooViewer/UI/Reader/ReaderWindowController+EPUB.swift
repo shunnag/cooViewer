@@ -88,7 +88,7 @@ extension ReaderWindowController: EPUBReaderViewDelegate {
         restorePartialCollectionRecovery()
         epubMouseRecognizer = MouseGestureRecognizer()
         epubScrollGesture = EPUBScrollGestureRecognizer()
-        epubRotationSum = 0
+        epubRotationGesture = RotationGestureAccumulator()
 
         let view = ensureEPUBView()
         readerViewForInput.isHidden = true
@@ -519,9 +519,7 @@ extension ReaderWindowController: EPUBReaderViewDelegate {
         // 画像ページへの復帰・別 EPUB への横断もここから起きる)。
         // リーダー census が未完の間は表示が本単位なので、ジャンプも
         // 本単位に合わせる(表示とジャンプの基準系を常に一致させる)
-        if epubCollectionContext != nil,
-           epubView.currentGlobalPageRange != nil,
-           let map = activeCollectionPageMap() {
+        if let map = epubCollectionPageSpace {
             jumpToCollectionFraction(fraction, map: map)
             return
         }
@@ -540,17 +538,20 @@ extension ReaderWindowController: EPUBReaderViewDelegate {
                                     progression: scaled - Double(spine)))
     }
 
+    /// 合本全体の番号系を使えるときの全体マップ。全体マップとリーダー census の両方が
+    /// 揃うまでは nil(表示が本単位の間は、総数とジャンプも本単位に合わせる)
+    private var epubCollectionPageSpace: CollectionPageMap? {
+        guard epubCollectionContext != nil,
+              epubView?.currentGlobalPageRange != nil else { return nil }
+        return activeCollectionPageMap()
+    }
+
     /// goToPage 用の「現在の総ページ数」。表示(updateEPUBIndicators)と
     /// ジャンプ(epubJump)が使う総数に一致させる — census 未完・page map 未完
     /// では番号系が本単位近似になるため nil(番号ジャンプ不可)を返す
     var epubCurrentTotalPages: Int? {
         guard isEPUBMode, let epubView else { return nil }
-        // epubJump のコレクション分岐と同じ条件(全体マップ+リーダー census)
-        if epubCollectionContext != nil,
-           epubView.currentGlobalPageRange != nil,
-           let map = activeCollectionPageMap() {
-            return map.total
-        }
+        if let map = epubCollectionPageSpace { return map.total }
         if let total = epubView.censusTotalPages, total > 0 { return total }
         return nil
     }
@@ -883,32 +884,25 @@ extension ReaderWindowController: EPUBReaderViewDelegate {
     }
 
     /// swipe/rotate NSEvent を仮想ボタンへ写像して EPUB ジェスチャ処理へ。
-    /// 写像は ReaderView.swipe(with:)/rotate(with:) と同一
+    /// 写像は ReaderView.swipe(with:)/rotate(with:) と共用する
     private func handleEPUBGestureEvent(_ event: NSEvent) -> Bool {
         let modifiers = LegacyModifier.encode(flags: event.modifierFlags)
         let leftHalf = epubLeftHalf(locationInWindow: event.locationInWindow)
         switch event.type {
         case .swipe:
-            let button: Int
-            if abs(event.deltaX) >= abs(event.deltaY) {
-                button = event.deltaX > 0
-                    ? VirtualButton.swipeLeft : VirtualButton.swipeRight
-            } else {
-                button = event.deltaY > 0
-                    ? VirtualButton.swipeUp : VirtualButton.swipeDown
-            }
-            return handleEPUBGesture(virtualButton: button, modifiers: modifiers,
-                                     leftHalf: leftHalf)
+            return handleEPUBGesture(
+                virtualButton: VirtualButton.swipe(deltaX: event.deltaX, deltaY: event.deltaY),
+                modifiers: modifiers, leftHalf: leftHalf)
         case .rotate:
-            if event.phase == .began { epubRotationSum = 0 }
-            epubRotationSum += CGFloat(event.rotation)
-            guard event.phase == .ended else { return true }  // 途中は消費のみ
-            defer { epubRotationSum = 0 }
-            guard abs(epubRotationSum) > 5 else { return false }
-            let button = epubRotationSum > 0
-                ? VirtualButton.rotateLeft : VirtualButton.rotateRight
-            return handleEPUBGesture(virtualButton: button, modifiers: modifiers,
-                                     leftHalf: leftHalf)
+            switch epubRotationGesture.feed(phase: event.phase, rotation: CGFloat(event.rotation)) {
+            case .inProgress:
+                return true  // 途中は消費のみ
+            case .belowThreshold:
+                return false
+            case .button(let button):
+                return handleEPUBGesture(virtualButton: button, modifiers: modifiers,
+                                         leftHalf: leftHalf)
+            }
         default:
             return false
         }
@@ -1302,10 +1296,8 @@ extension ReaderWindowController: EPUBReaderViewDelegate {
         // （設計書 §2.4）。
         // 未割当なら false → Washi の既定(修飾なし左の左右端タップめくり)
         session.lastClickLocation = event.locationInView
-        var modifiers = 0
-        if event.shift { modifiers += LegacyModifier.shift }
-        if event.option { modifiers += LegacyModifier.option }
-        if event.control { modifiers += LegacyModifier.control }
+        let modifiers = LegacyModifier.encode(
+            shift: event.shift, option: event.option, control: event.control)
         guard let binding = bindings.resolveMouse(
             button: event.button, modifiers: modifiers,
             fitMode: 0, readsFromLeft: epubInputReadsFromLeft),
@@ -1336,10 +1328,8 @@ extension ReaderWindowController: EPUBReaderViewDelegate {
         guard let session = epubSession else { return menu }
         guard acceptsEPUBCallback(from: view), let event else { return menu }
         session.lastClickLocation = event.locationInView
-        var modifiers = 0
-        if event.shift { modifiers += LegacyModifier.shift }
-        if event.option { modifiers += LegacyModifier.option }
-        if event.control { modifiers += LegacyModifier.control }
+        let modifiers = LegacyModifier.encode(
+            shift: event.shift, option: event.option, control: event.control)
         // cooViewer-oxr.35: context-menu callback では右ボタンの割当だけを
         // イベント修飾付きで解決する（設計書 §2.4）。
         let binding = bindings.resolveMouse(
