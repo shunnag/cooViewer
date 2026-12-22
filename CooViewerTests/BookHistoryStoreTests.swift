@@ -533,6 +533,51 @@ final class BookHistoryStoreTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: stateDir.appendingPathComponent("copied.json").path))
     }
 
+    /// 状態ファイルの名前になる鍵の文字列。1 バイトでも変わると SHA-256 の名前が変わり、保存済みの
+    /// しおりと位置が見つからなくなる。期待値は正規化の関数を使わず、C の realpath と綴りから組み立てる
+    private func historyKeyCases() throws -> [(raw: String, expected: String)] {
+        let manager = FileManager.default
+        try manager.createDirectory(at: tempDir.appendingPathComponent("real/sub"), withIntermediateDirectories: true)
+        let real = String(cString: try XCTUnwrap(realpath(tempDir.path, nil)))
+        try manager.createSymbolicLink(atPath: tempDir.path + "/link", withDestinationPath: real + "/real")
+        for name in ["本 1.zip", "outer.zip"] {
+            try Data("x".utf8).write(to: tempDir.appendingPathComponent("real/\(name)"))
+        }
+        // 一時フォルダは /var/… で、実体は /private/var/…。在るファイルは /private を除いた形が鍵になる
+        let short = real.hasPrefix("/private/") ? String(real.dropFirst("/private".count)) : real
+        let member = "\(ArchiveEPUBReference.scheme):\(short)/link/outer.zip/0123abcd/%E5%B0%8F%E8%AA%AC%201.epub"
+        let privateMember = "\(ArchiveEPUBReference.scheme):\(real)/real/outer.zip/0123abcd/n.epub"
+        return [
+            (short + "/real/本 1.zip", short + "/real/本 1.zip"),
+            (real + "/real/本 1.zip", short + "/real/本 1.zip"),
+            (short + "/link/本 1.zip", short + "/real/本 1.zip"),
+            (real + "/link/本 1.zip", short + "/real/本 1.zip"),
+            (short + "/real/sub/../本 1.zip", short + "/real/本 1.zip"),
+            (short + "/link/", short + "/real"),
+            // 無いファイルは渡された綴りのまま(リンクも /private も解決しない)
+            (short + "/link/none.zip", short + "/link/none.zip"),
+            (real + "/real/none.zip", real + "/real/none.zip"),
+            // 書庫内の EPUB は版(#以降)だけを落とし、外側の書庫のパスも名前の符号化も触らない
+            (member, member),
+            (member + "#deadbeef", member),
+            (privateMember + "#deadbeef", privateMember),
+        ]
+    }
+
+    func testStateFileIsNamedAfterTheResolvedPath() throws {
+        for (index, (raw, expected)) in try historyKeyCases().enumerated() {
+            let directory = stateDir.appendingPathComponent("case\(index)")
+            let session = BookHistoryStore(defaults: defaults, directory: directory)
+            session.noteClosed(path: raw, pageIndex: 3)
+            let digest = SHA256.hash(data: Data(expected.utf8)).map { String(format: "%02x", $0) }.joined()
+            let files = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+            XCTAssertEqual(Set(files), [digest + ".json", "recents.json"], raw)
+            XCTAssertEqual(session.recentPaths(), [expected], raw)
+            XCTAssertEqual(BookHistoryStore(defaults: defaults, directory: directory)
+                .savedPage(forPath: expected, inRecents: true)?.page, 3, raw)
+        }
+    }
+
     func testReconciledIndexFollowsPagePath() {
         func entry(_ path: String) -> PageEntry {
             PageEntry(id: 0, name: (path as NSString).lastPathComponent,
