@@ -190,6 +190,48 @@ final class CollectionSavedCensusTests: XCTestCase {
         XCTAssertEqual(probe.createdAtlases, 0)
     }
 
+    /// サムネイルの展開は開いている巻の実測を流用し、開けない巻を飛ばして残りを測る(設計書 §2.4)。
+    func testThumbnailExpansionReusesTheOpenBookAndSkipsUnreadableBooks() async throws {
+        let books = try [publication("book0"), publication("book1")]
+        let missing = directory.appendingPathComponent("missing.epub")
+        let probe = AtlasProbe(counts: [[99, 99], [4, 1]])
+        let inputs = thumbnailInputs(placeholders(books) + [(index: 2, url: missing)])
+
+        let census = await ReaderWindowController.gatherCollectionCensus(
+            inputs, source: SourceStub(url: directory, publications: books), atlasStore: probe.store)
+
+        XCTAssertEqual(census.counts, [0: [2, 3], 1: [4, 1]])
+        XCTAssertEqual(census.perBookPagesPerScreen, [0: 7, 1: metrics.pagesPerScreen])
+        XCTAssertEqual(probe.requests, [books[1].url])
+    }
+
+    func testCancelledThumbnailExpansionDoesNotMeasure() async throws {
+        let books = try [publication("book0"), publication("book1")]
+        let probe = AtlasProbe(counts: [[99, 99], [99, 99]])
+        let store = probe.store
+        let inputs = thumbnailInputs(placeholders(books))
+        let source = SourceStub(url: directory, publications: books)
+        // メインアクターを譲る前に取り消すので、収集は取消し済みの状態で始まる。
+        let task = Task {
+            await ReaderWindowController.gatherCollectionCensus(inputs, source: source, atlasStore: store)
+        }
+        task.cancel()
+
+        let census = await task.value
+        XCTAssertEqual(census.counts, [0: [2, 3]])
+        XCTAssertEqual(probe.createdAtlases, 0)
+    }
+
+    /// 流用した値と測った値を区別できるよう、開いている巻には実測と異なる画面内ページ数を持たせる。
+    private func thumbnailInputs(
+        _ placeholders: [(index: Int, url: URL)]
+    ) -> ReaderWindowController.CollectionCensusInputs {
+        ReaderWindowController.CollectionCensusInputs(
+            placeholders: placeholders, metrics: metrics,
+            openSeed: EPUBOpenBookCensusSeed(entryIndex: 0, counts: [2, 3], pagesPerScreen: 7),
+            isDark: false, forcesReadableColors: false)
+    }
+
     private func build(_ publications: [EPUBPublication], source: SourceStub,
                        atlas: EPUBAtlasStore) async -> [Int: [Int]] {
         await CollectionPageMapBuilder.counts(

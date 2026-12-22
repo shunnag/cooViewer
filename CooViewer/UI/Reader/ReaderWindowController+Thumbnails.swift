@@ -237,48 +237,17 @@ extension ReaderWindowController {
     /// census は EPUBAtlasStore にキャッシュされるので 2 回目からは即時
     private func scheduleCollectionOverlayExpansion(for book: Book) {
         collectionOverlayTask?.cancel()
-        let placeholders = book.entries.enumerated().compactMap { index, entry in
-            entry.reflowEPUBURL.map { (index: index, url: $0) }
-        }
-        guard !placeholders.isEmpty else { return }
-        let metrics = EPUBScreenMetrics(
-            viewportSize: window?.contentView?.bounds.size ?? .zero,
-            settings: plannedEPUBSettings())
-        let openMetricsKey = epubPublication.map {
-            metrics.applyingRenditionSpread(
-                $0.metadata.rendition.spread).cacheKey
-        } ?? metrics.cacheKey
-        let openSeed = openBookCensusSeed(for: openMetricsKey)
+        guard book.entries.contains(where: { $0.reflowEPUBURL != nil }) else { return }
+        let inputs = captureCollectionCensusInputs(entries: book.entries)
         let collectionSource = book.source
-        let isDark = isDarkWindowAppearance
-        let forcesReadableColors = settings.epubForceReadableColors
         collectionOverlayTask = Task { [weak self, weak book] in
-            var counts: [Int: [Int]] = [:]
-            var perBookPagesPerScreen: [Int: Int] = [:]
-            if let openSeed {
-                counts[openSeed.entryIndex] = openSeed.counts
-                perBookPagesPerScreen[openSeed.entryIndex] =
-                    openSeed.pagesPerScreen
-            }
-            for placeholder in placeholders {
-                guard !Task.isCancelled else { return }
-                if counts[placeholder.index] != nil { continue }
-                let preparsed = await collectionSource
-                    .preparsedReflowPublication(for: placeholder.url)
-                guard let screenPlan = await EPUBAtlasStore.shared
-                    .screenPlan(for: placeholder.url, metrics: metrics,
-                                preparsed: preparsed)
-                else { continue }
-                counts[placeholder.index] = screenPlan.counts
-                perBookPagesPerScreen[placeholder.index] =
-                    screenPlan.pagesPerScreen
-            }
-            guard let self, let book, book === self.book, !counts.isEmpty,
+            let census = await Self.gatherCollectionCensus(inputs, source: collectionSource)
+            guard let self, let book, book === self.book, !census.counts.isEmpty,
                   self.isThumbnailOverlayVisible, !Task.isCancelled else { return }
             let plan = CollectionThumbnailPlan.make(
-                bookEntries: book.entries, counts: counts,
-                perBookPagesPerScreen: perBookPagesPerScreen,
-                metrics: metrics, isDark: isDark)
+                bookEntries: book.entries, counts: census.counts,
+                perBookPagesPerScreen: census.perBookPagesPerScreen,
+                metrics: inputs.metrics, isDark: inputs.isDark)
             self.presentExpandedCollectionOverlay(
                 plan: plan, folderURL: book.source.url,
                 baseSource: book.source, baseEntries: book.entries,
@@ -287,9 +256,67 @@ extension ReaderWindowController {
                 singleSetting: book.singleSetting,
                 coverSingle: book.coverSingleFirst,
                 bookmarkedBookPages: Set(book.resolvedBookmarkIndices),
-                forcesReadableColors: forcesReadableColors,
+                forcesReadableColors: inputs.forcesReadableColors,
                 jumpContext: .imageBook(book))
         }
+    }
+
+    /// 合本の census 収集と展開一覧に使う版面・配色。要求した時点の値で固定する
+    struct CollectionCensusInputs: Sendable {
+        let placeholders: [(index: Int, url: URL)]
+        let metrics: EPUBScreenMetrics
+        let openSeed: EPUBOpenBookCensusSeed?
+        let isDark: Bool
+        let forcesReadableColors: Bool
+    }
+
+    /// 収集の Task を作る前に呼ぶ。待つ間に版面や配色が変わっても、census と
+    /// セルのキャッシュキーを同じ条件に揃えるため(cooViewer-oxr.64 / cooViewer-oxr.63)
+    private func captureCollectionCensusInputs(entries: [PageEntry]) -> CollectionCensusInputs {
+        let metrics = EPUBScreenMetrics(
+            viewportSize: window?.contentView?.bounds.size ?? .zero,
+            settings: plannedEPUBSettings())
+        let openMetricsKey = epubPublication.map {
+            metrics.applyingRenditionSpread(
+                $0.metadata.rendition.spread).cacheKey
+        } ?? metrics.cacheKey
+        return CollectionCensusInputs(
+            placeholders: entries.enumerated().compactMap { index, entry in
+                entry.reflowEPUBURL.map { (index: index, url: $0) }
+            },
+            metrics: metrics, openSeed: openBookCensusSeed(for: openMetricsKey),
+            isDark: isDarkWindowAppearance,
+            forcesReadableColors: settings.epubForceReadableColors)
+    }
+
+    /// 開いている本の実測を流用し、残りの巻だけを測る。開けない巻は飛ばす。
+    /// 取り消されたら途中までの値を返すので、提示の可否は呼び出し側が判定する。
+    /// ウインドウを待ち時間の間つかまないよう、self に触れない
+    static func gatherCollectionCensus(
+        _ inputs: CollectionCensusInputs, source: any BookSource,
+        atlasStore: EPUBAtlasStore = .shared
+    ) async -> (counts: [Int: [Int]], perBookPagesPerScreen: [Int: Int]) {
+        var counts: [Int: [Int]] = [:]
+        var perBookPagesPerScreen: [Int: Int] = [:]
+        if let openSeed = inputs.openSeed {
+            counts[openSeed.entryIndex] = openSeed.counts
+            perBookPagesPerScreen[openSeed.entryIndex] =
+                openSeed.pagesPerScreen
+        }
+        for placeholder in inputs.placeholders {
+            guard !Task.isCancelled else { break }
+            if counts[placeholder.index] != nil { continue }
+            let preparsed = await source
+                .preparsedReflowPublication(for: placeholder.url)
+            guard let screenPlan = await atlasStore
+                .screenPlan(for: placeholder.url, metrics: inputs.metrics,
+                            preparsed: preparsed)
+            else { continue }
+            counts[placeholder.index] = screenPlan.counts
+            perBookPagesPerScreen[placeholder.index] =
+                screenPlan.pagesPerScreen
+        }
+        return (counts, perBookPagesPerScreen)
     }
 
     /// 展開一覧のジャンプ元(どのモードから開いたか)
@@ -430,53 +457,22 @@ extension ReaderWindowController {
         revealThumbnailOverlay()
 
         // census が揃い次第、展開版へ差し替える
-        let metrics = EPUBScreenMetrics(
-            viewportSize: window?.contentView?.bounds.size ?? .zero,
-            settings: plannedEPUBSettings())
-        let openMetricsKey = epubPublication.map {
-            metrics.applyingRenditionSpread(
-                $0.metadata.rendition.spread).cacheKey
-        } ?? metrics.cacheKey
-        let openSeed = openBookCensusSeed(for: openMetricsKey)
-        let isDark = isDarkWindowAppearance
-        let forcesReadableColors = settings.epubForceReadableColors
-        let placeholders = context.entries.enumerated().compactMap { index, entry in
-            entry.reflowEPUBURL.map { (index: index, url: $0) }
-        }
+        let inputs = captureCollectionCensusInputs(entries: context.entries)
         collectionOverlayTask?.cancel()
         collectionOverlayTask = Task { [weak self] in
-            var counts: [Int: [Int]] = [:]
-            var perBookPagesPerScreen: [Int: Int] = [:]
-            if let openSeed {
-                counts[openSeed.entryIndex] = openSeed.counts
-                perBookPagesPerScreen[openSeed.entryIndex] =
-                    openSeed.pagesPerScreen
-            }
-            for placeholder in placeholders {
-                guard !Task.isCancelled else { return }
-                if counts[placeholder.index] != nil { continue }
-                let preparsed = await context.source
-                    .preparsedReflowPublication(for: placeholder.url)
-                guard let screenPlan = await EPUBAtlasStore.shared
-                    .screenPlan(for: placeholder.url, metrics: metrics,
-                                preparsed: preparsed)
-                else { continue }
-                counts[placeholder.index] = screenPlan.counts
-                perBookPagesPerScreen[placeholder.index] =
-                    screenPlan.pagesPerScreen
-            }
+            let census = await Self.gatherCollectionCensus(inputs, source: context.source)
             // 差し替えは「一覧がまだ開いていて、同じ合本の文脈」のときだけ。
             // 現在位置は差し替え時点の実位置から計算し直す(実測待ちの間に
             // 読み進んでいても正しいセルを強調する)
             guard let self, !Task.isCancelled, self.isEPUBMode,
-                  self.isThumbnailOverlayVisible, !counts.isEmpty,
+                  self.isThumbnailOverlayVisible, !census.counts.isEmpty,
                   self.epubCollectionContext?.folderURL == context.folderURL,
                   let currentURL = self.epubBookURL, let view = self.epubView
             else { return }
             let plan = CollectionThumbnailPlan.make(
-                bookEntries: context.entries, counts: counts,
-                perBookPagesPerScreen: perBookPagesPerScreen,
-                metrics: metrics, isDark: isDark)
+                bookEntries: context.entries, counts: census.counts,
+                perBookPagesPerScreen: census.perBookPagesPerScreen,
+                metrics: inputs.metrics, isDark: inputs.isDark)
             let currentCell = plan.overlayIndex(
                 forEPUB: currentURL,
                 spineIndex: view.currentLocator.spineIndex,
@@ -491,7 +487,7 @@ extension ReaderWindowController {
                 singleSetting: context.singleSetting,
                 coverSingle: context.coverSingle,
                 bookmarkedBookPages: context.bookmarkedPages,
-                forcesReadableColors: forcesReadableColors,
+                forcesReadableColors: inputs.forcesReadableColors,
                 jumpContext: .epubMode(context))
         }
     }
