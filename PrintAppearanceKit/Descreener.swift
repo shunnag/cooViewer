@@ -492,14 +492,13 @@ final class Descreener {
         guard Double(Float(p.kRadial)) == p.kRadial, Double(Float(p.kBackground)) == p.kBackground else {
             throw PrintAppearanceError.invalidParameters("候補の絞り込みには kRadial と kBackground が Float で正確に表せる必要がある")
         }
+        let refused = try arena.take(Bool.self, K)   // チャンクごとに使い回す(先頭の n 個を毎回書く)
         var pending: (cb: MTLCommandBuffer, start: Int, n: Int, parity: Int)? = nil
         func detectChunk(_ c: (cb: MTLCommandBuffer, start: Int, n: Int, parity: Int)) throws {
             c.cb.waitUntilCompleted()
             try checkStatus(c.cb)
             let P = psS.f(c.parity * K * NN)
             let surv = candS.u32() + c.parity * K * words
-            let refused = UnsafeMutablePointer<Bool>.allocate(capacity: c.n)
-            defer { refused.deallocate() }
             pool.run(c.n, threads: threads) { w, i in
                 let pw = UnsafePointer(P + i * NN)
                 let ok = detector.detect(power: pw, candidates: UnsafePointer(surv + i * words), into: &w.peakList)

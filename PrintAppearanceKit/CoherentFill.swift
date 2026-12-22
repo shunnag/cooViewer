@@ -79,6 +79,7 @@ final class FillScratch {
     let cx, sx, cy, sy: UnsafeMutablePointer<Double>     // 各 128
     let cxL, sxL: UnsafeMutablePointer<SIMD8<Double>>    // [xl] のレーン bx: cx[bx * 16 + xl]
     let zr, zi: UnsafeMutablePointer<Double>             // 各 64
+    let xs: UnsafeMutablePointer<Int>                    // 各列の読む位置(128。load のたびに確保しない)
     private(set) var tile = -1
     private(set) var block = 0
 
@@ -88,11 +89,13 @@ final class FillScratch {
         cx = .allocate(capacity: N); sx = .allocate(capacity: N); cy = .allocate(capacity: N); sy = .allocate(capacity: N)
         cxL = .allocate(capacity: 16); sxL = .allocate(capacity: 16)
         zr = .allocate(capacity: 64); zi = .allocate(capacity: 64)
+        xs = .allocate(capacity: N)
     }
 
     deinit {
         raw.deallocate(); vL.deallocate(); cx.deallocate(); sx.deallocate(); cy.deallocate(); sy.deallocate()
         cxL.deallocate(); sxL.deallocate(); zr.deallocate(); zi.deallocate()
+        xs.deallocate()
     }
 
     /// タイル t(原点 (x0, y0))を analyse() と同じ鏡像の読み方で lin から集め、fillBlock 16 ではブロック平均と
@@ -100,34 +103,30 @@ final class FillScratch {
     /// 各レーンは自分のブロックを同じ順序で足す
     func load(_ lin: UnsafePointer<Float>, W: Int, H: Int, tile t: Int, x0: Int, y0: Int, block b: Int) {
         tile = t; block = b   // ページや繰り返しで lin が変わるので常に読み直す
-        var xs = (0..<N).map { x -> Int in
+        for x in 0..<N {
             var xx = x0 + x
             if xx < 0 { xx = -xx - 1 } else if xx >= W { xx = 2 * W - xx - 1 }
-            return xx
+            xs[x] = xx
         }
         if b != 16 {
             // スカラー版のための自然な並び
-            xs.withUnsafeMutableBufferPointer { xp in
-                for y in 0..<N {
-                    var yy = y0 + y
-                    if yy < 0 { yy = -yy - 1 } else if yy >= H { yy = 2 * H - yy - 1 }
-                    let row = lin + yy * W
-                    let dst = raw + y * N
-                    for x in 0..<N { dst[x] = row[xp[x]] }
-                }
-            }
-            return
-        }
-        // Float のレーンの並び: raw[(y * 16 + xl) * 8 + bx] = タイルの (y, bx * 16 + xl) の値
-        xs.withUnsafeMutableBufferPointer { xp in
             for y in 0..<N {
                 var yy = y0 + y
                 if yy < 0 { yy = -yy - 1 } else if yy >= H { yy = 2 * H - yy - 1 }
                 let row = lin + yy * W
                 let dst = raw + y * N
-                for bx in 0..<8 {
-                    for xl in 0..<16 { dst[xl * 8 + bx] = row[xp[bx * 16 + xl]] }
-                }
+                for x in 0..<N { dst[x] = row[xs[x]] }
+            }
+            return
+        }
+        // Float のレーンの並び: raw[(y * 16 + xl) * 8 + bx] = タイルの (y, bx * 16 + xl) の値
+        for y in 0..<N {
+            var yy = y0 + y
+            if yy < 0 { yy = -yy - 1 } else if yy >= H { yy = 2 * H - yy - 1 }
+            let row = lin + yy * W
+            let dst = raw + y * N
+            for bx in 0..<8 {
+                for xl in 0..<16 { dst[xl * 8 + bx] = row[xs[bx * 16 + xl]] }
             }
         }
         let lanesF = UnsafeRawPointer(raw).bindMemory(to: SIMD8<Float>.self, capacity: N * 16)

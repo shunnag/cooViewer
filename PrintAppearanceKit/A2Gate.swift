@@ -337,9 +337,13 @@ final class A2Gate {
                 let hits = try arena.take(Bool.self, cand.count, repeating: false)
                 do {
                     let hp = hits
-                    parallelFor(cand.count, grain: 16, threads: threads) { ci in
+                    pool.run(cand.count, threads: threads) { worker, ci in
                         let r = cand[ci]
+                        // 作業者の配列を借りて使い、容量ごと返す(成分ごとに確保しない)
                         var parents: [Int] = []
+                        swap(&parents, &worker.parentList)
+                        defer { swap(&parents, &worker.parentList) }
+                        parents.removeAll(keepingCapacity: true)
                         for k in tileStart[r]..<tileStart[r + 1] {
                             let t = Int(tiles[k])
                             for m in cntT[t]..<cntT[t + 1] { parents.append(Int(keptAt[m])) }

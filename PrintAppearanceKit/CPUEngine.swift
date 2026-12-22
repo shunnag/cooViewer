@@ -19,6 +19,8 @@ final class CPUTileWorker {
     /// タイルの検出の列と A2 の辺の列を書く、作業者ごとに使い回す配列(タイルごとに確保しない。設計書 §5)
     var peakList: [Peak] = []
     var edgeList: [UInt64] = []
+    /// A2 の格子の補完で、落とした成分とタイルを共有する残した成分の列(成分ごとに確保しない)
+    var parentList: [Int] = []
 
     init() throws {
         func alloc() -> UnsafeMutablePointer<Float>? {
