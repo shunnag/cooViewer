@@ -8,6 +8,8 @@ import Washi
 final class EPUBReadingSession {
     let publication: EPUBPublication
     let url: URL
+    /// 本の状態ストアの鍵。提示の流れではメインアクターの外で作った値を受け取る
+    let historyKey: BookHistoryKey
     var collectionContext: EPUBCollectionContext?
     private(set) var isActive = true
     /// 同じ publication の再提示でも、設定同期中の旧ビュー通知を採用しない。
@@ -27,11 +29,12 @@ final class EPUBReadingSession {
     var latestSelectionText: String?
     var curlHosts: [NSView] = []
 
-    init(publication: EPUBPublication, url: URL,
+    init(publication: EPUBPublication, url: URL, historyKey: BookHistoryKey? = nil,
          collectionContext: EPUBCollectionContext? = nil,
          bookmarks: [(name: String, locator: EPUBLocator)] = []) {
         self.publication = publication
         self.url = url
+        self.historyKey = historyKey ?? BookHistoryKey(resolving: url.epubHistoryKey)
         self.collectionContext = collectionContext
         self.bookmarks = bookmarks
         flattenedToc = Self.flattenToc(publication.navigation.toc)

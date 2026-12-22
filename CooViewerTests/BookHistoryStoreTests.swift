@@ -578,6 +578,37 @@ final class BookHistoryStoreTests: XCTestCase {
         }
     }
 
+    /// 先に作って持ち回る鍵も、作る場所に依らず同じ文字列になる
+    func testHistoryKeyEqualsTheNameOfTheStateFile() async throws {
+        let cases = try historyKeyCases()
+        for (raw, expected) in cases {
+            XCTAssertEqual(BookHistoryKey(resolving: raw).path, expected)
+            let resolved = await BookHistoryKey.resolve(for: raw)
+            XCTAssertEqual(resolved.path, expected)
+        }
+        let file = EPUBHistoryKeys(resolving: URL(fileURLWithPath: cases[1].raw))
+        XCTAssertEqual([file.state.path, file.file.path], [cases[1].expected, cases[1].expected])
+        // 書庫内の EPUB: 状態は 1 冊ずつの鍵、最近の一覧はリンクを解決した外側の書庫
+        let member = try XCTUnwrap(cases.first { $0.raw.contains("/link/outer.zip/") && $0.raw.hasSuffix("#deadbeef") })
+        let keys = await EPUBHistoryKeys.resolve(for: try XCTUnwrap(URL(string: member.raw)))
+        XCTAssertEqual(keys.state.path, member.expected)
+        XCTAssertEqual(keys.file.path, cases[1].expected.replacingOccurrences(of: "本 1.zip", with: "outer.zip"))
+    }
+
+    /// 開いている間に本のファイルが消えると、その場で解決した綴りは変わり得る(/private が残る)。
+    /// 開いたときの鍵で保存すれば、同じ状態ファイルに書く
+    func testKeyMadeAtOpeningKeepsTheStateFileAfterTheBookDisappears() throws {
+        let path = String(cString: try XCTUnwrap(realpath(makeBookFile("gone.zip"), nil)))
+        let key = BookHistoryKey(resolving: path)
+        store.saveImageBook(key: key, snapshot: .init(displayName: "gone.zip", pageIndex: 1, pagePath: nil,
+            settings: .init(readMode: nil, sortMode: nil, marks: PageMarks(), bookmarks: [])))
+        try FileManager.default.removeItem(atPath: path)
+        store.saveImageBook(key: key, snapshot: .init(displayName: "gone.zip", pageIndex: 4, pagePath: nil,
+            settings: .init(readMode: nil, sortMode: nil, marks: PageMarks(), bookmarks: [])))
+        XCTAssertEqual(store.savedPage(forKey: key, inRecents: true)?.page, 4)
+        XCTAssertEqual(store.recentPaths(), [key.path])
+    }
+
     func testReconciledIndexFollowsPagePath() {
         func entry(_ path: String) -> PageEntry {
             PageEntry(id: 0, name: (path as NSString).lastPathComponent,

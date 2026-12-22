@@ -242,6 +242,45 @@ final class NestedEPUBArchiveSourceTests: XCTestCase {
         XCTAssertEqual(reader.epubView?.currentLocator.spineIndex, 1)
     }
 
+    /// リフロー EPUB も、開いてから保存するまで保存先の鍵のためにメインアクターでリンクを解決しない(設計書 §7.3)。
+    /// 単体のファイルと、最近の一覧だけ外側の書庫の鍵を使う書庫内の EPUB の両方で確かめる
+    @MainActor
+    func testOpeningAndSavingAReflowEPUBDoesNotResolveItsPathOnTheMainActor() async throws {
+        let novel = tempDir.appendingPathComponent("novel.epub")
+        try reflowEPUBData().write(to: novel)
+        let outer = try writeZip(named: "outer.zip", [("00.png", png(width: 30)), ("n.epub", reflowEPUBData())])
+        let suite = "epub-history-key-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = SettingsStore(defaults: defaults)
+        settings.registerDefaults()
+        defaults.set(1, forKey: "GoToLastPage")
+        defaults.set(true, forKey: "RememberBookSettings")
+        let states = tempDir.appendingPathComponent("states")
+        for (url, page) in [(novel, nil), (outer, 1)] as [(URL, Int?)] {
+            let history = BookHistoryStore(defaults: defaults, directory: states)
+            let win = NSWindow(contentRect: NSRect(x: -20000, y: -20000, width: 700, height: 700),
+                               styleMask: [.borderless], backing: .buffered, defer: false)
+            let controller = ReaderWindowController(window: win, history: history, settings: settings)
+            controller.workspaceNotificationCenter = NotificationCenter()
+            controller.setUpContentViews(in: win)
+            defer { controller.dismissEPUBMode(); controller.replaceBook(nil); win.orderOut(nil) }
+            let resolutions = BookHistoryKey.mainThreadResolutionCount
+            await controller.openBook(at: url, atPage: page, allowCollectionDrill: false).value
+            let limit = ContinuousClock.now + .seconds(6)
+            while controller.epubSession == nil && ContinuousClock.now < limit { try await Task.sleep(for: .milliseconds(5)) }
+            let key = try XCTUnwrap(controller.epubSession).url.epubHistoryKey
+            controller.toggleEPUBBookmark()
+            controller.saveEPUBState()
+            controller.dismissEPUBMode()
+            XCTAssertEqual(BookHistoryKey.mainThreadResolutionCount - resolutions, 0, url.lastPathComponent)
+
+            let reopened = BookHistoryStore(defaults: defaults, directory: states)
+            XCTAssertEqual(reopened.savedReflowBookmarks(forPath: key).count, 1)
+            XCTAssertEqual(reopened.recentPaths().first, CanonicalPath.normalize(url.path))
+        }
+    }
+
     /// 本文は書庫から必要時に読み、列挙時の平文コピーを作らない。
     func testReflowEPUBBecomesAReadableMemoryBackedPlaceholder() async throws {
         let uniqueName = "novel-\(UUID().uuidString).epub"

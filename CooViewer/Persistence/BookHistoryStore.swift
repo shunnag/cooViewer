@@ -103,9 +103,7 @@ final class BookHistoryStore {
 
     /// シンボリックリンク(/var → /private/var 等)を解決した正規形で比較する
     /// (PasswordVault と共通の CanonicalPath.normalize)
-    private func normalize(_ path: String) -> String {
-        ArchiveEPUBReference.fromHistoryKey(path)?.epubHistoryKey ?? CanonicalPath.normalize(path)
-    }
+    private func key(for path: String) -> BookHistoryKey { BookHistoryKey(resolving: path) }
 
     private func stateURL(forNormalizedPath path: String) -> URL {
         directory.appendingPathComponent("\(SHA256.hash(data: Data(path.utf8)).lowercaseHex).json")
@@ -458,10 +456,10 @@ final class BookHistoryStore {
     /// 自身は在るものとして扱う。一覧内の素の位置が上限未満なら、先行する実在
     /// エントリも上限未満なので I/O なしで true。上限以上のときだけ先行エントリの
     /// 実在をメインアクター外で数える(消えた本が前にあれば繰り上がる)
-    func isWithinRecentLimit(path rawPath: String) async -> Bool {
+    func isWithinRecentLimit(key: BookHistoryKey) async -> Bool {
         let limit = openRecentLimit
         guard limit > 0 else { return false }
-        let path = normalize(rawPath)
+        let path = key.path
         let paths = loadRecents().map(\.path)
         guard let index = paths.firstIndex(of: path) else { return false }
         if index < limit { return true }
@@ -499,8 +497,8 @@ final class BookHistoryStore {
         return existence
     }
 
-    func noteOpened(path rawPath: String) {
-        let path = normalize(rawPath)
+    func noteOpened(key: BookHistoryKey) {
+        let path = key.path
         // 開き直した本は次の保存で必ず同一性を確かめる(閉じている間の差替えを拾う)
         bookmarkedFiles[path]?.checkedAt = -.infinity
         updateState(forNormalizedPath: path) { state in
@@ -515,7 +513,7 @@ final class BookHistoryStore {
     /// アプリは saveImageBook で保存し、これは位置と最近の一覧だけを書くテスト用の入口
     /// (位置の反映は同じ applyImagePosition。表示名・設定・URL ブックマークは書かない)
     func noteClosed(path rawPath: String, pageIndex: Int, pagePath: String? = nil) {
-        let path = normalize(rawPath)
+        let path = key(for: rawPath).path
         updateState(forNormalizedPath: path) { state in
             state.applyImagePosition(
                 pageIndex: pageIndex, pagePath: pagePath,
@@ -540,7 +538,7 @@ final class BookHistoryStore {
     func noteClosedReflow(path rawPath: String, spineIndex: Int,
                           progression: Double, idref: String? = nil,
                           forceRememberBeyondRecents: Bool = false) {
-        let path = normalize(rawPath)
+        let path = key(for: rawPath).path
         updateState(forNormalizedPath: path) { state in
             state.applyReflowPosition(
                 .init(spineIndex: spineIndex, progression: progression, idref: idref),
@@ -551,11 +549,10 @@ final class BookHistoryStore {
     }
 
     /// リフロー EPUB の保存位置(savedPage と同じ復元可否ゲート)。
-    /// inRecents は isWithinRecentLimit(path:) の結果
-    func savedReflowPosition(forPath rawPath: String, inRecents: Bool)
+    /// inRecents は isWithinRecentLimit(key:) の結果
+    func savedReflowPosition(forKey key: BookHistoryKey, inRecents: Bool)
         -> (spineIndex: Int, progression: Double, idref: String?)? {
-        let path = normalize(rawPath)
-        guard let state = loadState(forNormalizedPath: path),
+        guard let state = loadState(forNormalizedPath: key.path),
               let position = state.lastReflowPosition else { return nil }
         guard inRecents || state.rememberBeyondRecents == true else { return nil }
         return (position.spineIndex, position.progression, position.idref)
@@ -563,10 +560,9 @@ final class BookHistoryStore {
 
     /// リフロー EPUB のしおりを読む。画像本の settings() と同じく
     /// recents の復元ゲートは掛けない(仕様書 §4.7、§7.1)
-    func savedReflowBookmarks(forPath rawPath: String)
+    func savedReflowBookmarks(forKey key: BookHistoryKey)
         -> [(name: String, spineIndex: Int, progression: Double, idref: String?)] {
-        let path = normalize(rawPath)
-        guard let state = loadState(forNormalizedPath: path) else { return [] }
+        guard let state = loadState(forNormalizedPath: key.path) else { return [] }
         return state.reflowBookmarks.map {
             ($0.name, $0.spineIndex, $0.progression, $0.idref)
         }
@@ -575,11 +571,11 @@ final class BookHistoryStore {
     /// リフロー EPUB のしおりを保存する。Washi の型を永続層へ持ち込まず、
     /// BookStateRecord.ReflowPosition と同じタプル境界を維持する(設計書 §2.4)
     func noteReflowBookmarks(
-        path rawPath: String,
+        key: BookHistoryKey,
         bookmarks: [(name: String, spineIndex: Int,
                      progression: Double, idref: String?)]
     ) {
-        let path = normalize(rawPath)
+        let path = key.path
         updateState(forNormalizedPath: path) { state in
             state.applyReflowBookmarks(bookmarks.map {
                 .init(name: $0.name, position: .init(
@@ -592,28 +588,26 @@ final class BookHistoryStore {
 
     /// リフロー EPUB の census(全文ページ実測)を保存する。位置と同居させ、
     /// 存在する状態にだけ追記する(census だけのために新規状態は作らない)
-    func noteReflowCensus(path rawPath: String, metricsKey: String,
+    func noteReflowCensus(key: BookHistoryKey, metricsKey: String,
                           counts: [Int], releaseIdentifier: String?) {
-        updateState(forNormalizedPath: normalize(rawPath), creatingIfAbsent: false) { state in
+        updateState(forNormalizedPath: key.path, creatingIfAbsent: false) { state in
             state.applyCensus(.init(metricsKey: metricsKey, counts: counts,
                                     releaseIdentifier: releaseIdentifier))
         }
     }
 
     /// 保存済みの census(再オープン時の注入用。整合検証は注入側=Washi が行う)
-    func savedReflowCensus(forPath rawPath: String)
+    func savedReflowCensus(forKey key: BookHistoryKey)
         -> (metricsKey: String, counts: [Int], releaseIdentifier: String?)? {
-        let path = normalize(rawPath)
-        guard let state = loadState(forNormalizedPath: path),
+        guard let state = loadState(forNormalizedPath: key.path),
               let census = state.censusRecords.first ?? state.lastCensus else { return nil }
         return (census.metricsKey, census.counts, census.releaseIdentifier)
     }
 
     /// 指定した表示メトリクスの census を返す(cooViewer-oxr.45、設計書 §2.4)
-    func savedReflowCensus(forPath rawPath: String, metricsKey: String)
+    func savedReflowCensus(forKey key: BookHistoryKey, metricsKey: String)
         -> (metricsKey: String, counts: [Int], releaseIdentifier: String?)? {
-        let path = normalize(rawPath)
-        guard let state = loadState(forNormalizedPath: path) else { return nil }
+        guard let state = loadState(forNormalizedPath: key.path) else { return nil }
         let census = state.censusRecords.first { $0.metricsKey == metricsKey }
             ?? (state.lastCensus?.metricsKey == metricsKey ? state.lastCensus : nil)
         guard let census else { return nil }
@@ -627,8 +621,8 @@ final class BookHistoryStore {
     /// 同じ規則)。auto(0)は「固定なし」= 既定のため保存しない(空状態の
     /// 肥大を防ぐ)。復元側(savedReflowColumnMode)は marks と同じく recents
     /// ゲートを持たない(cooViewer-0dh)
-    func noteReflowColumnMode(path rawPath: String, columnMode: Int) {
-        let path = normalize(rawPath)
+    func noteReflowColumnMode(key: BookHistoryKey, columnMode: Int) {
+        let path = key.path
         updateState(forNormalizedPath: path) { state in
             state.applyColumnMode(columnMode, remember: remembersBookSettings)
             state.discardOrphanedCensus()
@@ -638,22 +632,21 @@ final class BookHistoryStore {
 
     /// 保存済みの columnMode(s キーの単/見開き固定)。marks と同様に
     /// 表示設定なので recents ゲートは掛けない(§7.1 の settings() と同型)
-    func savedReflowColumnMode(forPath rawPath: String) -> Int? {
-        loadState(forNormalizedPath: normalize(rawPath))?.columnMode
+    func savedReflowColumnMode(forKey key: BookHistoryKey) -> Int? {
+        loadState(forNormalizedPath: key.path)?.columnMode
     }
 
     /// 保存ページの探索(仕様書 §4.1.2 手順 7)。
     /// 旧仕様どおり、最近の一覧に残っている本はいつでも、外れた本は
     /// AlwaysRememberLastPage が ON のときだけ復元できる(§7.3)。
     /// page==0 は「復帰なし」と不可分のため返さない。
-    /// inRecents は isWithinRecentLimit(path:) の結果(「最近の一覧に残っている」
+    /// inRecents は isWithinRecentLimit(key:) の結果(「最近の一覧に残っている」
     /// は表示上限 OpenRecentLimit 内で判定する。保持自体は 50 件。旧仕様の
     /// 「一覧から外れたら要 AlwaysRemember」と一致。実在確認を伴うため呼び出し側が
     /// メインアクター外で済ませて渡す)
-    func savedPage(forPath rawPath: String, inRecents: Bool,
+    func savedPage(forKey key: BookHistoryKey, inRecents: Bool,
                    pathOnly: Bool = false, includingIndexOnly: Bool = false) -> (page: Int, pagePath: String?)? {
-        let path = normalize(rawPath)
-        guard let state = loadState(forNormalizedPath: path),
+        guard let state = loadState(forNormalizedPath: key.path),
               let page = state.lastPageIndex else { return nil }
         // 部分本の先頭にも有効なパスがあるため、旧番号の「復帰なし」と区別する(設計書 §7.4、§2.4)。
         if pathOnly {
@@ -669,9 +662,8 @@ final class BookHistoryStore {
 
     // MARK: - 本ごとの設定としおり
 
-    func settings(displayName: String, path rawPath: String) -> SavedBookSettings? {
-        let path = normalize(rawPath)
-        guard let state = loadState(forNormalizedPath: path) else { return nil }
+    func settings(forKey key: BookHistoryKey) -> SavedBookSettings? {
+        guard let state = loadState(forNormalizedPath: key.path) else { return nil }
         return SavedBookSettings(
             readMode: state.readMode.flatMap(ReadMode.init(rawValue:)),
             sortMode: state.sortMode.flatMap(SortMode.init(rawValue:)),
@@ -685,8 +677,8 @@ final class BookHistoryStore {
     /// 保存。bookmarks は RememberBookSettings 無関係に保存される(§7.1)。
     /// readMode/sortMode/marks は RememberBookSettings が ON のときだけ残る
     /// (OFF での保存は旧仕様どおり既存値も消す)
-    func save(displayName: String, path rawPath: String, settings: SavedBookSettings) {
-        let path = normalize(rawPath)
+    func save(displayName: String, key: BookHistoryKey, settings: SavedBookSettings) {
+        let path = key.path
         updateState(forNormalizedPath: path) { state in
             state.displayName = displayName
             state.applySettings(settings, remember: remembersBookSettings)
@@ -699,8 +691,8 @@ final class BookHistoryStore {
     /// 位置と設定を同じ状態へ反映し、JSON の更新は一回にする(仕様書 §7)。
     /// 最近の一覧の write-time 意味論は noteClosed と同じ。
     @discardableResult
-    func saveImageBook(path rawPath: String, snapshot: ImageBookStateSnapshot) -> SaveResult {
-        let path = normalize(rawPath)
+    func saveImageBook(key: BookHistoryKey, snapshot: ImageBookStateSnapshot) -> SaveResult {
+        let path = key.path
         let result = updateState(forNormalizedPath: path) { state in
             state.displayName = snapshot.displayName
             if !snapshot.isUnreadableVolume {
@@ -726,8 +718,8 @@ final class BookHistoryStore {
     /// 位置・しおり・表示設定を反映した最終状態にだけ実測を相乗りさせる。
     /// EPUB のデバウンス保存は最近の一覧を並べ替えない(設計書 §2.4)。
     @discardableResult
-    func saveReflowBook(path rawPath: String, snapshot: ReflowBookStateSnapshot) -> SaveResult {
-        let path = normalize(rawPath)
+    func saveReflowBook(key: BookHistoryKey, snapshot: ReflowBookStateSnapshot) -> SaveResult {
+        let path = key.path
         return updateState(forNormalizedPath: path) { state in
             state.applyReflowPosition(
                 snapshot.position,
@@ -887,13 +879,83 @@ final class BookHistoryStore {
             if let url = try? URL(resolvingBookmarkData: data,
                                   options: [.withoutUI, .withoutMounting],
                                   relativeTo: nil, bookmarkDataIsStale: &stale) {
-                return normalize(url.path)
+                return key(for: url.path).path
             }
         }
         if let path = entry["temppath"] as? String {
-            return normalize(path)
+            return key(for: path).path
         }
         return nil
+    }
+}
+
+// MARK: - 生のパスを受ける入口
+
+/// 鍵を持たない呼び出し側(合本の巻ごとの照合とテスト)のための入口。呼ぶたびにその場でリンクを解決するので、
+/// 開いている本の読み書きには使わず、本や EPUB のセッションが持つ鍵を渡す(設計書 §7.3)
+extension BookHistoryStore {
+    func isWithinRecentLimit(path: String) async -> Bool { await isWithinRecentLimit(key: key(for: path)) }
+
+    func noteOpened(path: String) { noteOpened(key: key(for: path)) }
+
+    func savedReflowPosition(forPath path: String, inRecents: Bool)
+        -> (spineIndex: Int, progression: Double, idref: String?)? {
+        savedReflowPosition(forKey: key(for: path), inRecents: inRecents)
+    }
+
+    func savedReflowBookmarks(forPath path: String)
+        -> [(name: String, spineIndex: Int, progression: Double, idref: String?)] {
+        savedReflowBookmarks(forKey: key(for: path))
+    }
+
+    func noteReflowBookmarks(
+        path: String,
+        bookmarks: [(name: String, spineIndex: Int, progression: Double, idref: String?)]
+    ) {
+        noteReflowBookmarks(key: key(for: path), bookmarks: bookmarks)
+    }
+
+    func noteReflowCensus(path: String, metricsKey: String, counts: [Int], releaseIdentifier: String?) {
+        noteReflowCensus(key: key(for: path), metricsKey: metricsKey, counts: counts,
+                         releaseIdentifier: releaseIdentifier)
+    }
+
+    func savedReflowCensus(forPath path: String)
+        -> (metricsKey: String, counts: [Int], releaseIdentifier: String?)? {
+        savedReflowCensus(forKey: key(for: path))
+    }
+
+    func savedReflowCensus(forPath path: String, metricsKey: String)
+        -> (metricsKey: String, counts: [Int], releaseIdentifier: String?)? {
+        savedReflowCensus(forKey: key(for: path), metricsKey: metricsKey)
+    }
+
+    func noteReflowColumnMode(path: String, columnMode: Int) {
+        noteReflowColumnMode(key: key(for: path), columnMode: columnMode)
+    }
+
+    func savedReflowColumnMode(forPath path: String) -> Int? { savedReflowColumnMode(forKey: key(for: path)) }
+
+    func savedPage(forPath path: String, inRecents: Bool, pathOnly: Bool = false,
+                   includingIndexOnly: Bool = false) -> (page: Int, pagePath: String?)? {
+        savedPage(forKey: key(for: path), inRecents: inRecents, pathOnly: pathOnly,
+                  includingIndexOnly: includingIndexOnly)
+    }
+
+    func settings(displayName: String, path: String) -> SavedBookSettings? { settings(forKey: key(for: path)) }
+
+    func save(displayName: String, path: String, settings: SavedBookSettings) {
+        save(displayName: displayName, key: key(for: path), settings: settings)
+    }
+
+    @discardableResult
+    func saveImageBook(path: String, snapshot: ImageBookStateSnapshot) -> SaveResult {
+        saveImageBook(key: key(for: path), snapshot: snapshot)
+    }
+
+    @discardableResult
+    func saveReflowBook(path: String, snapshot: ReflowBookStateSnapshot) -> SaveResult {
+        saveReflowBook(key: key(for: path), snapshot: snapshot)
     }
 }
 

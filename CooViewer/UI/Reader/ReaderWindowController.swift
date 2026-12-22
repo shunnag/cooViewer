@@ -1642,12 +1642,8 @@ final class ReaderWindowController: NSWindowController {
             let book: Book
             if let returningPartial, let previous = returningPartial.partialState,
                returningPartial.source.url == source.url {
-                let probe = fileSystemProbe
-                let prepared = await Task.detached(priority: .userInitiated) {
-                    let identity = await probe.identity(at: source.url)
-                    return Book.prepare(url: source.url, entries: previous.entries,
-                        sortMode: previous.sortMode, identity: identity)
-                }.value
+                let prepared = await Book.prepareOffMain(url: source.url, entries: previous.entries,
+                                                         sortMode: previous.sortMode, probe: fileSystemProbe)
                 book = Book(source: source, prepared: prepared, sortMode: previous.sortMode,
                             cacheByteLimit: settings.pageCacheByteLimit,
                             printAppearance: settings.printAppearanceRequest)
@@ -1869,9 +1865,10 @@ final class ReaderWindowController: NSWindowController {
             // 画像パイプラインへ引き渡す（設計書 §2.4）。
             return .notHandled(preparsed: publication)
         }
+        let historyKeys = await EPUBHistoryKeys.resolve(for: url)
         guard await waitForRetryFeedback(generation: generation) else { return .handled }
         endAnyOpeningProgress()
-        await presentReflowableEPUB(publication, url: url,
+        await presentReflowableEPUB(publication, url: url, historyKeys: historyKeys,
                                     atPage: atPage, atLastPage: atLastPage, epoch: epoch,
                                     fromSlideshow: fromSlideshow)
         return .handled
@@ -3403,17 +3400,19 @@ final class ReaderWindowController: NSWindowController {
 
     private func requestOpeningVolume(from source: NestedFolderSource, initialPageURL: URL?, atPage: Int?,
                                       atLastPage: Bool, generation: Int) async {
-        let path = source.url.path
-        let saved = history.settings(displayName: source.displayName, path: path)
+        // この時点では本がまだ無いので、保存先の鍵をここでもメインアクターの外で作る(設計書 §7.3)。
+        let key = await BookHistoryKey.resolve(for: source.url.path)
+        guard generation == openGeneration, !Task.isCancelled else { return }
+        let saved = history.settings(forKey: key)
         let sort = saved?.sortMode ?? settings.sortMode
         let readsFromLeft = (saved?.readMode ?? settings.readMode).readsFromLeft
         var landing: NestedFolderSource.OpeningLanding = .index(0)
         if let initialPageURL { landing = .file(initialPageURL) }
         else if let atPage { landing = .index(atPage) }
         else if atLastPage { landing = .last }
-        else if settings.goToLastPageMode < 2, history.savedPage(forPath: path, inRecents: true) != nil {
-            let inRecents = await history.isWithinRecentLimit(path: path)
-            if let saved = history.savedPage(forPath: path, inRecents: inRecents) {
+        else if settings.goToLastPageMode < 2, history.savedPage(forKey: key, inRecents: true) != nil {
+            let inRecents = await history.isWithinRecentLimit(key: key)
+            if let saved = history.savedPage(forKey: key, inRecents: inRecents) {
                 // 確認前に一方のページへ着地しない。自動復元の旧番号は先行巻の合計で解決する。
                 guard settings.goToLastPageMode == 1 else { return }
                 landing = saved.pagePath.map(NestedFolderSource.OpeningLanding.path) ?? .index(saved.page)
@@ -4147,11 +4146,8 @@ extension ReaderWindowController {
             do {
                 let entries = try await source.partialEntries()
                 let sortMode = settings.sortMode
-                let probe = fileSystemProbe
-                let prepared = await Task.detached(priority: .userInitiated) {
-                    let identity = await probe.identity(at: source.url)
-                    return Book.prepare(url: source.url, entries: entries, sortMode: sortMode, identity: identity)
-                }.value
+                let prepared = await Book.prepareOffMain(url: source.url, entries: entries,
+                                                         sortMode: sortMode, probe: fileSystemProbe)
                 guard openGeneration == generation, book === failed.placeholder, !Task.isCancelled else { return }
                 let partial = Book(source: source, prepared: prepared, sortMode: sortMode,
                     cacheByteLimit: settings.pageCacheByteLimit, printAppearance: settings.printAppearanceRequest)
@@ -4333,7 +4329,7 @@ extension ReaderWindowController {
         loadedAnimationFrameCaps.removeAll()
         currentBookIsEncrypted = encrypted
         readerView.superResDiskCacheEncrypted = encrypted
-        if !book.isSyntheticPreview { history.noteOpened(path: book.source.url.path) }
+        if !book.isSyntheticPreview { history.noteOpened(key: book.historyKey) }
         window?.title = title + book.incompleteSuffix
         clearBookStatusMessage()
     }

@@ -510,8 +510,9 @@ final class EPUBRestoreOffMainTests: XCTestCase {
         let controller = ReaderWindowController(window: nil, history: history)
 
         let epoch = controller.epubPresentEpoch
+        let keys = EPUBHistoryKeys(resolving: epub)
         let restoring = Task {
-            await controller.restoredEPUBLocator(for: epub, publication: publication,
+            await controller.restoredEPUBLocator(historyKeys: keys, publication: publication,
                                                  epoch: epoch)
         }
         await fulfillment(of: [probe.started], timeout: 2)
@@ -522,7 +523,7 @@ final class EPUBRestoreOffMainTests: XCTestCase {
 
         // 対照: 提示が最新のままなら保存位置が返る(不在の先行エントリで繰り上がる)
         let current = await controller.restoredEPUBLocator(
-            for: epub, publication: publication, epoch: controller.epubPresentEpoch)
+            historyKeys: keys, publication: publication, epoch: controller.epubPresentEpoch)
         XCTAssertEqual(current?.progression, 0.5)
         XCTAssertEqual(probe.mainThreadCalls, 0)
     }

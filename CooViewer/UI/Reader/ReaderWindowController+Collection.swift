@@ -39,6 +39,7 @@ extension ReaderWindowController {
             let preparsed = await book.source.preparsedReflowPublication(for: url)
             let publication = await self.epubParseCoalescer.publicationIfAvailable(
                 at: url, preparsed: preparsed)
+            let historyKeys = await EPUBHistoryKeys.resolve(for: url)
             // 解析中に別の本が開かれた/代理ページを離れたら何もしない
             // (openBookFlow の世代規則と同じ。book 同一性だけでは、新しい
             // オープンの途中(book 差し替え前)をすり抜ける)。
@@ -90,7 +91,7 @@ extension ReaderWindowController {
                 return
             }
             await self.presentReflowableEPUB(
-                publication, url: url,
+                publication, url: url, historyKeys: historyKeys,
                 atPage: (explicitLocator == nil && atFirst) ? 0 : nil,
                 atLastPage: explicitLocator == nil && !forward && !atFirst,
                 atLocator: explicitLocator,
@@ -128,6 +129,7 @@ extension ReaderWindowController {
             let preparsed = await context.source.preparsedReflowPublication(for: url)
             let publication = await self.epubParseCoalescer.publicationIfAvailable(
                 at: url, preparsed: preparsed)
+            let historyKeys = await EPUBHistoryKeys.resolve(for: url)
             guard self.isEPUBMode,
                   self.epubPresentEpoch == presentEpoch,
                   self.epubCollectionContext?.folderURL == context.folderURL
@@ -138,7 +140,7 @@ extension ReaderWindowController {
                 NSSound.beep()
                 return
             }
-            await self.presentReflowableEPUB(publication, url: url,
+            await self.presentReflowableEPUB(publication, url: url, historyKeys: historyKeys,
                                              atLocator: locator,
                                              collectionContext: newContext,
                                              epoch: presentEpoch)

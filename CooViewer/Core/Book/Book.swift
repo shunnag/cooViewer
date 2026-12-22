@@ -81,6 +81,10 @@ final class Book {
     /// これを直接読むのは renderKey とサムネイル(網点処理の対象外)だけにする(設計書 §5)
     let cacheKey: String
 
+    /// 本の状態ストアの鍵。open などがメインアクターの外で作った値を持つ。それを通らない本
+    /// (状態を保存しない空のプレースホルダ・撮影用の本・テスト)だけ、最初に使うときに作る
+    private(set) lazy var historyKey = BookHistoryKey(resolving: source.url.path)
+
     /// 網点処理の段階(設計書 §5)。切っているときは nil。本を作るときの設定の値で始め、
     /// updatePrintAppearance でだけ変える
     private(set) var printAppearanceLevel: PrintAppearanceLevel?
@@ -185,6 +189,7 @@ final class Book {
         let tag = PrintAppearanceTag.tag(for: printAppearance)
         printAppearanceTag = tag
         usedRenderKeys = [prepared.cacheKey + tag]
+        if let key = prepared.historyKey { historyKey = key }
     }
 
     static func open(source: any BookSource, sortMode: SortMode = .name,
@@ -196,20 +201,30 @@ final class Book {
         // 名前順ソート(2 万件で約 100ms)と本ファイルの stat(NAS では数 ms、
         // 死んだマウントでは SMB タイムアウトまで)はメインアクターを止めない
         // よう別タスクで済ませる
-        let url = source.url
-        let prepared = await Task.detached(priority: .userInitiated) {
-            let identity = await probe.identity(at: url)
-            return prepare(url: url, entries: entries, sortMode: sortMode,
-                           identity: identity, sorter: sorter)
-        }.value
+        let prepared = await prepareOffMain(url: source.url, entries: entries, sortMode: sortMode,
+                                            probe: probe, sorter: sorter)
         return Book(source: source, prepared: prepared, sortMode: sortMode,
                     cacheByteLimit: cacheByteLimit, sorter: sorter, printAppearance: printAppearance)
+    }
+
+    /// init に渡す計算を、本ファイルの stat と状態ストアの鍵の解決も含めてメインアクターの外で済ませる
+    static func prepareOffMain(url: URL, entries: [PageEntry], sortMode: SortMode,
+                               probe: any FileSystemProbing,
+                               sorter: any PageSorting = StandardPageSorter()) async -> PreparedEntries {
+        await Task.detached(priority: .userInitiated) {
+            let identity = await probe.identity(at: url)
+            var prepared = prepare(url: url, entries: entries, sortMode: sortMode,
+                                   identity: identity, sorter: sorter)
+            prepared.historyKey = await BookHistoryKey.resolve(for: url.path)
+            return prepared
+        }.value
     }
 
     /// init に渡す「メインアクター外で済ませておく計算」の結果
     struct PreparedEntries: Sendable {
         let sortedEntries: [PageEntry]
         let cacheKey: String
+        var historyKey: BookHistoryKey? = nil
 
         /// 開けなかった本の空プレースホルダ用。ページが無いのでキャッシュキーは
         /// 使われず、stat を省いてメインアクター上で即座に作れる
