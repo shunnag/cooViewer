@@ -109,6 +109,27 @@ final class PageFileInfoTests: XCTestCase {
         XCTAssertTrue(values.contains("100 × 200"), "データ無しでも寸法フォールバック")
     }
 
+    /// 固定レイアウト EPUB の宣言寸法は Int に収まらない有限値もありうる。その寸法だけを省き、落ちずに残りを出す
+    func testDetailsOmitFallbackSizeBeyondIntRange() {
+        func details(_ size: CGSize) -> PageFileInfo.Details {
+            PageFileInfo.details(
+                entryName: "p.xhtml", pathInBook: "p.xhtml",
+                containerURL: tempDir.appendingPathComponent("v.epub"),
+                pageNumber: 1, pageCount: 1, imageData: nil, fallbackPixelSize: size)
+        }
+        // CGFloat(Int.max) は 2^63 に丸められ、Int の範囲を 1 だけ超える
+        for size in [CGSize(width: 1e300, height: 1e300), CGSize(width: 1e300, height: 200),
+                     CGSize(width: 100, height: CGFloat(Int.max)), CGSize(width: -1e300, height: 200),
+                     CGSize(width: CGFloat.infinity, height: 200), CGSize(width: 100, height: CGFloat.nan)] {
+            let result = details(size)
+            XCTAssertEqual(result.sections.count, 2, "ページとファイルの節だけが残る: \(size)")
+            XCTAssertFalse(allValues(result).contains { $0.contains("×") }, "寸法行を出さない: \(size)")
+            XCTAssertTrue(allValues(result).contains("p.xhtml"))
+        }
+        XCTAssertTrue(allValues(details(CGSize(width: 100.9, height: 200.2))).contains("100 × 200"),
+                      "収まる寸法は従来どおり小数を切り捨てる")
+    }
+
     /// EXIF・GPS 付き JPEG からカメラ情報・撮影日時・座標が取れること
     func testDetailsExtractExifAndGPS() throws {
         let base = TestFixtures.pngData(width: 8, height: 8)
