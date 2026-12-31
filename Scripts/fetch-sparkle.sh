@@ -9,8 +9,8 @@
 # EN: Frameworks/Sparkle-dist/LICENSE to CooViewer/Resources/Sparkle-LICENSE.txt.
 set -euo pipefail
 
-SPARKLE_VERSION="2.11.0"
-SPARKLE_SHA256="34940e60a4f8a0b1c3bcbb8a6ecc15a0708b55d0b667e9a3bfc732df354bb89e"
+SPARKLE_VERSION="2.11.2"
+SPARKLE_SHA256="5bf1bedbee125ed4de7fa2499969976ba5bd8e2a5bd0c2e3a6ad8757178ac528"
 
 cd "$(dirname "$0")/.."
 FW_DIR="$PWD/Frameworks"
