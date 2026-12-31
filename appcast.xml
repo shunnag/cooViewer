@@ -11,6 +11,71 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
         <sparkle:bundleIdentifier>jp.coo.cooViewer</sparkle:bundleIdentifier>
         <!-- make-appcast.sh inserts new items below -->
         <item>
+            <title>cooViewer 2.0b62</title>
+            <pubDate>Thu, 31 Dec 2026 18:21:42 +0000</pubDate>
+            <sparkle:version>2062</sparkle:version>
+            <sparkle:shortVersionString>2.0b62</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+            <link>https://github.com/shunnag/cooViewer/releases/tag/v2.0b62</link>
+            <sparkle:fullReleaseNotesLink>https://github.com/shunnag/cooViewer/releases/tag/v2.0b62</sparkle:fullReleaseNotesLink>
+            <description><![CDATA[<style>
+:root { color-scheme: light dark; }
+body { font: 14px -apple-system, sans-serif; line-height: 1.6; color: #24292f; background: #fff; }
+a { color: #0969da; }
+table { border-collapse: collapse; margin: 1em 0; width: 100%; }
+th, td { border: 1px solid #d0d7de; padding: 6px 10px; text-align: left; }
+th { background: #f6f8fa; }
+code, pre { font-family: ui-monospace, monospace; font-size: 0.9em; background: #f6f8fa; }
+code { padding: 0.15em 0.3em; border-radius: 3px; overflow-wrap: anywhere; }
+pre { padding: 12px; border-radius: 6px; overflow-x: auto; }
+pre code { padding: 0; overflow-wrap: normal; }
+@media (prefers-color-scheme: dark) {
+  body { color: #e6edf3; background: #0d1117; }
+  a { color: #79c0ff; }
+  th, td { border-color: #484f58; }
+  th, code, pre { background: #161b22; }
+}
+</style>
+<p dir="auto">書庫と EPUB の読み込みを速くし、同梱するライブラリを更新しました。</p>
+<h2 dir="auto">書庫の読み込み</h2>
+<ul dir="auto">
+<li>項目の多い ZIP・7z・RAR4・tar を開く時間を短くしました。小さいファイルの多い RAR4 の展開も速くなります。短くなる幅は形式と内容によって異なります。</li>
+<li>ファイル名の文字コードを自動判定する最初の 1 回を、約 70 ミリ秒から約 10 ミリ秒に短くしました。</li>
+<li>64 KiB の辞書で作られた solid の RAR4 を開けるようになりました。</li>
+<li>ヘッダーの近くに読めない部分がある LHA・RAR を開けるようになりました。該当するページだけが読み込みエラーになります。</li>
+<li>書庫の中の書庫を開くときのメモリ使用量を減らしました。</li>
+<li>画像の多いフォルダを開くときのファイル種別の判定と、移動した本の読書位置を探す処理を速くしました。</li>
+<li>名前の区切り(<code class="notranslate">/</code> や <code class="notranslate">\</code>)の直後に結合文字などが続く項目を、正しくフォルダに分けるようになりました。該当する名前を持つ一部の書庫は、壊れた書庫として扱います。</li>
+</ul>
+<h2 dir="auto">EPUB</h2>
+<ul dir="auto">
+<li>大きな画像の多いリフロー形式の本で、全体のページ数を数える時間を短くしました。</li>
+<li>固定レイアウトのページが不正な寸法を宣言している本で異常終了する問題を修正しました。ファイル情報の表示でも同様です。</li>
+</ul>
+<h2 dir="auto">表示</h2>
+<ul dir="auto">
+<li>ページをめくる効果(カール)の裏面が、横にはみ出すページや、前のページの末尾へ戻る設定でも、めくり終えたあとの表示と一致するようになりました。</li>
+<li>前のページへ戻る途中で別のページへ移ったとき、移動先のページを末尾までスクロールしないようにしました。</li>
+<li>網かけの表示で、カラー画像として保存されたページの処理を速くしました。</li>
+</ul>
+<h2 dir="auto">自動アップデート</h2>
+<ul dir="auto">
+<li>Sparkle を 2.11.2 に更新しました。差分更新を適用する処理の安全性の修正と、署名のないアプリで管理者権限を奪われるおそれのある問題の修正を含みます。cooViewer は Developer ID で署名して配布しており、差分更新も使っていません。</li>
+</ul>
+<h2 dir="auto">同梱</h2>
+<p dir="auto">KaitoKit 0.28.0、Washi 1.29.1、Sparkle 2.11.2。macOS 26 以降の Apple Silicon Mac に対応します。</p>
+<h2 dir="auto">1.x に戻す場合 / Reverting to 1.x</h2>
+<p dir="auto">2.0 は初回起動時に 1.x の設定・履歴・しおりを取り込み、旧データはその時点の内容で残します。1.x はそのまま起動できますが、2.0 で進めた読書位置や追加したしおりは 1.x には反映されません。</p>
+<p dir="auto">データを完全に消して初期状態へ戻したい場合だけ、アプリを終了してから次を実行してください。<strong>1.x のデータも消えます。</strong></p>
+<p dir="auto">2.0 imports 1.x data once and leaves the legacy data unchanged. You can still run 1.x, but reading positions and bookmarks added in 2.0 do not carry back. Only if you want to reset everything, quit the app and run the following commands. <strong>This also erases 1.x data.</strong></p>
+<div class="highlight highlight-source-shell" dir="auto"><pre class="notranslate">defaults delete jp.coo.cooViewer
+rm -rf <span class="pl-k">~</span>/Library/Application<span class="pl-cce">\ </span>Support/jp.coo.cooViewer
+rm -rf <span class="pl-k">~</span>/Library/Caches/jp.coo.cooViewer</pre></div>
+<p><a href="https://github.com/shunnag/cooViewer/releases/tag/v2.0b62">GitHub のリリースページ</a></p>
+]]></description>
+            <enclosure url="https://github.com/shunnag/cooViewer/releases/download/v2.0b62/cooViewer-2.0b62.zip" sparkle:edSignature="dmv7dVPJtXiqnp7vpYDg58llu7X60i8HvPNra4pLE4xjyeErM1oTRQ9QywakcU+NqyJTQUl6TTlY28oMPB8cAA==" length="10249821" type="application/octet-stream"/>
+        </item>
+        <item>
             <title>cooViewer 2.0b61</title>
             <pubDate>Wed, 16 Dec 2026 11:35:15 +0000</pubDate>
             <sparkle:version>2061</sparkle:version>
@@ -1034,6 +1099,6 @@ rm -rf <span class="pl-k">~</span>/Library/Caches/jp.coo.cooViewer</pre></div>
         </item>
     </channel>
 </rss><!-- sparkle-signatures:
-edSignature: I5FJdmNN/pUbcvKK+kwE/BkJKFcxpPDWevyGYVHrC3TkjK6e/3CDiTNBEiSrKiIsnM6Me3NPRy2D+NUg2VHLAw==
-length: 87053
+edSignature: 5Yx9YQAs0re1IK/O4KE7NletUBhAVJGgBr85RUoKV3pP2TDAKtrkvm9k2piqFgDD6mpWdDy9Xcg5gw4ySc49Dw==
+length: 92827
 -->
