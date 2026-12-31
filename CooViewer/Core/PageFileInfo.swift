@@ -80,11 +80,15 @@ enum PageFileInfo {
                 latitude = gps.latitude
                 longitude = gps.longitude
             }
-        } else if let size = fallbackPixelSize {
+        } else if let size = fallbackPixelSize,
+                  // 固定レイアウト EPUB の宣言寸法は、有限でも Int に収まらないことがある(1e300 など)。
+                  // そのまま変換するとプロセスが落ちるため、収まらない寸法は表示しない(cooViewer-q1l3)。
+                  let width = Int(exactly: size.width.rounded(.towardZero)),
+                  let height = Int(exactly: size.height.rounded(.towardZero)) {
             sections.append(Section(
                 title: String(localized: "Image"),
                 rows: [Row(label: String(localized: "Dimensions"),
-                           value: "\(Int(size.width)) × \(Int(size.height))")]))
+                           value: "\(width) × \(height)")]))
         }
 
         var fileRows: [Row] = []
